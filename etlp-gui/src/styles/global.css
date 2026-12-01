@@ -44,7 +44,6 @@
     --text-3: rgba(60, 60, 67, 0.45);
     --accent: #007aff;
     --accent-soft: rgba(0, 122, 255, 0.12);
-    --accent-fg: #ffffff;
     --green: #34c759;
     --green-soft: rgba(52, 199, 89, 0.13);
     --red: #ff3b30;
@@ -97,7 +96,6 @@
         --text-3: rgba(255, 255, 255, 0.3);
         --accent: #2f8cff;
         --accent-soft: rgba(47, 140, 255, 0.16);
-        --accent-fg: #ffffff;
         --green: #30d158;
         --green-soft: rgba(48, 209, 88, 0.15);
         --red: #ff453a;
@@ -142,7 +140,6 @@
     --text-3: rgba(255, 255, 255, 0.3);
     --accent: #2f8cff;
     --accent-soft: rgba(47, 140, 255, 0.16);
-    --accent-fg: #ffffff;
     --green: #30d158;
     --green-soft: rgba(48, 209, 88, 0.15);
     --red: #ff453a;
@@ -1318,7 +1315,7 @@ body.platform-windows .content {
 
 .segmented-tab.active {
     background: var(--accent);
-    color: var(--accent-fg);
+    color: #fff;
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
 }
 
@@ -1363,7 +1360,7 @@ body.platform-windows .content {
 
 .proxy-scheme-tab.active {
     background: var(--accent);
-    color: var(--accent-fg);
+    color: #fff;
 }
 
 .proxy-scheme-tab:hover:not(.active) {
@@ -1570,7 +1567,7 @@ body.platform-windows .content {
     border-radius: 7px;
     border: none;
     background: var(--accent);
-    color: var(--accent-fg);
+    color: #fff;
     font-size: 12px;
     font-weight: 600;
     font-family: inherit;
@@ -1641,7 +1638,7 @@ body.platform-windows .content {
     border-radius: 6px;
     border: none;
     background: var(--accent);
-    color: var(--accent-fg);
+    color: #fff;
     font-size: 11px;
     font-weight: 600;
     font-family: inherit;
@@ -1727,7 +1724,7 @@ body.platform-windows .content {
 .btn-primary {
     background: var(--accent);
     border-color: var(--accent);
-    color: var(--accent-fg);
+    color: #fff;
 }
 .btn-primary:hover {
     filter: brightness(1.08);
@@ -1924,7 +1921,7 @@ body.platform-windows .content {
 }
 .log-source-tab.active {
     background: var(--accent);
-    color: var(--accent-fg);
+    color: #fff;
 }
 .log-source-tab:hover:not(.active) {
     background: var(--surface-hover);
