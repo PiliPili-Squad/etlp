@@ -398,6 +398,7 @@ export const fr: typeof zhCN = {
     sys_accent: "Couleur d'accentuation",
     sys_accent_desc:
         "Couleur de mise en évidence de l'interface — affecte les boutons, états actifs et badges",
+    sys_accent_auto: "Suivre le thème",
     sys_brand_logo: "Afficher l’en-tête de marque",
     sys_brand_logo_desc:
         "Masque le logo et le nom au-dessus des onglets ; le menu remonte automatiquement",
@@ -416,9 +417,9 @@ export const fr: typeof zhCN = {
     sys_app_icon_invalid: "Choisissez une image PNG valide",
     sys_ui_style: "Style visuel",
     sys_ui_style_desc: "Choisir parmi les palettes sombres unifiées intégrées",
-    sys_ui_style_classic: "Noir classique",
-    sys_ui_style_charcoal: "Charbon sombre",
-    sys_ui_style_slate: "Ardoise sombre",
+    sys_ui_style_classic: "Obsidian",
+    sys_ui_style_charcoal: "Charcoal",
+    sys_ui_style_slate: "Slate",
     sys_accent_nav: "Couleur d’accent dans la barre latérale",
     sys_accent_nav_desc:
         "Mettre en évidence l’élément actif de la barre latérale avec la couleur d’accent au lieu d’un fond neutre",

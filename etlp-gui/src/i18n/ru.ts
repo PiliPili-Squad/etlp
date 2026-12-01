@@ -386,6 +386,7 @@ export const ru: typeof zhCN = {
     sys_accent: "Акцентный цвет",
     sys_accent_desc:
         "Цвет выделения интерфейса — влияет на кнопки, активные состояния и значки",
+    sys_accent_auto: "Как в теме",
     sys_brand_logo: "Показывать область бренда",
     sys_brand_logo_desc:
         "Скрывает логотип и название над вкладками; меню автоматически поднимается вверх",
@@ -404,9 +405,9 @@ export const ru: typeof zhCN = {
     sys_app_icon_invalid: "Выберите корректное PNG-изображение",
     sys_ui_style: "Визуальный стиль",
     sys_ui_style_desc: "Выбор встроенной тёмной цветовой палитры",
-    sys_ui_style_classic: "Классический чёрный",
-    sys_ui_style_charcoal: "Тёмно-угольный",
-    sys_ui_style_slate: "Тёмно-сланцевый",
+    sys_ui_style_classic: "Obsidian",
+    sys_ui_style_charcoal: "Charcoal",
+    sys_ui_style_slate: "Slate",
     sys_accent_nav: "Акцентный цвет в боковой панели",
     sys_accent_nav_desc:
         "Выделять активный пункт боковой панели акцентным цветом вместо нейтрального фона",

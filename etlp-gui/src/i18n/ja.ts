@@ -374,6 +374,7 @@ export const ja: typeof zhCN = {
     sys_no_progress_desc: "Emby/Jellyfin サーバーに再生進捗を報告しません",
     sys_accent: "アクセントカラー",
     sys_accent_desc: "UI のハイライト色 — ボタン、アクティブ状態、バッジに影響します",
+    sys_accent_auto: "テーマに合わせる",
     sys_brand_logo: "ブランド領域を表示",
     sys_brand_logo_desc:
         "オフにするとタブ上部のブランドロゴと名前を隠し、メニューは自動的に上へ移動します",
@@ -390,9 +391,9 @@ export const ja: typeof zhCN = {
     sys_app_icon_invalid: "有効な PNG 画像を選択してください",
     sys_ui_style: "ビジュアルスタイル",
     sys_ui_style_desc: "内蔵のフラットなダークカラーパレットから選択",
-    sys_ui_style_classic: "クラシックブラック",
-    sys_ui_style_charcoal: "チャコールダーク",
-    sys_ui_style_slate: "スレートダーク",
+    sys_ui_style_classic: "Obsidian",
+    sys_ui_style_charcoal: "Charcoal",
+    sys_ui_style_slate: "Slate",
     sys_accent_nav: "サイドバー選択項目にアクセントカラーを使用",
     sys_accent_nav_desc:
         "オンにすると選択中のサイドバー項目をアクセントカラーで強調表示します",

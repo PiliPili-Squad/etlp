@@ -394,6 +394,7 @@ export const de: typeof zhCN = {
     sys_accent: "Akzentfarbe",
     sys_accent_desc:
         "UI-Hervorhebungsfarbe – betrifft Schaltflächen, aktive Zustände und Badges",
+    sys_accent_auto: "Design folgen",
     sys_brand_logo: "Markenbereich anzeigen",
     sys_brand_logo_desc:
         "Blendet Markenlogo und Namen oberhalb der Tabs aus; das Menü rückt automatisch nach oben",
@@ -412,9 +413,9 @@ export const de: typeof zhCN = {
     sys_app_icon_invalid: "Bitte ein gültiges PNG-Bild wählen",
     sys_ui_style: "Visueller Stil",
     sys_ui_style_desc: "Aus integrierten flachen dunklen Farbpaletten wählen",
-    sys_ui_style_classic: "Klassisches Schwarz",
-    sys_ui_style_charcoal: "Anthrazit Dunkel",
-    sys_ui_style_slate: "Schieferblau Dunkel",
+    sys_ui_style_classic: "Obsidian",
+    sys_ui_style_charcoal: "Charcoal",
+    sys_ui_style_slate: "Slate",
     sys_accent_nav: "Aktiven Seitenleisteneintrag hervorheben",
     sys_accent_nav_desc:
         "Aktiven Eintrag in der Seitenleiste mit Akzentfarbe statt neutralem Hintergrund hervorheben",

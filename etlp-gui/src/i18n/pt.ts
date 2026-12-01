@@ -391,6 +391,7 @@ export const pt: typeof zhCN = {
     sys_accent: "Cor de destaque",
     sys_accent_desc:
         "Cor de realce da interface — afeta botões, estados ativos e emblemas",
+    sys_accent_auto: "Seguir tema",
     sys_brand_logo: "Mostrar área da marca",
     sys_brand_logo_desc:
         "Oculta o logótipo e o nome acima dos separadores; o menu sobe automaticamente",
@@ -409,9 +410,9 @@ export const pt: typeof zhCN = {
     sys_app_icon_invalid: "Escolha uma imagem PNG válida",
     sys_ui_style: "Estilo visual",
     sys_ui_style_desc: "Escolha entre as paletas escuras planas integradas",
-    sys_ui_style_classic: "Preto clássico",
-    sys_ui_style_charcoal: "Carvão escuro",
-    sys_ui_style_slate: "Ardósia escuro",
+    sys_ui_style_classic: "Obsidian",
+    sys_ui_style_charcoal: "Charcoal",
+    sys_ui_style_slate: "Slate",
     sys_accent_nav: "Cor de destaque na barra lateral",
     sys_accent_nav_desc:
         "Destaca o item ativo da barra lateral com a cor de destaque em vez de fundo neutro",

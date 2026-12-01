@@ -373,6 +373,7 @@ export const ko: typeof zhCN = {
     sys_no_progress_desc: "Emby/Jellyfin 서버에 재생 진행률을 보고하지 않습니다",
     sys_accent: "강조 색상",
     sys_accent_desc: "UI 강조 색상 — 버튼, 활성 상태, 배지에 영향을 줍니다",
+    sys_accent_auto: "테마 따르기",
     sys_brand_logo: "브랜드 영역 표시",
     sys_brand_logo_desc:
         "끄면 탭 위의 브랜드 로고와 이름을 숨기고 메뉴가 자동으로 위로 이동합니다",
@@ -390,9 +391,9 @@ export const ko: typeof zhCN = {
     sys_app_icon_invalid: "유효한 PNG 이미지를 선택하세요",
     sys_ui_style: "시각 스타일",
     sys_ui_style_desc: "기본 제공 플랫 다크 색상 팔레트 중에서 선택",
-    sys_ui_style_classic: "클래식 블랙",
-    sys_ui_style_charcoal: "차콜 다크",
-    sys_ui_style_slate: "슬레이트 다크",
+    sys_ui_style_classic: "Obsidian",
+    sys_ui_style_charcoal: "Charcoal",
+    sys_ui_style_slate: "Slate",
     sys_accent_nav: "사이드바 선택 항목 강조색 사용",
     sys_accent_nav_desc:
         "켜면 선택된 사이드바 항목을 중립 배경 대신 강조색으로 표시합니다",

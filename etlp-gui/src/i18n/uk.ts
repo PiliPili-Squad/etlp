@@ -386,6 +386,7 @@ export const uk: typeof zhCN = {
     sys_accent: "Акцентний колір",
     sys_accent_desc:
         "Колір виділення інтерфейсу — впливає на кнопки, активні стани та значки",
+    sys_accent_auto: "За темою",
     sys_brand_logo: "Показувати область бренду",
     sys_brand_logo_desc:
         "Приховує логотип і назву над вкладками; меню автоматично підіймається вгору",
@@ -404,9 +405,9 @@ export const uk: typeof zhCN = {
     sys_app_icon_invalid: "Виберіть коректне PNG-зображення",
     sys_ui_style: "Візуальний стиль",
     sys_ui_style_desc: "Оберіть вбудовану темну палітру кольорів",
-    sys_ui_style_classic: "Класичний чорний",
-    sys_ui_style_charcoal: "Темно-вугільний",
-    sys_ui_style_slate: "Темно-сланцевий",
+    sys_ui_style_classic: "Obsidian",
+    sys_ui_style_charcoal: "Charcoal",
+    sys_ui_style_slate: "Slate",
     sys_accent_nav: "Акцентний колір у бічній панелі",
     sys_accent_nav_desc:
         "Виділяти активний пункт бічної панелі акцентним кольором замість нейтрального фону",

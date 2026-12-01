@@ -390,6 +390,7 @@ export const it: typeof zhCN = {
     sys_accent: "Colore accento",
     sys_accent_desc:
         "Colore di evidenziazione dell'interfaccia — influisce su pulsanti, stati attivi e badge",
+    sys_accent_auto: "Segui tema",
     sys_brand_logo: "Mostra area del brand",
     sys_brand_logo_desc:
         "Nasconde logo e nome sopra le schede; il menu sale automaticamente",
@@ -408,9 +409,9 @@ export const it: typeof zhCN = {
     sys_app_icon_invalid: "Scegli un'immagine PNG valida",
     sys_ui_style: "Stile visivo",
     sys_ui_style_desc: "Scegli tra le palette scure uniformi integrate",
-    sys_ui_style_classic: "Nero classico",
-    sys_ui_style_charcoal: "Antracite scuro",
-    sys_ui_style_slate: "Ardesia scuro",
+    sys_ui_style_classic: "Obsidian",
+    sys_ui_style_charcoal: "Charcoal",
+    sys_ui_style_slate: "Slate",
     sys_accent_nav: "Evidenzia barra laterale con colore accento",
     sys_accent_nav_desc:
         "Evidenzia la voce attiva nella barra laterale con il colore accento anziché uno sfondo neutro",

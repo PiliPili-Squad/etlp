@@ -1,4 +1,4 @@
-export type AccentColor =
+export type FixedAccentColor =
     | "blue"
     | "indigo"
     | "purple"
@@ -7,6 +7,8 @@ export type AccentColor =
     | "orange"
     | "teal"
     | "green";
+
+export type AccentColor = "auto" | FixedAccentColor;
 
 export type ThemeMode = "system" | "light" | "dark";
 export type UiStyle =
@@ -128,7 +130,7 @@ export interface DisplaySettings {
 }
 
 /** [light-hex, dark-hex, soft-rgba] */
-export const ACCENT_PALETTES: Record<AccentColor, [string, string, string]> = {
+export const ACCENT_PALETTES: Record<FixedAccentColor, [string, string, string]> = {
     blue: ["#1677ff", "#2f8cff", "rgba(47,140,255,0.16)"],
     indigo: ["#5856d6", "#6065d3", "rgba(88,86,214,0.14)"],
     purple: ["#af52de", "#bf5af2", "rgba(175,82,222,0.14)"],
@@ -139,6 +141,73 @@ export const ACCENT_PALETTES: Record<AccentColor, [string, string, string]> = {
     green: ["#34c759", "#30d158", "rgba(52,199,89,0.14)"],
 };
 
+/** Per-theme signature accent palettes used when `accentColor === "auto"`. */
+export const THEME_ACCENT_PALETTES: Record<UiStyle, [string, string, string]> = {
+    classic: ["#ff9500", "#ff9f0a", "rgba(255,159,10,0.16)"],
+    charcoal: ["#1677ff", "#2f8cff", "rgba(47,140,255,0.16)"],
+    slate: ["#ff9500", "#ff9f0a", "rgba(255,159,10,0.16)"],
+    vesper: ["#e5a46d", "#ffc799", "rgba(255,199,153,0.16)"],
+    "github-dark": ["#0969da", "#2f81f7", "rgba(47,129,247,0.16)"],
+    vscode: ["#0066b8", "#007acc", "rgba(0,122,204,0.18)"],
+    "one-dark": ["#4078f2", "#61afef", "rgba(97,175,239,0.16)"],
+    "tokyo-night": ["#3d59a1", "#7aa2f7", "rgba(122,162,247,0.16)"],
+    catppuccin: ["#8839ef", "#cba6f7", "rgba(203,166,247,0.16)"],
+    dracula: ["#8b5cf6", "#bd93f9", "rgba(189,147,249,0.16)"],
+    everforest: ["#8da101", "#a7c080", "rgba(167,192,128,0.16)"],
+    nord: ["#5e81ac", "#88c0d0", "rgba(136,192,208,0.16)"],
+};
+
+/** Same-hue [light-top-left, primary-bottom-right] duotone swatch pairs for the "auto" dot. */
+export const THEME_ACCENT_SWATCHES: Record<UiStyle, [string, string]> = {
+    classic: ["#ffd066", "#ff9f0a"],
+    charcoal: ["#7cc4ff", "#2f8cff"],
+    slate: ["#ffd066", "#ff9f0a"],
+    vesper: ["#ffe2c6", "#e89c5e"],
+    "github-dark": ["#79c0ff", "#2f81f7"],
+    vscode: ["#56c4ff", "#007acc"],
+    "one-dark": ["#9bd6ff", "#4d98e8"],
+    "tokyo-night": ["#b2caff", "#638ef0"],
+    catppuccin: ["#e5c8ff", "#b07ef2"],
+    dracula: ["#e2c4ff", "#a56ef5"],
+    everforest: ["#cde09b", "#7fa358"],
+    nord: ["#b3e3ee", "#5c9ab5"],
+};
+
+function normalizeAccentColor(value: unknown): AccentColor {
+    if (value === "auto") return "auto";
+    if (
+        typeof value === "string" &&
+        Object.prototype.hasOwnProperty.call(ACCENT_PALETTES, value)
+    ) {
+        return value as FixedAccentColor;
+    }
+    return "auto";
+}
+
+export function resolveAccentPalette(
+    accentColor: AccentColor | undefined,
+    uiStyle: UiStyle,
+): [string, string, string] {
+    const resolved = normalizeAccentColor(accentColor);
+    if (resolved === "auto") {
+        return THEME_ACCENT_PALETTES[normalizeUiStyle(uiStyle)];
+    }
+    return ACCENT_PALETTES[resolved];
+}
+
+/** Pick dark or white foreground ink based on sRGB relative luminance of `#rrggbb`. */
+export function accentForegroundForHex(hex: string): string {
+    const clean = hex.replace("#", "");
+    if (clean.length !== 6) return "#ffffff";
+    const r = parseInt(clean.slice(0, 2), 16) / 255;
+    const g = parseInt(clean.slice(2, 4), 16) / 255;
+    const b = parseInt(clean.slice(4, 6), 16) / 255;
+    const toLinear = (c: number) =>
+        c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    const luminance = 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+    return luminance > 0.36 ? "#111214" : "#ffffff";
+}
+
 export function defaultDisplay(): DisplaySettings {
     return {
         theme: "system",
@@ -147,7 +216,7 @@ export function defaultDisplay(): DisplaySettings {
         fontSize: 13,
         zoom: 1,
         fontFamily: "",
-        accentColor: "blue",
+        accentColor: "auto",
         accentSidebarActive: false,
         showBrandLogo: true,
         customBrandName: "",
@@ -182,6 +251,7 @@ export function loadDisplay(): DisplaySettings {
             return {
                 ...parsed,
                 uiStyle: normalizeUiStyle(parsed.uiStyle),
+                accentColor: normalizeAccentColor(parsed.accentColor),
                 accentSidebarActive: parsed.accentSidebarActive === true,
                 customBrandName:
                     typeof parsed.customBrandName === "string"
@@ -228,9 +298,12 @@ export function applyDisplay(s: DisplaySettings) {
     const fontCss = s.fontFamily ? `"${s.fontFamily}"` : "system-ui";
     root.style.setProperty("--app-font", fontCss);
 
-    const [, dark, soft] = ACCENT_PALETTES[s.accentColor ?? "blue"];
+    const uiStyle = normalizeUiStyle(s.uiStyle);
+    const accentColor = normalizeAccentColor(s.accentColor);
+    const [, dark, soft] = resolveAccentPalette(accentColor, uiStyle);
     root.style.setProperty("--accent", dark);
     root.style.setProperty("--accent-soft", soft);
+    root.style.setProperty("--accent-fg", accentForegroundForHex(dark));
     root.removeAttribute("data-center-nav");
 
     const computed = getComputedStyle(root);

@@ -391,6 +391,7 @@ export const pl: typeof zhCN = {
     sys_accent: "Kolor akcentu",
     sys_accent_desc:
         "Kolor wyróżnienia interfejsu — wpływa na przyciski, aktywne stany i ikony",
+    sys_accent_auto: "Zgodnie z motywem",
     sys_brand_logo: "Pokaż obszar marki",
     sys_brand_logo_desc:
         "Ukrywa logo i nazwę nad kartami; menu automatycznie przesuwa się w górę",
@@ -409,9 +410,9 @@ export const pl: typeof zhCN = {
     sys_app_icon_invalid: "Wybierz prawidłowy obraz PNG",
     sys_ui_style: "Styl wizualny",
     sys_ui_style_desc: "Wybierz spośród wbudowanych płaskich ciemnych palet",
-    sys_ui_style_classic: "Klasyczna czerń",
-    sys_ui_style_charcoal: "Ciemny grafit",
-    sys_ui_style_slate: "Ciemny łupek",
+    sys_ui_style_classic: "Obsidian",
+    sys_ui_style_charcoal: "Charcoal",
+    sys_ui_style_slate: "Slate",
     sys_accent_nav: "Kolor akcentu na pasku bocznym",
     sys_accent_nav_desc:
         "Wyróżniaj aktywny element paska bocznego kolorem akcentu zamiast neutralnego tła",

@@ -385,6 +385,7 @@ export const id: typeof zhCN = {
     sys_accent: "Warna Aksen",
     sys_accent_desc:
         "Warna sorotan antarmuka — memengaruhi tombol, status aktif, dan ikon",
+    sys_accent_auto: "Ikuti tema",
     sys_brand_logo: "Tampilkan Area Merek",
     sys_brand_logo_desc:
         "Menyembunyikan logo dan nama merek di atas tab; menu otomatis naik",
@@ -403,9 +404,9 @@ export const id: typeof zhCN = {
     sys_app_icon_invalid: "Pilih gambar PNG yang valid",
     sys_ui_style: "Gaya Visual",
     sys_ui_style_desc: "Pilih dari palet warna gelap datar bawaan",
-    sys_ui_style_classic: "Hitam Klasik",
-    sys_ui_style_charcoal: "Arang Gelap",
-    sys_ui_style_slate: "Biru Abu Gelap",
+    sys_ui_style_classic: "Obsidian",
+    sys_ui_style_charcoal: "Charcoal",
+    sys_ui_style_slate: "Slate",
     sys_accent_nav: "Warna Aksen di Bilah Samping",
     sys_accent_nav_desc:
         "Sorot item bilah samping aktif dengan warna aksen alih-alih latar netral",

@@ -412,6 +412,7 @@ export const en: typeof zhCN = {
     sys_no_progress_desc: "Do not report playback progress to the Emby/Jellyfin server",
     sys_accent: "Accent Color",
     sys_accent_desc: "UI highlight color — affects buttons, active states, and badges",
+    sys_accent_auto: "Follow Theme",
     sys_brand_logo: "Show Brand Header",
     sys_brand_logo_desc:
         "Hide the brand logo and name above the tabs; the menu moves up automatically",
@@ -430,9 +431,9 @@ export const en: typeof zhCN = {
     sys_app_icon_invalid: "Choose a valid PNG image",
     sys_ui_style: "Visual Style",
     sys_ui_style_desc: "Choose from built-in flat dark color palettes",
-    sys_ui_style_classic: "Classic Black",
-    sys_ui_style_charcoal: "Charcoal Dark",
-    sys_ui_style_slate: "Slate Dark",
+    sys_ui_style_classic: "Obsidian",
+    sys_ui_style_charcoal: "Charcoal",
+    sys_ui_style_slate: "Slate",
     sys_accent_nav: "Accent Active Sidebar Item",
     sys_accent_nav_desc:
         "Highlight the active sidebar item with the accent color instead of a neutral fill",

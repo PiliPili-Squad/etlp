@@ -377,6 +377,7 @@ export const ar: typeof zhCN = {
     sys_no_progress_desc: "عدم إبلاغ خادم Emby/Jellyfin بتقدّم التشغيل",
     sys_accent: "لون التمييز",
     sys_accent_desc: "لون تمييز الواجهة — يؤثر في الأزرار والحالات النشطة والشارات",
+    sys_accent_auto: "متابعة السمة",
     sys_brand_logo: "إظهار منطقة العلامة",
     sys_brand_logo_desc:
         "عند إيقافه يختفي شعار العلامة واسمها أعلى علامات التبويب وتتحرك القائمة للأعلى تلقائيًا",
@@ -393,9 +394,9 @@ export const ar: typeof zhCN = {
     sys_app_icon_invalid: "اختر صورة PNG صالحة",
     sys_ui_style: "النمط البصري",
     sys_ui_style_desc: "اختر من بين لوحات الألوان الداكنة المسطحة المدمجة",
-    sys_ui_style_classic: "أسود كلاسيكي",
-    sys_ui_style_charcoal: "رمادي فحمي داكن",
-    sys_ui_style_slate: "أزرق رمادي داكن",
+    sys_ui_style_classic: "Obsidian",
+    sys_ui_style_charcoal: "Charcoal",
+    sys_ui_style_slate: "Slate",
     sys_accent_nav: "تمييز عنصر الشريط الجانبي بلون التمييز",
     sys_accent_nav_desc:
         "إبراز العنصر النشط في الشريط الجانبي بلون التمييز بدلاً من الخلفية المحايدة",

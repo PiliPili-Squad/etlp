@@ -380,6 +380,7 @@ export const sr: typeof zhCN = {
     sys_no_progress_desc: "Не пријављуј напредак репродукције Emby/Jellyfin серверу",
     sys_accent: "Боја акцента",
     sys_accent_desc: "Боја истицања интерфејса — утиче на дугмад, активна стања и иконе",
+    sys_accent_auto: "Прати тему",
     sys_brand_logo: "Прикажи област бренда",
     sys_brand_logo_desc:
         "Сакрива лого и назив изнад картица; мени се аутоматски помера нагоре",
@@ -398,9 +399,9 @@ export const sr: typeof zhCN = {
     sys_app_icon_invalid: "Изаберите важећу PNG слику",
     sys_ui_style: "Vizuelni stil",
     sys_ui_style_desc: "Izaberite neku od ugrađenih tamnih paleta boja",
-    sys_ui_style_classic: "Klasična crna",
-    sys_ui_style_charcoal: "Tamni ugalj",
-    sys_ui_style_slate: "Tamno plavo-siva",
+    sys_ui_style_classic: "Obsidian",
+    sys_ui_style_charcoal: "Charcoal",
+    sys_ui_style_slate: "Slate",
     sys_accent_nav: "Boja isticanja u bočnoj traci",
     sys_accent_nav_desc:
         "Ističe aktivnu stavku bočne trake bojom isticanja umesto neutralne pozadine",

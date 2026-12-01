@@ -394,6 +394,7 @@ export const es: typeof zhCN = {
     sys_accent: "Color de acento",
     sys_accent_desc:
         "Color de resalte de la interfaz: afecta a botones, estados activos e insignias",
+    sys_accent_auto: "Seguir tema",
     sys_brand_logo: "Mostrar área de marca",
     sys_brand_logo_desc:
         "Oculta el logo y el nombre sobre las pestañas; el menú sube automáticamente",
@@ -412,9 +413,9 @@ export const es: typeof zhCN = {
     sys_app_icon_invalid: "Elige una imagen PNG válida",
     sys_ui_style: "Estilo visual",
     sys_ui_style_desc: "Elige entre las paletas oscuras planas integradas",
-    sys_ui_style_classic: "Negro clásico",
-    sys_ui_style_charcoal: "Carbón oscuro",
-    sys_ui_style_slate: "Pizarra oscuro",
+    sys_ui_style_classic: "Obsidian",
+    sys_ui_style_charcoal: "Charcoal",
+    sys_ui_style_slate: "Slate",
     sys_accent_nav: "Resaltar barra lateral con color de énfasis",
     sys_accent_nav_desc:
         "Resalta el elemento activo de la barra lateral con el color de énfasis en lugar de un fondo neutro",

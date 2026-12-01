@@ -11,8 +11,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import type { LangMode, DisplaySettings, AccentColor, UiStyle } from "../display";
-import { ACCENT_PALETTES } from "../display";
+import type {
+    LangMode,
+    DisplaySettings,
+    AccentColor,
+    FixedAccentColor,
+    UiStyle,
+} from "../display";
+import { ACCENT_PALETTES, THEME_ACCENT_SWATCHES } from "../display";
 import { useI18n } from "../i18n";
 import type { I18nKey } from "../i18n";
 
@@ -1089,7 +1095,7 @@ function PlayerPathRow({
 
 // ── Accent color picker row ────────────────────────────────────────────────────
 
-const ACCENT_NAMES: Record<AccentColor, string> = {
+const ACCENT_NAMES: Record<FixedAccentColor, string> = {
     blue: "蓝色",
     indigo: "靛蓝",
     purple: "紫色",
@@ -1101,13 +1107,18 @@ const ACCENT_NAMES: Record<AccentColor, string> = {
 };
 
 function AccentColorRow({
+    uiStyle,
     value,
     onChange,
 }: {
+    uiStyle: UiStyle;
     value: AccentColor;
     onChange: (v: AccentColor) => void;
 }) {
     const t = useI18n();
+    const [swatchLight, swatchDark] =
+        THEME_ACCENT_SWATCHES[uiStyle] ?? THEME_ACCENT_SWATCHES.classic;
+    const autoActive = value === "auto";
     return (
         <div className="row">
             <div className="row-label">
@@ -1115,8 +1126,45 @@ function AccentColorRow({
                 <div className="row-desc">{t("sys_accent_desc")}</div>
             </div>
             <div className="row-control">
-                <div style={{ display: "flex", gap: 7, flexWrap: "wrap" }}>
-                    {(Object.keys(ACCENT_PALETTES) as AccentColor[]).map((key) => {
+                <div
+                    style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 7,
+                        flexWrap: "wrap",
+                    }}
+                >
+                    <button
+                        key="auto"
+                        title={t("sys_accent_auto")}
+                        aria-label={t("sys_accent_auto")}
+                        onClick={() => onChange("auto")}
+                        style={{
+                            width: 24,
+                            height: 24,
+                            borderRadius: "50%",
+                            background: `linear-gradient(135deg, ${swatchLight} 0% 50%, ${swatchDark} 50% 100%)`,
+                            border: "none",
+                            boxShadow: autoActive
+                                ? `0 0 0 2px var(--surface), 0 0 0 4px ${swatchDark}`
+                                : "none",
+                            cursor: "pointer",
+                            padding: 0,
+                            flexShrink: 0,
+                            transition: "box-shadow 0.15s",
+                            outline: "none",
+                        }}
+                    />
+                    <span
+                        aria-hidden="true"
+                        style={{
+                            width: 1,
+                            height: 14,
+                            background: "var(--border)",
+                            flexShrink: 0,
+                        }}
+                    />
+                    {(Object.keys(ACCENT_PALETTES) as FixedAccentColor[]).map((key) => {
                         const [light] = ACCENT_PALETTES[key];
                         const active = value === key;
                         return (
@@ -2430,7 +2478,8 @@ function SystemSection({
                     onChange={(v) => onDisplayChange({ lang: v as LangMode })}
                 />
                 <AccentColorRow
-                    value={display.accentColor ?? "blue"}
+                    uiStyle={display.uiStyle ?? "classic"}
+                    value={display.accentColor ?? "auto"}
                     onChange={(v) => onDisplayChange({ accentColor: v })}
                 />
                 <ToggleRow

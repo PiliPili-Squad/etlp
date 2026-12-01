@@ -382,6 +382,7 @@ export const tr: typeof zhCN = {
     sys_accent: "Vurgu Rengi",
     sys_accent_desc:
         "Arayüz vurgu rengi — düğmeleri, etkin durumları ve simgeleri etkiler",
+    sys_accent_auto: "Temayı takip et",
     sys_brand_logo: "Marka alanını göster",
     sys_brand_logo_desc:
         "Sekmelerin üstündeki marka logosunu ve adını gizler; menü otomatik olarak yukarı çıkar",
@@ -400,9 +401,9 @@ export const tr: typeof zhCN = {
     sys_app_icon_invalid: "Geçerli bir PNG görseli seçin",
     sys_ui_style: "Görsel Stil",
     sys_ui_style_desc: "Yerleşik düz koyu renk paletlerinden seçin",
-    sys_ui_style_classic: "Klasik Siyah",
-    sys_ui_style_charcoal: "Koyu Kömür",
-    sys_ui_style_slate: "Koyu Arduvaz",
+    sys_ui_style_classic: "Obsidian",
+    sys_ui_style_charcoal: "Charcoal",
+    sys_ui_style_slate: "Slate",
     sys_accent_nav: "Kenar Çubuğunda Vurgu Rengi",
     sys_accent_nav_desc:
         "Etkin kenar çubuğu öğesini nötr arka plan yerine vurgu rengiyle öne çıkarır",
