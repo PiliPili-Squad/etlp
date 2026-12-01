@@ -2457,13 +2457,23 @@ function SystemSection({
                     placeholder={t("app_name")}
                     onCommit={(v) => onDisplayChange({ customBrandName: v.trim() })}
                 />
-                <SegmentedRow
+                <SelectRow
                     label={t("sys_ui_style")}
                     desc={t("sys_ui_style_desc")}
                     value={display.uiStyle ?? "classic"}
                     options={[
                         { value: "classic", label: t("sys_ui_style_classic") },
+                        { value: "charcoal", label: t("sys_ui_style_charcoal") },
                         { value: "slate", label: t("sys_ui_style_slate") },
+                        { value: "vesper", label: "Vesper" },
+                        { value: "github-dark", label: "GitHub Dark" },
+                        { value: "vscode", label: "VS Code Dark+" },
+                        { value: "one-dark", label: "One Dark Pro" },
+                        { value: "tokyo-night", label: "Tokyo Night" },
+                        { value: "catppuccin", label: "Catppuccin Mocha" },
+                        { value: "dracula", label: "Dracula" },
+                        { value: "everforest", label: "Everforest" },
+                        { value: "nord", label: "Nord" },
                     ]}
                     onChange={(v) => onDisplayChange({ uiStyle: v as UiStyle })}
                 />

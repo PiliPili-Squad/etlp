@@ -402,6 +402,14 @@ export const uk: typeof zhCN = {
     sys_app_icon_too_small:
         "Роздільність зображення замала ({size}); потрібно щонайменше 512x512",
     sys_app_icon_invalid: "Виберіть коректне PNG-зображення",
+    sys_ui_style: "Візуальний стиль",
+    sys_ui_style_desc: "Оберіть вбудовану темну палітру кольорів",
+    sys_ui_style_classic: "Класичний чорний",
+    sys_ui_style_charcoal: "Темно-вугільний",
+    sys_ui_style_slate: "Темно-сланцевий",
+    sys_accent_nav: "Акцентний колір у бічній панелі",
+    sys_accent_nav_desc:
+        "Виділяти активний пункт бічної панелі акцентним кольором замість нейтрального фону",
     sys_material_opacity: "Інтенсивність матеріалу",
     sys_material_opacity_desc:
         "0% зливається з основою вікна, 100% показує найщільніший матеріал панелі",

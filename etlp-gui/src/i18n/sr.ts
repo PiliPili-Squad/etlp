@@ -396,6 +396,14 @@ export const sr: typeof zhCN = {
     sys_app_icon_too_small:
         "Резолуција слике је прениска ({size}); потребно је најмање 512x512",
     sys_app_icon_invalid: "Изаберите важећу PNG слику",
+    sys_ui_style: "Vizuelni stil",
+    sys_ui_style_desc: "Izaberite neku od ugrađenih tamnih paleta boja",
+    sys_ui_style_classic: "Klasična crna",
+    sys_ui_style_charcoal: "Tamni ugalj",
+    sys_ui_style_slate: "Tamno plavo-siva",
+    sys_accent_nav: "Boja isticanja u bočnoj traci",
+    sys_accent_nav_desc:
+        "Ističe aktivnu stavku bočne trake bojom isticanja umesto neutralne pozadine",
     sys_material_opacity: "Интензитет материјала",
     sys_material_opacity_desc:
         "0% се стапа са основом прозора, 100% приказује најпунији материјал панела",

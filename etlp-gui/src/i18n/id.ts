@@ -401,6 +401,14 @@ export const id: typeof zhCN = {
     sys_app_icon_too_small:
         "Resolusi gambar terlalu rendah ({size}); minimal 512x512 diperlukan",
     sys_app_icon_invalid: "Pilih gambar PNG yang valid",
+    sys_ui_style: "Gaya Visual",
+    sys_ui_style_desc: "Pilih dari palet warna gelap datar bawaan",
+    sys_ui_style_classic: "Hitam Klasik",
+    sys_ui_style_charcoal: "Arang Gelap",
+    sys_ui_style_slate: "Biru Abu Gelap",
+    sys_accent_nav: "Warna Aksen di Bilah Samping",
+    sys_accent_nav_desc:
+        "Sorot item bilah samping aktif dengan warna aksen alih-alih latar netral",
     sys_material_opacity: "Kekuatan Material",
     sys_material_opacity_desc:
         "0% menyatu dengan dasar jendela; 100% menampilkan material panel paling solid",

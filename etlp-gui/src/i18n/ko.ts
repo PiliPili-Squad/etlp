@@ -388,6 +388,14 @@ export const ko: typeof zhCN = {
     sys_app_icon_too_small:
         "이미지 해상도가 너무 낮습니다({size}). 최소 512x512가 필요합니다",
     sys_app_icon_invalid: "유효한 PNG 이미지를 선택하세요",
+    sys_ui_style: "시각 스타일",
+    sys_ui_style_desc: "기본 제공 플랫 다크 색상 팔레트 중에서 선택",
+    sys_ui_style_classic: "클래식 블랙",
+    sys_ui_style_charcoal: "차콜 다크",
+    sys_ui_style_slate: "슬레이트 다크",
+    sys_accent_nav: "사이드바 선택 항목 강조색 사용",
+    sys_accent_nav_desc:
+        "켜면 선택된 사이드바 항목을 중립 배경 대신 강조색으로 표시합니다",
     sys_material_opacity: "재질 강도",
     sys_material_opacity_desc:
         "0%는 창 기본색과 어우러지고, 100%는 가장 단단한 패널 재질을 표시합니다",

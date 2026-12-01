@@ -484,12 +484,21 @@ fn persist_window_state(window: &tauri::Window) {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn apply_window_material(window: &tauri::WebviewWindow, style: &str) {
     // Keep the native window opaque (alpha = 255) on all styles so WebView2
-    // stays on its opaque compositing fast path; only sync the base color to
-    // avoid flashes around the active palette.
-    let color = if style == "slate" {
-        tauri::window::Color(25, 29, 38, 255)
-    } else {
-        tauri::window::Color(13, 13, 15, 255)
+    // stays on its opaque compositing fast path; sync the base color to match
+    // the active flat theme.
+    let color = match style {
+        "charcoal" => tauri::window::Color(24, 24, 27, 255),
+        "slate" => tauri::window::Color(25, 29, 38, 255),
+        "vesper" => tauri::window::Color(16, 16, 16, 255),
+        "github-dark" => tauri::window::Color(13, 17, 23, 255),
+        "vscode" => tauri::window::Color(30, 30, 30, 255),
+        "one-dark" => tauri::window::Color(40, 44, 52, 255),
+        "tokyo-night" => tauri::window::Color(26, 27, 38, 255),
+        "catppuccin" => tauri::window::Color(30, 30, 46, 255),
+        "dracula" => tauri::window::Color(40, 42, 54, 255),
+        "everforest" => tauri::window::Color(45, 53, 59, 255),
+        "nord" => tauri::window::Color(46, 52, 64, 255),
+        _ => tauri::window::Color(13, 13, 15, 255),
     };
     if let Err(e) = window.set_background_color(Some(color)) {
         eprintln!("[etlp] opaque background: {e}");

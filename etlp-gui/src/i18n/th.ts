@@ -388,6 +388,13 @@ export const th: typeof zhCN = {
     sys_app_icon_reset_done: "กู้คืนไอคอนเริ่มต้นแล้ว",
     sys_app_icon_too_small: "ความละเอียดภาพต่ำเกินไป ({size}); ต้องมีอย่างน้อย 512x512",
     sys_app_icon_invalid: "โปรดเลือกภาพ PNG ที่ถูกต้อง",
+    sys_ui_style: "สไตล์ภาพ",
+    sys_ui_style_desc: "เลือกจากชุดสีโทนมืดแบบเรียบในตัว",
+    sys_ui_style_classic: "ดำคลาสสิก",
+    sys_ui_style_charcoal: "เทาเข้มถ่าน",
+    sys_ui_style_slate: "เทาน้ำเงินเข้ม",
+    sys_accent_nav: "ใช้สีเน้นกับเมนูด้านข้างที่เลือก",
+    sys_accent_nav_desc: "ไฮไลต์รายการแถบด้านข้างที่เลือกด้วยสีเน้นแทนพื้นหลังสีกลาง",
     sys_material_opacity: "ความเข้มของวัสดุ",
     sys_material_opacity_desc:
         "0% กลืนกับพื้นหลังหน้าต่าง, 100% แสดงพื้นผิวแผงที่แน่นที่สุด",

@@ -410,6 +410,14 @@ export const de: typeof zhCN = {
     sys_app_icon_too_small:
         "Bildauflösung ist zu niedrig ({size}); mindestens 512x512 erforderlich",
     sys_app_icon_invalid: "Bitte ein gültiges PNG-Bild wählen",
+    sys_ui_style: "Visueller Stil",
+    sys_ui_style_desc: "Aus integrierten flachen dunklen Farbpaletten wählen",
+    sys_ui_style_classic: "Klassisches Schwarz",
+    sys_ui_style_charcoal: "Anthrazit Dunkel",
+    sys_ui_style_slate: "Schieferblau Dunkel",
+    sys_accent_nav: "Aktiven Seitenleisteneintrag hervorheben",
+    sys_accent_nav_desc:
+        "Aktiven Eintrag in der Seitenleiste mit Akzentfarbe statt neutralem Hintergrund hervorheben",
     sys_material_opacity: "Materialstärke",
     sys_material_opacity_desc:
         "0% verschmilzt mit der Fenstergrundfarbe, 100% zeigt das kräftigste Panelmaterial",

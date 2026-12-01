@@ -402,6 +402,14 @@ export const sk: typeof zhCN = {
     sys_app_icon_too_small:
         "Rozlíšenie obrázka je príliš nízke ({size}); vyžaduje sa aspoň 512x512",
     sys_app_icon_invalid: "Vyberte platný PNG obrázok",
+    sys_ui_style: "Vizuálny štýl",
+    sys_ui_style_desc: "Vyberte si zo vstavaných plochých tmavých paliet",
+    sys_ui_style_classic: "Klasická čierna",
+    sys_ui_style_charcoal: "Tmavý antracit",
+    sys_ui_style_slate: "Tmavá bridlica",
+    sys_accent_nav: "Farba zvýraznenia v bočnom paneli",
+    sys_accent_nav_desc:
+        "Zvýrazní aktívnu položku bočného panela akcentovou farbou namiesto neutrálneho pozadia",
     sys_material_opacity: "Intenzita materiálu",
     sys_material_opacity_desc:
         "0% splýva so základom okna, 100% zobrazí najhutnejší materiál panela",

@@ -388,6 +388,14 @@ export const ja: typeof zhCN = {
     sys_app_icon_reset_done: "既定のアイコンに戻しました",
     sys_app_icon_too_small: "画像の解像度が低すぎます（{size}）。512x512 以上が必要です",
     sys_app_icon_invalid: "有効な PNG 画像を選択してください",
+    sys_ui_style: "ビジュアルスタイル",
+    sys_ui_style_desc: "内蔵のフラットなダークカラーパレットから選択",
+    sys_ui_style_classic: "クラシックブラック",
+    sys_ui_style_charcoal: "チャコールダーク",
+    sys_ui_style_slate: "スレートダーク",
+    sys_accent_nav: "サイドバー選択項目にアクセントカラーを使用",
+    sys_accent_nav_desc:
+        "オンにすると選択中のサイドバー項目をアクセントカラーで強調表示します",
     sys_material_opacity: "マテリアル強度",
     sys_material_opacity_desc:
         "0% はウィンドウの基調色になじみ、100% は最も濃いパネル素材を表示します",

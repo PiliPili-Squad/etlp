@@ -410,6 +410,14 @@ export const es: typeof zhCN = {
     sys_app_icon_too_small:
         "La resolución de la imagen es demasiado baja ({size}); se requiere al menos 512x512",
     sys_app_icon_invalid: "Elige una imagen PNG válida",
+    sys_ui_style: "Estilo visual",
+    sys_ui_style_desc: "Elige entre las paletas oscuras planas integradas",
+    sys_ui_style_classic: "Negro clásico",
+    sys_ui_style_charcoal: "Carbón oscuro",
+    sys_ui_style_slate: "Pizarra oscuro",
+    sys_accent_nav: "Resaltar barra lateral con color de énfasis",
+    sys_accent_nav_desc:
+        "Resalta el elemento activo de la barra lateral con el color de énfasis en lugar de un fondo neutro",
     sys_material_opacity: "Intensidad del material",
     sys_material_opacity_desc:
         "0% se integra con la base de la ventana; 100% muestra el material de panel más sólido",

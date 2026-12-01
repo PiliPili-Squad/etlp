@@ -414,6 +414,14 @@ export const fr: typeof zhCN = {
     sys_app_icon_too_small:
         "La résolution de l'image est trop faible ({size}) ; 512x512 minimum requis",
     sys_app_icon_invalid: "Choisissez une image PNG valide",
+    sys_ui_style: "Style visuel",
+    sys_ui_style_desc: "Choisir parmi les palettes sombres unifiées intégrées",
+    sys_ui_style_classic: "Noir classique",
+    sys_ui_style_charcoal: "Charbon sombre",
+    sys_ui_style_slate: "Ardoise sombre",
+    sys_accent_nav: "Couleur d’accent dans la barre latérale",
+    sys_accent_nav_desc:
+        "Mettre en évidence l’élément actif de la barre latérale avec la couleur d’accent au lieu d’un fond neutre",
     sys_material_opacity: "Intensité du matériau",
     sys_material_opacity_desc:
         "0% se fond dans la base de la fenêtre ; 100% affiche le matériau de panneau le plus dense",

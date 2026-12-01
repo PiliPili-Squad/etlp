@@ -391,6 +391,14 @@ export const ar: typeof zhCN = {
     sys_app_icon_reset_done: "تمت استعادة الأيقونة الافتراضية",
     sys_app_icon_too_small: "دقة الصورة منخفضة جدًا ({size})؛ يلزم 512x512 على الأقل",
     sys_app_icon_invalid: "اختر صورة PNG صالحة",
+    sys_ui_style: "النمط البصري",
+    sys_ui_style_desc: "اختر من بين لوحات الألوان الداكنة المسطحة المدمجة",
+    sys_ui_style_classic: "أسود كلاسيكي",
+    sys_ui_style_charcoal: "رمادي فحمي داكن",
+    sys_ui_style_slate: "أزرق رمادي داكن",
+    sys_accent_nav: "تمييز عنصر الشريط الجانبي بلون التمييز",
+    sys_accent_nav_desc:
+        "إبراز العنصر النشط في الشريط الجانبي بلون التمييز بدلاً من الخلفية المحايدة",
     sys_material_opacity: "كثافة المادة",
     sys_material_opacity_desc:
         "0% يندمج مع قاعدة النافذة، و100% يعرض أكثر مواد اللوحة صلابة",

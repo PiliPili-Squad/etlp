@@ -429,8 +429,9 @@ export const en: typeof zhCN = {
         "Image resolution is too low ({size}); at least 512x512 is required",
     sys_app_icon_invalid: "Choose a valid PNG image",
     sys_ui_style: "Visual Style",
-    sys_ui_style_desc: "Switch between Classic Black and Slate Dark palettes",
+    sys_ui_style_desc: "Choose from built-in flat dark color palettes",
     sys_ui_style_classic: "Classic Black",
+    sys_ui_style_charcoal: "Charcoal Dark",
     sys_ui_style_slate: "Slate Dark",
     sys_accent_nav: "Accent Active Sidebar Item",
     sys_accent_nav_desc:

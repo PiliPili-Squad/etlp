@@ -381,6 +381,13 @@ export const he: typeof zhCN = {
     sys_app_icon_reset_done: "סמל ברירת המחדל שוחזר",
     sys_app_icon_too_small: "רזולוציית התמונה נמוכה מדי ({size}); נדרש לפחות 512x512",
     sys_app_icon_invalid: "בחר תמונת PNG תקינה",
+    sys_ui_style: "סגנון חזותי",
+    sys_ui_style_desc: "בחר מתוך ערכות הצבעים הכהות האחידות המובנות",
+    sys_ui_style_classic: "שחור קלאסי",
+    sys_ui_style_charcoal: "פחם כהה",
+    sys_ui_style_slate: "אפור-כחול כהה",
+    sys_accent_nav: "הדגשת פריט פעיל בצבע הדגשה",
+    sys_accent_nav_desc: "הדגש את הפריט הפעיל בסרגל הצד בצבע ההדגשה במקום רקע ניטרלי",
     sys_material_opacity: "עוצמת החומר",
     sys_material_opacity_desc:
         "0% משתלב עם בסיס החלון, 100% מציג את חומר הלוח המוצק ביותר",

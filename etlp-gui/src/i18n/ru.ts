@@ -402,6 +402,14 @@ export const ru: typeof zhCN = {
     sys_app_icon_too_small:
         "Разрешение изображения слишком низкое ({size}); требуется минимум 512x512",
     sys_app_icon_invalid: "Выберите корректное PNG-изображение",
+    sys_ui_style: "Визуальный стиль",
+    sys_ui_style_desc: "Выбор встроенной тёмной цветовой палитры",
+    sys_ui_style_classic: "Классический чёрный",
+    sys_ui_style_charcoal: "Тёмно-угольный",
+    sys_ui_style_slate: "Тёмно-сланцевый",
+    sys_accent_nav: "Акцентный цвет в боковой панели",
+    sys_accent_nav_desc:
+        "Выделять активный пункт боковой панели акцентным цветом вместо нейтрального фона",
     sys_material_opacity: "Интенсивность материала",
     sys_material_opacity_desc:
         "0% сливается с основой окна, 100% показывает самый плотный материал панели",

@@ -407,6 +407,14 @@ export const pl: typeof zhCN = {
     sys_app_icon_too_small:
         "Rozdzielczość obrazu jest za niska ({size}); wymagane co najmniej 512x512",
     sys_app_icon_invalid: "Wybierz prawidłowy obraz PNG",
+    sys_ui_style: "Styl wizualny",
+    sys_ui_style_desc: "Wybierz spośród wbudowanych płaskich ciemnych palet",
+    sys_ui_style_classic: "Klasyczna czerń",
+    sys_ui_style_charcoal: "Ciemny grafit",
+    sys_ui_style_slate: "Ciemny łupek",
+    sys_accent_nav: "Kolor akcentu na pasku bocznym",
+    sys_accent_nav_desc:
+        "Wyróżniaj aktywny element paska bocznego kolorem akcentu zamiast neutralnego tła",
     sys_material_opacity: "Intensywność materiału",
     sys_material_opacity_desc:
         "0% stapia się z bazą okna, 100% pokazuje najbardziej zwartą powierzchnię panelu",

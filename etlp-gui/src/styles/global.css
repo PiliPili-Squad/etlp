@@ -156,64 +156,161 @@
     --shadow-md: 0 12px 28px rgba(0, 0, 0, 0.18);
 }
 
-/* ── Classic pure-black dark style (pre-glass macOS Dark palette) ─────── */
+/* ── Unified borderless dark palettes (`data-ui-style`) ─────────────────
+   Every palette shares the same flat, borderless shell structure as Slate Dark:
+   titlebar, sidebar, content, and cards all render on one unified base color
+   with subtle row dividers and optional material-strength blending. */
 :root[data-ui-style="classic"] {
-    --window-bg: #0d0d0f;
-    --window-tint: #0d0d0f;
-    --pane-bg: #1c1c1e;
-    --material-surface: #0d0d0f;
-    --material-layer-surface: #1c1c1e;
-    --sidebar-bg: #1c1c1e;
-    --pane-border: rgba(255, 255, 255, 0.08);
-    --bg: #0d0d0f;
-    --surface: #1c1c1e;
-    --surface-alt: #2c2c2e;
-    --surface-hover: #3a3a3c;
-    --surface-strong: #1c1c1e;
-    --overview-meta-bg: #2c2c2e;
-    --bg-2: #2c2c2e;
-    --bg-hover: #3a3a3c;
-    --bg-input: #2c2c2e;
-    --border: rgba(255, 255, 255, 0.08);
+    --material-surface: #18181b;
+    --material-layer-surface: #0d0d0f;
+    --surface: #0d0d0f;
+    --surface-alt: #18181b;
+    --surface-strong: #0d0d0f;
+    --overview-meta-bg: #18181b;
+    --bg-2: #18181b;
+    --border: rgba(255, 255, 255, 0.05);
+    --border-row: rgba(255, 255, 255, 0.045);
+    --toggle-off: rgba(140, 151, 160, 0.22);
+}
+
+:root[data-ui-style="charcoal"] {
+    --material-surface: #242429;
+    --material-layer-surface: #18181b;
+    --surface: #18181b;
+    --surface-alt: #242429;
+    --surface-strong: #18181b;
+    --overview-meta-bg: #242429;
+    --bg-2: #242429;
+    --text: #f4f4f5;
+    --border: rgba(255, 255, 255, 0.055);
     --border-row: rgba(255, 255, 255, 0.05);
-    --toggle-on: var(--accent);
-    --toggle-off: #3a3a3c;
-    --shadow-sm: 0 1px 4px rgba(0, 0, 0, 0.4), 0 0 0 1px rgba(255, 255, 255, 0.04);
-    --shadow-md: 0 4px 20px rgba(0, 0, 0, 0.5);
+    --toggle-off: rgba(161, 161, 170, 0.26);
 }
 
-:root[data-ui-style="classic"] body {
-    background: #0d0d0f;
+:root[data-ui-style="vesper"] {
+    --material-surface: #1c1c1c;
+    --material-layer-surface: #101010;
+    --surface: #101010;
+    --surface-alt: #1c1c1c;
+    --surface-strong: #101010;
+    --overview-meta-bg: #1c1c1c;
+    --bg-2: #1c1c1c;
+    --text: #f5f5f5;
+    --border: rgba(255, 255, 255, 0.05);
+    --border-row: rgba(255, 255, 255, 0.045);
+    --toggle-off: rgba(160, 160, 160, 0.24);
 }
 
-:root[data-ui-style="classic"] .app {
-    --app-shell-bg: #0d0d0f;
-    background: #0d0d0f;
+:root[data-ui-style="github-dark"] {
+    --material-surface: #161b22;
+    --material-layer-surface: #0d1117;
+    --surface: #0d1117;
+    --surface-alt: #161b22;
+    --surface-strong: #0d1117;
+    --overview-meta-bg: #161b22;
+    --bg-2: #161b22;
+    --text: #e6edf3;
+    --border: rgba(240, 246, 252, 0.06);
+    --border-row: rgba(240, 246, 252, 0.05);
+    --toggle-off: rgba(139, 148, 158, 0.28);
 }
 
-:root[data-ui-style="classic"] .sidebar {
-    background: #1c1c1e;
-    border-inline-end: 1px solid var(--border);
+:root[data-ui-style="vscode"] {
+    --material-surface: #282828;
+    --material-layer-surface: #1e1e1e;
+    --surface: #1e1e1e;
+    --surface-alt: #282828;
+    --surface-strong: #1e1e1e;
+    --overview-meta-bg: #282828;
+    --bg-2: #282828;
+    --text: #e0e0e0;
+    --border: rgba(255, 255, 255, 0.06);
+    --border-row: rgba(255, 255, 255, 0.055);
+    --toggle-off: rgba(160, 160, 160, 0.28);
 }
 
-:root[data-ui-style="classic"] .settings-group,
-:root[data-ui-style="classic"] .log-container,
-:root[data-ui-style="classic"] .modal-card,
-:root[data-ui-style="classic"] .confirm-card,
-:root[data-ui-style="classic"] .update-result,
-:root[data-ui-style="classic"] .update-banner,
-:root[data-ui-style="classic"] .overview-hero {
-    --material-layer-bg: color-mix(
-        in srgb,
-        var(--surface) var(--material-opacity-percent),
-        var(--bg)
-    );
-    border-color: var(--border);
+:root[data-ui-style="one-dark"] {
+    --material-surface: #323842;
+    --material-layer-surface: #282c34;
+    --surface: #282c34;
+    --surface-alt: #323842;
+    --surface-strong: #282c34;
+    --overview-meta-bg: #323842;
+    --bg-2: #323842;
+    --text: #dcdfe4;
+    --border: rgba(171, 178, 191, 0.07);
+    --border-row: rgba(171, 178, 191, 0.06);
+    --toggle-off: rgba(171, 178, 191, 0.25);
 }
 
-:root[data-ui-style="classic"] .input {
-    background: var(--bg-input);
-    border-color: var(--border);
+:root[data-ui-style="tokyo-night"] {
+    --material-surface: #24283b;
+    --material-layer-surface: #1a1b26;
+    --surface: #1a1b26;
+    --surface-alt: #24283b;
+    --surface-strong: #1a1b26;
+    --overview-meta-bg: #24283b;
+    --bg-2: #24283b;
+    --text: #c0caf5;
+    --border: rgba(192, 202, 245, 0.06);
+    --border-row: rgba(192, 202, 245, 0.05);
+    --toggle-off: rgba(122, 162, 247, 0.22);
+}
+
+:root[data-ui-style="catppuccin"] {
+    --material-surface: #2a2b3d;
+    --material-layer-surface: #1e1e2e;
+    --surface: #1e1e2e;
+    --surface-alt: #2a2b3d;
+    --surface-strong: #1e1e2e;
+    --overview-meta-bg: #2a2b3d;
+    --bg-2: #2a2b3d;
+    --text: #cdd6f4;
+    --border: rgba(205, 214, 244, 0.065);
+    --border-row: rgba(205, 214, 244, 0.055);
+    --toggle-off: rgba(147, 153, 178, 0.26);
+}
+
+:root[data-ui-style="dracula"] {
+    --material-surface: #343746;
+    --material-layer-surface: #282a36;
+    --surface: #282a36;
+    --surface-alt: #343746;
+    --surface-strong: #282a36;
+    --overview-meta-bg: #343746;
+    --bg-2: #343746;
+    --text: #f8f8f2;
+    --border: rgba(248, 248, 242, 0.065);
+    --border-row: rgba(248, 248, 242, 0.055);
+    --toggle-off: rgba(189, 147, 249, 0.22);
+}
+
+:root[data-ui-style="everforest"] {
+    --material-surface: #374145;
+    --material-layer-surface: #2d353b;
+    --surface: #2d353b;
+    --surface-alt: #374145;
+    --surface-strong: #2d353b;
+    --overview-meta-bg: #374145;
+    --bg-2: #374145;
+    --text: #d3c6aa;
+    --border: rgba(211, 198, 170, 0.075);
+    --border-row: rgba(211, 198, 170, 0.06);
+    --toggle-off: rgba(167, 192, 128, 0.22);
+}
+
+:root[data-ui-style="nord"] {
+    --material-surface: #3b4252;
+    --material-layer-surface: #2e3440;
+    --surface: #2e3440;
+    --surface-alt: #3b4252;
+    --surface-strong: #2e3440;
+    --overview-meta-bg: #3b4252;
+    --bg-2: #3b4252;
+    --text: #eceff4;
+    --border: rgba(236, 239, 244, 0.07);
+    --border-row: rgba(236, 239, 244, 0.06);
+    --toggle-off: rgba(136, 192, 208, 0.22);
 }
 
 /* Material helpers keep text fully opaque while only the translucent layers

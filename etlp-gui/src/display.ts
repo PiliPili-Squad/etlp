@@ -9,7 +9,42 @@ export type AccentColor =
     | "green";
 
 export type ThemeMode = "system" | "light" | "dark";
-export type UiStyle = "classic" | "slate";
+export type UiStyle =
+    | "classic"
+    | "charcoal"
+    | "slate"
+    | "vesper"
+    | "github-dark"
+    | "vscode"
+    | "one-dark"
+    | "tokyo-night"
+    | "catppuccin"
+    | "dracula"
+    | "everforest"
+    | "nord";
+
+const VALID_UI_STYLES: ReadonlySet<string> = new Set<UiStyle>([
+    "classic",
+    "charcoal",
+    "slate",
+    "vesper",
+    "github-dark",
+    "vscode",
+    "one-dark",
+    "tokyo-night",
+    "catppuccin",
+    "dracula",
+    "everforest",
+    "nord",
+]);
+
+function normalizeUiStyle(value: unknown): UiStyle {
+    if (value === "glass") return "slate";
+    if (typeof value === "string" && VALID_UI_STYLES.has(value)) {
+        return value as UiStyle;
+    }
+    return "classic";
+}
 export type LangMode =
     | "system"
     | "zh-CN"
@@ -146,10 +181,7 @@ export function loadDisplay(): DisplaySettings {
                 : storedOpacity;
             return {
                 ...parsed,
-                uiStyle:
-                    parsed.uiStyle === "slate" || parsed.uiStyle === "glass"
-                        ? "slate"
-                        : "classic",
+                uiStyle: normalizeUiStyle(parsed.uiStyle),
                 accentSidebarActive: parsed.accentSidebarActive === true,
                 customBrandName:
                     typeof parsed.customBrandName === "string"
@@ -176,7 +208,7 @@ export function applyDisplay(s: DisplaySettings) {
     const root = document.documentElement;
     // Light mode is not yet ready; force dark unconditionally.
     root.setAttribute("data-theme", "dark");
-    root.setAttribute("data-ui-style", s.uiStyle === "slate" ? "slate" : "classic");
+    root.setAttribute("data-ui-style", normalizeUiStyle(s.uiStyle));
     root.setAttribute("data-accent-nav", s.accentSidebarActive ? "true" : "false");
     root.setAttribute("dir", isRTL(s.lang) ? "rtl" : "ltr");
 
