@@ -149,6 +149,11 @@ pub struct PlayerManager {
     playlist_durations: Arc<Mutex<HashMap<String, i64>>>,
     /// Active episode currently playing in mpv, updated live by loops.
     active_episode: Arc<Mutex<Option<String>>>,
+    /// Redirect-resolved stream URLs (`resolved_url -> episode_key`) populated
+    /// live by [`redirect_next_ep_loop`] and shared with the progress/title
+    /// loops so replaced playlist entries without `#EXTINF` titles remain
+    /// identifiable.
+    resolved_urls: Arc<Mutex<HashMap<String, String>>>,
     /// Set to `true` by the realtime feedback loop when it successfully sends
     /// the initial `Sessions/Playing` (Start) event. `write_progress` reads
     /// this to avoid sending a redundant Start when the loop already ran.
@@ -173,6 +178,7 @@ impl PlayerManager {
             completed_episodes: Arc::new(Mutex::new(HashMap::new())),
             playlist_durations: Arc::new(Mutex::new(HashMap::new())),
             active_episode: Arc::new(Mutex::new(initial_active)),
+            resolved_urls: Arc::new(Mutex::new(HashMap::new())),
             realtime_started: Arc::new(AtomicBool::new(false)),
             disable_progress_report: false,
         }
@@ -277,8 +283,13 @@ impl PlayerManager {
         }
 
         // Single-file playback: no playlist loop ran, so use the precise final
-        // position for the opened episode.
-        if !have_playlist_data && let Some(sec) = final_stop {
+        // position for the opened episode. Skip when `active_title` was
+        // cleared (multi-episode session exited on an external video before
+        // any episode position was captured).
+        if !have_playlist_data
+            && active_title.is_some()
+            && let Some(sec) = final_stop
+        {
             self.stop_times.insert(self.data.media_title.clone(), sec);
         }
     }
@@ -490,9 +501,10 @@ impl PlayerManager {
         let realtime_started = self.realtime_started.clone();
         let disable_progress_report = self.disable_progress_report;
         let ordered_playlist = self.ordered_playlist.clone();
+        let resolved_urls = self.resolved_urls.clone();
 
         if !disable_progress_report {
-            tokio::spawn(realtime_playing_feedback_loop(
+            tokio::spawn(realtime_playing_feedback_loop_inner(
                 data,
                 client.clone(),
                 http2,
@@ -502,9 +514,13 @@ impl PlayerManager {
                 realtime_started,
                 self.playlist_stops.clone(),
                 self.completed_episodes.clone(),
+                resolved_urls.clone(),
             ));
         }
-        tokio::spawn(force_playlist_title_loop(client.clone()));
+        tokio::spawn(force_playlist_title_loop(
+            client.clone(),
+            resolved_urls.clone(),
+        ));
         // Always track per-episode stop positions so continuously-played later
         // episodes are written back / synced, independent of progress reporting.
         tokio::spawn(playlist_completion_loop(
@@ -515,8 +531,14 @@ impl PlayerManager {
             self.completed_episodes.clone(),
             self.active_episode.clone(),
             self.playlist_durations.clone(),
+            resolved_urls.clone(),
         ));
-        tokio::spawn(redirect_next_ep_loop(client, playlist, http));
+        tokio::spawn(redirect_next_ep_loop(
+            client,
+            playlist,
+            http,
+            resolved_urls,
+        ));
     }
 }
 
@@ -560,13 +582,12 @@ struct VisitContext<'a> {
 
 #[derive(Debug, Default)]
 struct VisitTracker {
-    current: Option<(Option<i64>, String)>,
+    current: Option<String>,
 }
 
 impl VisitTracker {
     fn observe(
         &mut self,
-        pos_idx: Option<i64>,
         title: &str,
         pos_sec: Option<i64>,
         cx: &VisitContext<'_>,
@@ -576,28 +597,25 @@ impl VisitTracker {
             return;
         }
 
-        let is_different = match &self.current {
-            Some((prev_idx, prev_title)) => {
-                if let (Some(a), Some(b)) = (prev_idx, pos_idx) {
-                    a != &b
-                } else {
-                    prev_title != title
-                }
-            }
-            None => true,
-        };
-
-        if is_different {
-            if let Some((_, prev_title)) = self.current.take() {
+        if self.current.as_deref() != Some(title) {
+            if let Some(prev_title) = self.current.take() {
                 Self::settle(&prev_title, cx);
             }
-            self.current = Some((pos_idx, title.to_owned()));
+            self.current = Some(title.to_owned());
         }
 
         if let Some(pos) = pos_sec.filter(|p| *p >= 0)
             && let Ok(mut map) = cx.stops.lock()
         {
             map.insert(title.to_owned(), pos);
+        }
+    }
+
+    /// Settle the currently tracked episode when mpv switches to an entry
+    /// outside this session's playlist (e.g. a manually inserted video).
+    fn leave_current(&mut self, cx: &VisitContext<'_>) {
+        if let Some(prev_title) = self.current.take() {
+            Self::settle(&prev_title, cx);
         }
     }
 
@@ -621,6 +639,249 @@ impl VisitTracker {
     }
 }
 
+/// Compare two media paths, normalizing `/` vs `\` and ASCII case on Windows.
+fn paths_match(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        a == b
+            || a.replace('/', "\\")
+                .eq_ignore_ascii_case(&b.replace('/', "\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Returns `true` when mpv's `playlist/{pos}/filename` matches `ep`.
+fn matches_episode_filename(ep: &PlaybackData, filename: &str) -> bool {
+    if filename.is_empty() {
+        return false;
+    }
+    if ep.media_path == filename
+        || (!ep.stream_url.is_empty() && ep.stream_url == filename)
+        || ep.redirect_url.as_deref() == Some(filename)
+    {
+        return true;
+    }
+    if !ep.file_path.is_empty() && paths_match(&ep.file_path, filename) {
+        return true;
+    }
+    !ep.media_path.starts_with("http") && paths_match(&ep.media_path, filename)
+}
+
+/// Resolve the currently playing mpv entry against `playlist` (and optional
+/// `primary` episode for single-file sessions).
+///
+/// Resolution priority (never trusts `playlist-pos` index against a static
+/// list, since users can reorder, delete, or insert items in mpv's playlist):
+/// 1. `playlist/{pos}/title` (exact match, then `#EXTINF` newline-normalized).
+/// 2. `playlist/{pos}/filename` against `media_path` / `stream_url` /
+///    `redirect_url` / `file_path`.
+/// 3. `media-title` fallback **only** when neither `entry_title` nor
+///    `entry_filename` is available — preventing a stale global
+///    `force-media-title` from misattributing an external playlist item.
+fn resolve_episode_key<'a>(
+    entry_title: Option<&str>,
+    entry_filename: Option<&str>,
+    media_title: Option<&str>,
+    playlist: &'a HashMap<String, PlaybackData>,
+    primary: Option<&'a PlaybackData>,
+    resolved_urls: Option<&HashMap<String, String>>,
+) -> Option<(String, &'a PlaybackData)> {
+    let entry_title = entry_title.filter(|s| !s.is_empty());
+    let entry_filename = entry_filename.filter(|s| !s.is_empty());
+
+    if let Some(t) = entry_title {
+        if let Some(ep) = playlist.get(t) {
+            return Some((t.to_owned(), ep));
+        }
+        if let Some(p) = primary
+            && p.media_title == t
+        {
+            return Some((p.media_title.clone(), p));
+        }
+        // `#EXTINF` replaces '\n' / '\r' with spaces when building the m3u8.
+        if let Some((k, ep)) = playlist
+            .iter()
+            .find(|(k, _)| k.replace(['\n', '\r'], " ") == t)
+        {
+            return Some((k.clone(), ep));
+        }
+        if let Some(p) = primary
+            && p.media_title.replace(['\n', '\r'], " ") == t
+        {
+            return Some((p.media_title.clone(), p));
+        }
+    }
+
+    if let Some(f) = entry_filename {
+        if let Some(key) = resolved_urls.and_then(|m| m.get(f))
+            && let Some(ep) = playlist.get(key)
+        {
+            return Some((key.clone(), ep));
+        }
+        if let Some((k, ep)) = playlist
+            .iter()
+            .find(|(_, ep)| matches_episode_filename(ep, f))
+        {
+            return Some((k.clone(), ep));
+        }
+        if let Some(p) = primary
+            && matches_episode_filename(p, f)
+        {
+            return Some((p.media_title.clone(), p));
+        }
+    }
+
+    // Only fall back to `media-title` when mpv gave us no per-entry identity.
+    if entry_title.is_none()
+        && entry_filename.is_none()
+        && let Some(t) = media_title.filter(|s| !s.is_empty())
+    {
+        if let Some(ep) = playlist.get(t) {
+            return Some((t.to_owned(), ep));
+        }
+        if let Some(p) = primary
+            && p.media_title == t
+        {
+            return Some((p.media_title.clone(), p));
+        }
+    }
+
+    None
+}
+
+enum PollEpisode<'a> {
+    /// Current mpv entry matches a registered episode.
+    Matched { title: String, ep: &'a PlaybackData },
+    /// mpv is actively playing an entry that is not in this session's playlist
+    /// (e.g. a manually inserted external video).
+    Unmatched,
+    /// mpv has not reported a valid playlist entry yet (still loading).
+    Loading,
+    /// mpv IPC disconnected.
+    Disconnected,
+}
+
+/// Query mpv for the currently playing entry and resolve it to a registered
+/// episode without relying on `playlist-pos` indexing into a static list.
+async fn query_current_episode<'a>(
+    client: &MpvClient,
+    playlist: &'a HashMap<String, PlaybackData>,
+    primary: Option<&'a PlaybackData>,
+    resolved_urls: &Mutex<HashMap<String, String>>,
+) -> PollEpisode<'a> {
+    use serde_json::json;
+
+    let playlist_pos = match client
+        .command("get_property", &[json!("playlist-pos")])
+        .await
+    {
+        Ok(Some(v)) => v.as_i64(),
+        Ok(None) => None,
+        Err(_) => return PollEpisode::Disconnected,
+    };
+
+    if let Some(pos) = playlist_pos {
+        // Explicit negative index (e.g. `-1` when idle after deleting all
+        // entries): treat as loading/idle rather than falling back to a
+        // potentially stale `media-title`.
+        if pos < 0 {
+            return PollEpisode::Loading;
+        }
+
+        let entry_title = match client
+            .command("get_property", &[json!(format!("playlist/{pos}/title"))])
+            .await
+        {
+            Ok(Some(v)) => {
+                v.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+            }
+            Ok(None) => None,
+            Err(_) => return PollEpisode::Disconnected,
+        };
+
+        // Fast path: `#EXTINF` title matched directly (1 extra IPC call).
+        if let Some((title, ep)) = resolve_episode_key(
+            entry_title.as_deref(),
+            None,
+            None,
+            playlist,
+            primary,
+            None,
+        ) {
+            return PollEpisode::Matched { title, ep };
+        }
+
+        let entry_filename = match client
+            .command(
+                "get_property",
+                &[json!(format!("playlist/{pos}/filename"))],
+            )
+            .await
+        {
+            Ok(Some(v)) => {
+                v.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+            }
+            Ok(None) => None,
+            Err(_) => return PollEpisode::Disconnected,
+        };
+
+        let media_title = if entry_title.is_none() && entry_filename.is_none() {
+            match client
+                .command("get_property", &[json!("media-title")])
+                .await
+            {
+                Ok(Some(v)) => {
+                    v.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+                }
+                Ok(None) => None,
+                Err(_) => return PollEpisode::Disconnected,
+            }
+        } else {
+            None
+        };
+
+        let resolved_guard = resolved_urls.lock().ok();
+        return match resolve_episode_key(
+            entry_title.as_deref(),
+            entry_filename.as_deref(),
+            media_title.as_deref(),
+            playlist,
+            primary,
+            resolved_guard.as_deref(),
+        ) {
+            Some((title, ep)) => PollEpisode::Matched { title, ep },
+            None if entry_title.is_some() || entry_filename.is_some() => {
+                PollEpisode::Unmatched
+            }
+            None => PollEpisode::Loading,
+        };
+    }
+
+    // `playlist-pos` property unavailable: fall back to `media-title`.
+    let media_title = match client
+        .command("get_property", &[json!("media-title")])
+        .await
+    {
+        Ok(Some(v)) => v.as_str().filter(|s| !s.is_empty()).map(str::to_owned),
+        Ok(None) => None,
+        Err(_) => return PollEpisode::Disconnected,
+    };
+    match resolve_episode_key(
+        None,
+        None,
+        media_title.as_deref(),
+        playlist,
+        primary,
+        None,
+    ) {
+        Some((title, ep)) => PollEpisode::Matched { title, ep },
+        None => PollEpisode::Loading,
+    }
+}
+
 /// Record the latest playback position of every episode an mpv playlist visits,
 /// keyed by media-title, into `stops`, and remember episodes that were left at
 /// or past the completion threshold in `completed`.
@@ -630,14 +891,16 @@ impl VisitTracker {
 /// server, so it runs even when progress reporting is disabled. The captured
 /// positions are merged into `stop_times` by [`PlayerManager::collect_stop_times`]
 /// after the player exits.
+#[allow(clippy::too_many_arguments)]
 pub async fn playlist_completion_loop(
     client: MpvClient,
     playlist: HashMap<String, PlaybackData>,
-    ordered_playlist: Vec<PlaybackData>,
+    _ordered_playlist: Vec<PlaybackData>,
     stops: Arc<Mutex<HashMap<String, i64>>>,
     completed: Arc<Mutex<HashMap<String, i64>>>,
     active_episode: Arc<Mutex<Option<String>>>,
     durations: Arc<Mutex<HashMap<String, i64>>>,
+    resolved_urls: Arc<Mutex<HashMap<String, String>>>,
 ) {
     use serde_json::json;
 
@@ -647,29 +910,38 @@ pub async fn playlist_completion_loop(
 
     let mut tracker = VisitTracker::default();
     loop {
-        let playlist_pos = match client
-            .command("get_property", &[json!("playlist-pos")])
-            .await
+        let title = match query_current_episode(
+            &client,
+            &playlist,
+            None,
+            &resolved_urls,
+        )
+        .await
         {
-            Ok(Some(v)) => v.as_i64(),
-            _ => None,
-        };
-
-        let title = if let Some(idx) = playlist_pos
-            && let Some(ep) = ordered_playlist.get(idx as usize)
-        {
-            ep.media_title.clone()
-        } else {
-            match client
-                .command("get_property", &[json!("media-title")])
-                .await
-            {
-                Ok(Some(v)) => {
-                    v.as_str().map(str::to_owned).unwrap_or_default()
+            PollEpisode::Matched { title, .. } => title,
+            PollEpisode::Unmatched => {
+                // Playing an external item outside this session's playlist:
+                // settle the previous episode and clear `active_episode` so
+                // player exit does not overwrite it with the external item's
+                // stop position.
+                let cx = VisitContext {
+                    playlist: &playlist,
+                    stops: &stops,
+                    completed: &completed,
+                    durations: &durations,
+                };
+                tracker.leave_current(&cx);
+                if let Ok(mut act) = active_episode.lock() {
+                    *act = None;
                 }
-                Ok(None) => String::new(),
-                Err(_) => break,
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
             }
+            PollEpisode::Loading => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            PollEpisode::Disconnected => break,
         };
 
         // `None` while mpv has no position yet (file still loading); a real
@@ -694,9 +966,8 @@ pub async fn playlist_completion_loop(
             }
         }
 
-        if !title.is_empty()
-            && let Ok(Some(dur_val)) =
-                client.command("get_property", &[json!("duration")]).await
+        if let Ok(Some(dur_val)) =
+            client.command("get_property", &[json!("duration")]).await
             && let Some(dur_sec) = dur_val.as_f64().map(|d| d as i64)
             && dur_sec > 0
             && let Ok(mut durs) = durations.lock()
@@ -704,10 +975,7 @@ pub async fn playlist_completion_loop(
             durs.insert(title.clone(), dur_sec);
         }
 
-        if !title.is_empty()
-            && playlist.contains_key(&title)
-            && let Ok(mut act) = active_episode.lock()
-        {
+        if let Ok(mut act) = active_episode.lock() {
             *act = Some(title.clone());
         }
 
@@ -717,12 +985,12 @@ pub async fn playlist_completion_loop(
             completed: &completed,
             durations: &durations,
         };
-        tracker.observe(playlist_pos, &title, pos_sec, &cx);
+        tracker.observe(&title, pos_sec, &cx);
 
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
-    if let Some((_, last)) = tracker.current.take() {
+    if let Some(last) = tracker.current.take() {
         let cx = VisitContext {
             playlist: &playlist,
             stops: &stops,
@@ -740,15 +1008,21 @@ pub async fn playlist_completion_loop(
 /// playlist entry title → filename. When a stream carries its own `title` tag it
 /// therefore overrides the episode name we put in the `#EXTINF` line, so the OSD
 /// and window show the wrong title and the progress loop (which keys episodes by
-/// `media-title`) fails to match. This loop watches `playlist-pos` and, on every
-/// entry change, copies that entry's playlist title into `force-media-title`,
-/// guaranteeing the playlist name is what mpv displays and reports.
+/// `media-title`) fails to match. This loop watches the current entry's unique
+/// `playlist/{pos}/id` and, on every entry change (including when the active
+/// entry is deleted and the next entry slides into the same index), copies that
+/// entry's playlist title into `force-media-title`, guaranteeing the playlist
+/// name is what mpv displays and reports.
 ///
 /// Exits when mpv's IPC disconnects.
-pub async fn force_playlist_title_loop(client: MpvClient) {
+pub async fn force_playlist_title_loop(
+    client: MpvClient,
+    resolved_urls: Arc<Mutex<HashMap<String, String>>>,
+) {
     use serde_json::json;
 
-    let mut last_pos: i64 = -1;
+    let mut last_entry_id: Option<i64> = None;
+    let mut applied_force_title = false;
     loop {
         let pos = match client
             .command("get_property", &[json!("playlist-pos")])
@@ -759,28 +1033,73 @@ pub async fn force_playlist_title_loop(client: MpvClient) {
             Err(_) => break,
         };
 
-        if pos >= 0 && pos != last_pos {
-            // Read the title mpv parsed from the playlist's #EXTINF line.
-            let title = client
-                .command(
-                    "get_property",
-                    &[json!(format!("playlist/{pos}/title"))],
-                )
+        if pos >= 0 {
+            // `playlist/{pos}/id` is unique per entry and stays stable across
+            // reordering while changing when the active entry is deleted and
+            // replaced at the same index. Fall back to negative index if absent.
+            let entry_id = match client
+                .command("get_property", &[json!(format!("playlist/{pos}/id"))])
                 .await
-                .ok()
-                .flatten()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .filter(|s| !s.is_empty());
+            {
+                Ok(Some(v)) => v.as_i64().or(Some(-pos - 1)),
+                Ok(None) => Some(-pos - 1),
+                Err(_) => break,
+            };
 
-            if let Some(title) = title {
-                let _ = client
+            if entry_id != last_entry_id {
+                // Read the title mpv parsed from the playlist's #EXTINF line,
+                // falling back to `resolved_urls` for entries replaced by
+                // `redirect_next_ep_loop` (whose `playlist/{pos}/title` is
+                // read-only / unset in mpv).
+                let mut title = client
                     .command(
-                        "set_property",
-                        &[json!("force-media-title"), json!(title)],
+                        "get_property",
+                        &[json!(format!("playlist/{pos}/title"))],
                     )
-                    .await;
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .filter(|s| !s.is_empty());
+
+                if title.is_none()
+                    && let Ok(Some(fn_val)) = client
+                        .command(
+                            "get_property",
+                            &[json!(format!("playlist/{pos}/filename"))],
+                        )
+                        .await
+                    && let Some(filename) =
+                        fn_val.as_str().filter(|s| !s.is_empty())
+                {
+                    title = resolved_urls
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(filename).cloned());
+                }
+
+                if let Some(title) = title {
+                    let _ = client
+                        .command(
+                            "set_property",
+                            &[json!("force-media-title"), json!(title)],
+                        )
+                        .await;
+                    applied_force_title = true;
+                } else if applied_force_title {
+                    // Clear our previous override when switching to an external
+                    // entry that has no `#EXTINF` title (without disturbing
+                    // single-file `--force-media-title` CLI overrides).
+                    let _ = client
+                        .command(
+                            "set_property",
+                            &[json!("force-media-title"), json!("")],
+                        )
+                        .await;
+                    applied_force_title = false;
+                }
+                last_entry_id = entry_id;
             }
-            last_pos = pos;
         }
 
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -831,8 +1150,49 @@ const PAUSE_TIMEOUT_SECS: u64 = 10 * 60;
 ///   play event.
 ///
 /// Exits when mpv's IPC disconnects. Plex and STRM media are skipped.
+/// Finish the outgoing episode in [`realtime_playing_feedback_loop`]: cancel
+/// any in-flight download, report `PlaybackEvent::End` with the most accurate
+/// position, and mark as played when the completion threshold was reached.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::collapsible_if)]
+async fn finish_realtime_episode(
+    http: &HttpClient,
+    prev_ep: &PlaybackData,
+    prev_title: Option<&str>,
+    req_sec: i64,
+    cancel_tx: Option<&UnboundedSender<String>>,
+    stops: &Mutex<HashMap<String, i64>>,
+    completed_eps: &Mutex<HashMap<String, i64>>,
+) {
+    if let Some(tx) = cancel_tx {
+        let id = dl_task_id(prev_ep).to_owned();
+        let _ = tx.send(id);
+    }
+    let mut final_req_sec = req_sec;
+    if let Some(prev_title) = prev_title {
+        // Prefer the 250 ms-resolution position from the completion
+        // loop over the last heartbeat.
+        if let Some(saved_pos) =
+            stops.lock().ok().and_then(|m| m.get(prev_title).copied())
+        {
+            final_req_sec = saved_pos;
+        }
+        // Leaving a revisited episode that an earlier visit
+        // finished: do not reset its played state on the server.
+        let historical = completed_eps
+            .lock()
+            .ok()
+            .and_then(|m| m.get(prev_title).copied());
+        final_req_sec =
+            effective_stop_sec(Some(prev_ep), final_req_sec, historical, None);
+    }
+    let _ = realtime_progress(http, prev_ep, final_req_sec, PlaybackEvent::End)
+        .await;
+    if prev_ep.is_complete_at(final_req_sec) {
+        let _ = mark_as_played(http, prev_ep).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn realtime_playing_feedback_loop(
     data: PlaybackData,
     client: MpvClient,
@@ -843,6 +1203,35 @@ pub async fn realtime_playing_feedback_loop(
     realtime_started: Arc<AtomicBool>,
     stops: Arc<Mutex<HashMap<String, i64>>>,
     completed_eps: Arc<Mutex<HashMap<String, i64>>>,
+) {
+    realtime_playing_feedback_loop_inner(
+        data,
+        client,
+        http,
+        playlist,
+        ordered_playlist,
+        cancel_tx,
+        realtime_started,
+        stops,
+        completed_eps,
+        Arc::new(Mutex::new(HashMap::new())),
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::collapsible_if)]
+async fn realtime_playing_feedback_loop_inner(
+    data: PlaybackData,
+    client: MpvClient,
+    http: HttpClient,
+    playlist: HashMap<String, PlaybackData>,
+    _ordered_playlist: Vec<PlaybackData>,
+    cancel_tx: Option<UnboundedSender<String>>,
+    realtime_started: Arc<AtomicBool>,
+    stops: Arc<Mutex<HashMap<String, i64>>>,
+    completed_eps: Arc<Mutex<HashMap<String, i64>>>,
+    resolved_urls: Arc<Mutex<HashMap<String, String>>>,
 ) {
     // STRM sentinel (total_sec == 86400) and Plex are not supported.
     if data.runtime_missing() || data.server == etlp_core::Server::Plex {
@@ -862,42 +1251,40 @@ pub async fn realtime_playing_feedback_loop(
     let mut pause_started_at: Option<std::time::Instant> = None;
 
     loop {
-        let playlist_pos = match client
-            .command("get_property", &[serde_json::json!("playlist-pos")])
-            .await
+        let (title, ep) = match query_current_episode(
+            &client,
+            &playlist,
+            Some(&data),
+            &resolved_urls,
+        )
+        .await
         {
-            Ok(Some(v)) => v.as_i64(),
-            _ => None,
-        };
-
-        let (title, ep) = if let Some(idx) = playlist_pos
-            && let Some(ep) = ordered_playlist.get(idx as usize)
-        {
-            (ep.media_title.clone(), Some(ep))
-        } else {
-            let title = match client
-                .command("get_property", &[serde_json::json!("media-title")])
-                .await
-            {
-                Ok(Some(v)) => {
-                    v.as_str().map(str::to_owned).unwrap_or_default()
+            PollEpisode::Matched { title, ep } => (title, ep),
+            PollEpisode::Unmatched => {
+                // User switched to an external video outside this session:
+                // end the outgoing episode cleanly instead of misreporting.
+                if let Some(prev_ep) = last_ep.take() {
+                    finish_realtime_episode(
+                        &http,
+                        &prev_ep,
+                        last_key.as_deref(),
+                        req_sec,
+                        cancel_tx.as_ref(),
+                        &stops,
+                        &completed_eps,
+                    )
+                    .await;
+                    last_key = None;
+                    pause_started_at = None;
                 }
-                Ok(None) => String::new(),
-                Err(_) => break,
-            };
-            let ep = playlist.get(&title).or_else(|| {
-                if data.media_title == title {
-                    Some(&data)
-                } else {
-                    None
-                }
-            });
-            (title, ep)
-        };
-
-        let Some(ep) = ep else {
-            tokio::time::sleep(poll_interval).await;
-            continue;
+                tokio::time::sleep(poll_interval).await;
+                continue;
+            }
+            PollEpisode::Loading => {
+                tokio::time::sleep(poll_interval).await;
+                continue;
+            }
+            PollEpisode::Disconnected => break,
         };
 
         let pos_sec_opt: Option<i64> = match client
@@ -922,44 +1309,16 @@ pub async fn realtime_playing_feedback_loop(
         if last_key.as_deref() != Some(&title) {
             // Episode changed: cancel stale download, send End + Start.
             if let Some(prev_ep) = last_ep.take() {
-                if let Some(tx) = &cancel_tx {
-                    let id = dl_task_id(&prev_ep).to_owned();
-                    let _ = tx.send(id);
-                }
-                let mut final_req_sec = req_sec;
-                if let Some(prev_title) = &last_key {
-                    // Prefer the 250 ms-resolution position from the completion
-                    // loop over the last heartbeat.
-                    if let Some(saved_pos) = stops
-                        .lock()
-                        .ok()
-                        .and_then(|m| m.get(prev_title).copied())
-                    {
-                        final_req_sec = saved_pos;
-                    }
-                    // Leaving a revisited episode that an earlier visit
-                    // finished: do not reset its played state on the server.
-                    let historical = completed_eps
-                        .lock()
-                        .ok()
-                        .and_then(|m| m.get(prev_title).copied());
-                    final_req_sec = effective_stop_sec(
-                        Some(&prev_ep),
-                        final_req_sec,
-                        historical,
-                        None,
-                    );
-                }
-                let _ = realtime_progress(
+                finish_realtime_episode(
                     &http,
                     &prev_ep,
-                    final_req_sec,
-                    PlaybackEvent::End,
+                    last_key.as_deref(),
+                    req_sec,
+                    cancel_tx.as_ref(),
+                    &stops,
+                    &completed_eps,
                 )
                 .await;
-                if prev_ep.is_complete_at(final_req_sec) {
-                    let _ = mark_as_played(&http, &prev_ep).await;
-                }
             }
             let start_pos = pos_sec_opt.unwrap_or(0);
             let _ =
@@ -1054,6 +1413,7 @@ pub async fn redirect_next_ep_loop(
     client: MpvClient,
     playlist: HashMap<String, PlaybackData>,
     http: HttpClient,
+    shared_resolved_urls: Arc<Mutex<HashMap<String, String>>>,
 ) {
     if playlist.len() <= 1 {
         return;
@@ -1221,6 +1581,13 @@ pub async fn redirect_next_ep_loop(
             .is_err()
             {
                 break 'outer;
+            }
+            // Register the resolved URL before moving the entry into place so
+            // `playlist_completion_loop`, `realtime_playing_feedback_loop`, and
+            // `force_playlist_title_loop` can identify it even if mpv ignores
+            // `set_property playlist/{idx}/title`.
+            if let Ok(mut map) = shared_resolved_urls.lock() {
+                map.insert(ne_re_url.clone(), next_key.clone());
             }
             // Set the playlist entry title for the just-appended item so
             // mpv's playlist UI shows the episode name instead of the URL
@@ -1508,7 +1875,7 @@ mod tests {
             durations: &mgr.playlist_durations,
         };
         for (title, pos) in polls {
-            tracker.observe(None, title, *pos, &cx);
+            tracker.observe(title, *pos, &cx);
         }
     }
 
@@ -1862,6 +2229,438 @@ mod tests {
                 Some("https://cdn.example/stream?sign=abc"),
             ),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn resolve_episode_key_matches_by_entry_title_and_filename() {
+        let mut ep1 = dummy_data(EP1, 0);
+        ep1.media_path = "https://emby.example/stream/1".into();
+        ep1.stream_url = "https://emby.example/stream/1".into();
+        let mut ep2 = dummy_data(EP2, 0);
+        ep2.media_path = "https://emby.example/stream/2".into();
+        ep2.stream_url = "https://emby.example/stream/2".into();
+        ep2.redirect_url = Some("https://cdn.example/ep2.mkv".into());
+
+        let mut playlist = HashMap::new();
+        playlist.insert(EP1.to_owned(), ep1);
+        playlist.insert(EP2.to_owned(), ep2);
+
+        // Matches by `#EXTINF` entry title regardless of playlist position.
+        let matched = resolve_episode_key(
+            Some(EP2),
+            None,
+            Some(EP1),
+            &playlist,
+            None,
+            None,
+        );
+        assert_eq!(matched.map(|(k, _)| k), Some(EP2.to_owned()));
+
+        // Falls back to entry filename (stream_url / redirect_url) when entry
+        // title is absent (e.g. loadfile append fallback).
+        let by_redirect = resolve_episode_key(
+            None,
+            Some("https://cdn.example/ep2.mkv"),
+            Some(EP1),
+            &playlist,
+            None,
+            None,
+        );
+        assert_eq!(by_redirect.map(|(k, _)| k), Some(EP2.to_owned()));
+    }
+
+    #[test]
+    fn resolve_episode_key_matches_shared_resolved_redirect_url() {
+        let mut ep2 = dummy_data(EP2, 0);
+        ep2.media_path = "https://emby.example/stream/2".into();
+        ep2.stream_url = "https://emby.example/stream/2".into();
+        ep2.redirect_url = None;
+
+        let mut playlist = HashMap::new();
+        playlist.insert(EP2.to_owned(), ep2);
+
+        let mut resolved_urls = HashMap::new();
+        resolved_urls.insert(
+            "https://cdn.example/signed-ep2.mkv".to_owned(),
+            EP2.to_owned(),
+        );
+
+        // When `redirect_next_ep_loop` replaces EP2 via `loadfile`, mpv has no
+        // `playlist/{pos}/title`; `shared_resolved_urls` identifies EP2.
+        let matched = resolve_episode_key(
+            None,
+            Some("https://cdn.example/signed-ep2.mkv"),
+            None,
+            &playlist,
+            None,
+            Some(&resolved_urls),
+        );
+        assert_eq!(matched.map(|(k, _)| k), Some(EP2.to_owned()));
+    }
+
+    #[test]
+    fn resolve_episode_key_ignores_stale_media_title_for_external_entry() {
+        let mut ep1 = dummy_data(EP1, 0);
+        ep1.media_path = "https://emby.example/stream/1".into();
+        let mut playlist = HashMap::new();
+        playlist.insert(EP1.to_owned(), ep1.clone());
+
+        // External video inserted into mpv's playlist (e.g. another anime):
+        // even if global `force-media-title` is still stale as EP1, we must
+        // NOT attribute it to EP1.
+        let external_with_title = resolve_episode_key(
+            Some("Other Anime S04E15"),
+            Some("https://other.example/ep15.mkv"),
+            Some(EP1),
+            &playlist,
+            Some(&ep1),
+            None,
+        );
+        assert!(external_with_title.is_none());
+
+        let external_filename_only = resolve_episode_key(
+            None,
+            Some("/videos/other_show.mkv"),
+            Some(EP1),
+            &playlist,
+            Some(&ep1),
+            None,
+        );
+        assert!(external_filename_only.is_none());
+    }
+
+    #[test]
+    fn resolve_episode_key_falls_back_to_media_title_only_without_entry_info() {
+        let ep1 = dummy_data(EP1, 0);
+        let playlist = HashMap::new();
+
+        // Single-file session where mpv has not exposed playlist entry props.
+        let matched = resolve_episode_key(
+            None,
+            None,
+            Some(EP1),
+            &playlist,
+            Some(&ep1),
+            None,
+        );
+        assert_eq!(matched.map(|(k, _)| k), Some(EP1.to_owned()));
+    }
+
+    #[tokio::test]
+    async fn leaving_episode_for_external_video_settles_completed_state() {
+        let mut mgr = playlist_mgr();
+        let mut tracker = VisitTracker::default();
+        let cx = VisitContext {
+            playlist: &mgr.playlist,
+            stops: &mgr.playlist_stops,
+            completed: &mgr.completed_episodes,
+            durations: &mgr.playlist_durations,
+        };
+        // Watch EP1 past completion, switch to an external video, then return
+        // to EP1 at 5 s and quit. EP1 must remain completed.
+        tracker.observe(EP1, Some(DONE), &cx);
+        tracker.leave_current(&cx);
+        tracker.observe(EP1, Some(5), &cx);
+        mgr.collect_stop_times().await;
+
+        assert_eq!(mgr.stop_times.get(EP1), Some(&DONE));
+        let entries = mgr.completed_entries();
+        assert!(entry(&entries, EP1).completed);
+    }
+
+    // ── mock MpvClient loop integration tests ─────────────────────────────────
+
+    /// Create a mock `MpvClient` backed by an in-memory duplex stream.
+    fn make_mock_mpv_client() -> (MpvClient, tokio::io::DuplexStream) {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (r, w) = tokio::io::split(client_io);
+        let client = MpvClient::from_halves(Box::new(r), Box::new(w), None);
+        (client, server_io)
+    }
+
+    /// Drive a mock mpv IPC server until `handler` returns `None` (disconnect).
+    fn spawn_mock_mpv(
+        server: tokio::io::DuplexStream,
+        mut handler: impl FnMut(&[serde_json::Value]) -> Option<serde_json::Value>
+        + Send
+        + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(server);
+            let mut reader = BufReader::new(r);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let Ok(req) = serde_json::from_str::<serde_json::Value>(
+                    line.trim_end_matches('\n'),
+                ) else {
+                    break;
+                };
+                let Some(id) = req.get("request_id").and_then(|v| v.as_u64())
+                else {
+                    break;
+                };
+                let cmd = req
+                    .get("command")
+                    .and_then(|v| v.as_array())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let Some(data) = handler(cmd) else {
+                    break;
+                };
+                let resp = serde_json::json!({
+                    "request_id": id,
+                    "error": "success",
+                    "data": data,
+                });
+                let Ok(mut bytes) = serde_json::to_vec(&resp) else {
+                    break;
+                };
+                bytes.push(b'\n');
+                if w.write_all(&bytes).await.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    /// End-to-end loop test through mock mpv IPC covering:
+    /// 1. Reordered playlist (EP2 moved to index 0 where `ordered_playlist[0]`
+    ///    is EP1) — must attribute progress to EP2, never EP1.
+    /// 2. Switching to an external video while `media-title` is still stale as
+    ///    EP2 and `time-pos` is 5 s (simulating the `0469c52` race window) —
+    ///    must settle EP2 as completed without overwriting it with 5 s.
+    /// 3. Switching to a `redirect_next_ep_loop`-replaced EP3 whose
+    ///    `playlist/{pos}/title` is null — must match via shared `resolved_urls`.
+    #[tokio::test]
+    async fn completion_loop_tracks_reordered_external_and_resolved_entries() {
+        use serde_json::json;
+
+        let (client, server) = make_mock_mpv_client();
+        let ep1 = dummy_data(EP1, 0);
+        let ep2 = dummy_data(EP2, 0);
+        let ep3 = dummy_data(EP3, 0);
+
+        let mut playlist = HashMap::new();
+        playlist.insert(EP1.to_owned(), ep1.clone());
+        playlist.insert(EP2.to_owned(), ep2.clone());
+        playlist.insert(EP3.to_owned(), ep3.clone());
+        // Static initial order: [EP1, EP2, EP3] — intentionally mismatched
+        // against the reordered mpv indices below.
+        let ordered_playlist = vec![ep1, ep2, ep3];
+
+        let stops = Arc::new(Mutex::new(HashMap::new()));
+        let completed = Arc::new(Mutex::new(HashMap::new()));
+        let active = Arc::new(Mutex::new(Some(EP1.to_owned())));
+        let durations = Arc::new(Mutex::new(HashMap::new()));
+        let resolved_urls = Arc::new(Mutex::new(HashMap::from([(
+            "https://cdn.example/resolved-ep3.mkv".to_owned(),
+            EP3.to_owned(),
+        )])));
+
+        let mut poll = 0usize;
+        let server_task = spawn_mock_mpv(server, move |cmd| {
+            let prop = cmd.get(1).and_then(|v| v.as_str()).unwrap_or("");
+            if prop == "playlist-pos" {
+                poll += 1;
+                return match poll {
+                    1 => Some(json!(0)),
+                    2 => Some(json!(1)),
+                    3 => Some(json!(2)),
+                    _ => None, // disconnect after 3 polls
+                };
+            }
+            match (poll, prop) {
+                // Poll 1: EP2 reordered to index 0, watched past threshold.
+                (1, "playlist/0/title") => Some(json!(EP2)),
+                (1, "time-pos") => Some(json!(3300.0)),
+                (1, "duration") => Some(json!(3600.0)),
+
+                // Poll 2: External video at index 1 with stale `media-title`
+                // still showing EP2 and `time-pos = 5`.
+                (2, "playlist/1/title") => Some(json!("Other Anime S04E15")),
+                (2, "playlist/1/filename") => {
+                    Some(json!("https://other.example/ep15.mkv"))
+                }
+                (2, "media-title") => Some(json!(EP2)),
+                (2, "time-pos") => Some(json!(5.0)),
+
+                // Poll 3: Redirect-resolved EP3 at index 2 with null title.
+                (3, "playlist/2/title") => Some(serde_json::Value::Null),
+                (3, "playlist/2/filename") => {
+                    Some(json!("https://cdn.example/resolved-ep3.mkv"))
+                }
+                (3, "time-pos") => Some(json!(3400.0)),
+                (3, "duration") => Some(json!(3600.0)),
+
+                _ => Some(serde_json::Value::Null),
+            }
+        });
+
+        playlist_completion_loop(
+            client,
+            playlist,
+            ordered_playlist,
+            stops.clone(),
+            completed.clone(),
+            active.clone(),
+            durations,
+            resolved_urls,
+        )
+        .await;
+        let _ = server_task.await;
+
+        let stops_map = stops.lock().unwrap();
+        let comp_map = completed.lock().unwrap();
+        assert!(
+            !stops_map.contains_key(EP1),
+            "EP1 must not be polluted by reordered index 0"
+        );
+        assert_eq!(stops_map.get(EP2), Some(&3300));
+        assert_eq!(comp_map.get(EP2), Some(&3300));
+        assert_eq!(stops_map.get(EP3), Some(&3400));
+        assert_eq!(comp_map.get(EP3), Some(&3400));
+        assert_eq!(*active.lock().unwrap(), Some(EP3.to_owned()));
+    }
+
+    /// Exiting while playing an external video clears `active_episode` so
+    /// `collect_stop_times` does not overwrite the previous episode's stop
+    /// time with the external video's exit position.
+    #[tokio::test]
+    async fn completion_loop_clears_active_episode_on_external_video_exit() {
+        use serde_json::json;
+
+        let (client, server) = make_mock_mpv_client();
+        let ep1 = dummy_data(EP1, 0);
+        let ep2 = dummy_data(EP2, 0);
+        let mut playlist = HashMap::new();
+        playlist.insert(EP1.to_owned(), ep1.clone());
+        playlist.insert(EP2.to_owned(), ep2.clone());
+
+        let stops = Arc::new(Mutex::new(HashMap::new()));
+        let completed = Arc::new(Mutex::new(HashMap::new()));
+        let active = Arc::new(Mutex::new(Some(EP1.to_owned())));
+        let durations = Arc::new(Mutex::new(HashMap::new()));
+        let resolved_urls = Arc::new(Mutex::new(HashMap::new()));
+
+        let mut poll = 0usize;
+        let server_task = spawn_mock_mpv(server, move |cmd| {
+            let prop = cmd.get(1).and_then(|v| v.as_str()).unwrap_or("");
+            if prop == "playlist-pos" {
+                poll += 1;
+                return match poll {
+                    1 | 2 => Some(json!(0)),
+                    _ => None,
+                };
+            }
+            match (poll, prop) {
+                (1, "playlist/0/title") => Some(json!(EP1)),
+                (1, "time-pos") => Some(json!(1000.0)),
+                (1, "duration") => Some(json!(3600.0)),
+                // Poll 2: EP1 deleted and replaced at index 0 by an external file.
+                (2, "playlist/0/title") => Some(serde_json::Value::Null),
+                (2, "playlist/0/filename") => {
+                    Some(json!("/videos/external.mkv"))
+                }
+                _ => Some(serde_json::Value::Null),
+            }
+        });
+
+        playlist_completion_loop(
+            client,
+            playlist,
+            vec![ep1, ep2],
+            stops.clone(),
+            completed,
+            active.clone(),
+            durations,
+            resolved_urls,
+        )
+        .await;
+        let _ = server_task.await;
+
+        assert_eq!(stops.lock().unwrap().get(EP1), Some(&1000));
+        assert_eq!(*active.lock().unwrap(), None);
+    }
+
+    /// `force_playlist_title_loop` must update `force-media-title` when:
+    /// - active entry is deleted and the next entry slides into the same index
+    ///   (detected via `playlist/{pos}/id`),
+    /// - switching to a `redirect_next_ep_loop` entry (resolved via shared map),
+    /// - switching to an unknown external entry (clears stale override to "").
+    #[tokio::test]
+    async fn force_playlist_title_loop_handles_delete_resolved_and_external() {
+        use serde_json::json;
+
+        let (client, server) = make_mock_mpv_client();
+        let resolved_urls = Arc::new(Mutex::new(HashMap::from([(
+            "https://cdn.example/resolved-ep3.mkv".to_owned(),
+            EP3.to_owned(),
+        )])));
+        let applied_titles: Arc<Mutex<Vec<String>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let recorded = applied_titles.clone();
+
+        let mut poll = 0usize;
+        let server_task = spawn_mock_mpv(server, move |cmd| {
+            let op = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+            let prop = cmd.get(1).and_then(|v| v.as_str()).unwrap_or("");
+            if op == "set_property" && prop == "force-media-title" {
+                if let Some(t) = cmd.get(2).and_then(|v| v.as_str())
+                    && let Ok(mut list) = recorded.lock()
+                {
+                    list.push(t.to_owned());
+                }
+                return Some(serde_json::Value::Null);
+            }
+            if prop == "playlist-pos" {
+                poll += 1;
+                return match poll {
+                    1 | 2 => Some(json!(0)),
+                    3 => Some(json!(1)),
+                    4 => Some(json!(2)),
+                    _ => None,
+                };
+            }
+            match (poll, prop) {
+                // Poll 1: EP1 at pos 0, id 10
+                (1, "playlist/0/id") => Some(json!(10)),
+                (1, "playlist/0/title") => Some(json!(EP1)),
+                // Poll 2: EP1 deleted; EP2 slides into pos 0 with new id 11
+                (2, "playlist/0/id") => Some(json!(11)),
+                (2, "playlist/0/title") => Some(json!(EP2)),
+                // Poll 3: redirect-resolved EP3 at pos 1 with null title
+                (3, "playlist/1/id") => Some(json!(12)),
+                (3, "playlist/1/title") => Some(serde_json::Value::Null),
+                (3, "playlist/1/filename") => {
+                    Some(json!("https://cdn.example/resolved-ep3.mkv"))
+                }
+                // Poll 4: unknown external file at pos 2 with null title
+                (4, "playlist/2/id") => Some(json!(13)),
+                (4, "playlist/2/title") => Some(serde_json::Value::Null),
+                (4, "playlist/2/filename") => {
+                    Some(json!("/videos/external.mkv"))
+                }
+                _ => Some(serde_json::Value::Null),
+            }
+        });
+
+        force_playlist_title_loop(client, resolved_urls).await;
+        let _ = server_task.await;
+
+        assert_eq!(
+            *applied_titles.lock().unwrap(),
+            vec![
+                EP1.to_owned(),
+                EP2.to_owned(),
+                EP3.to_owned(),
+                String::new(),
+            ]
         );
     }
 }
