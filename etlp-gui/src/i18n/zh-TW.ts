@@ -350,6 +350,11 @@ export const zhTW: typeof zhCN = {
     cfg_update_title: "更新",
     cfg_update_auto: "自動檢查更新",
     cfg_update_auto_desc: "啟動時自動從 GitHub 檢查新版本，並在概覽頁提示",
+    cfg_update_channel: "更新通道",
+    cfg_update_channel_desc:
+        "正式版來自上游倉庫；開發版優先取得 Nightly 建置，上游發布新正式版時也會自動提示",
+    cfg_update_channel_stable: "正式版",
+    cfg_update_channel_nightly: "開發版 (Nightly)",
     cfg_update_check: "立即檢查",
     cfg_update_check_desc: "立即從 GitHub 檢查是否有新版本",
     cfg_update_checking: "檢查中…",

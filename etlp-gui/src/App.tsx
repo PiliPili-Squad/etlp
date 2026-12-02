@@ -407,6 +407,7 @@ export interface UpdateInfo {
     latest: string;
     has_update: boolean;
     url: string;
+    channel?: "stable" | "nightly";
 }
 
 interface ShellConfig {
@@ -494,6 +495,9 @@ function WindowsDragShell() {
 // so a lingering (or differently formatted) dismissed tag can never hide a
 // genuinely newer release the way an exact-string match would.
 function isVersionNewer(a: string, b: string): boolean {
+    if (a.startsWith("nightly") || b.startsWith("nightly")) {
+        return a !== b;
+    }
     const parse = (s: string) => s.split(".").map((p) => parseInt(p, 10) || 0);
     const av = parse(a);
     const bv = parse(b);

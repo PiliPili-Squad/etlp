@@ -86,6 +86,7 @@ export default function Overview({ addToast, update, onDismissUpdate }: Props) {
         try {
             await invoke("download_and_apply_update", {
                 version: update.latest,
+                channel: update.channel ?? null,
             });
         } catch (e) {
             setDownloadErr(String(e));

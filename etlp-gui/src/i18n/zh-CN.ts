@@ -362,6 +362,11 @@ export const zhCN = {
     cfg_update_title: "更新",
     cfg_update_auto: "自动检查更新",
     cfg_update_auto_desc: "启动时自动从 GitHub 检查新版本，并在概览页提示",
+    cfg_update_channel: "更新通道",
+    cfg_update_channel_desc:
+        "正式版来自上游仓库；开发版优先获取 Nightly 构建，上游发布新正式版时也会自动提示",
+    cfg_update_channel_stable: "正式版",
+    cfg_update_channel_nightly: "开发版 (Nightly)",
     cfg_update_check: "立即检查",
     cfg_update_check_desc: "立即从 GitHub 检查是否有新版本",
     cfg_update_checking: "检查中…",

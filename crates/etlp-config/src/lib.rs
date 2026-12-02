@@ -252,6 +252,18 @@ impl Default for DanDanSection {
     }
 }
 
+/// Update release channel checked by the GUI updater.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    /// Upstream official releases (`PiliPili-Team/etlp`).
+    #[default]
+    Stable,
+    /// Nightly pre-release builds (`PiliPili-Squad/etlp`, `nightly` tag),
+    /// while still surfacing newer upstream stable releases.
+    Nightly,
+}
+
 /// `[gui]` section — download and cache options.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -270,6 +282,8 @@ pub struct GuiSection {
     pub silent_start: bool,
     /// Periodically check GitHub for a newer release and surface an update hint.
     pub check_update: bool,
+    /// Release channel used when checking for and installing updates.
+    pub update_channel: UpdateChannel,
     /// Legacy launch-at-login flag. The OS registration (LaunchAgent) is now the
     /// source of truth; this field is read only once, to carry an old AppleScript
     /// preference forward, after which the migration strips it from the config.
@@ -284,6 +298,7 @@ impl Default for GuiSection {
             download_dir: None,
             silent_start: false,
             check_update: true,
+            update_channel: UpdateChannel::Stable,
             autostart: false,
         }
     }
@@ -1252,5 +1267,21 @@ dst = 'F:\media'
                 ("/mnt/disk2/media".to_owned(), r"F:\media".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn gui_update_channel_parses_and_defaults() {
+        let dir = tempdir().expect("tempdir");
+        write_config(
+            dir.path(),
+            "config.toml",
+            "[gui]\nupdate_channel = \"nightly\"\n",
+        );
+        let cfg = Config::load_from_dir(dir.path()).expect("load");
+        assert_eq!(cfg.gui.update_channel, UpdateChannel::Nightly);
+
+        write_config(dir.path(), "config.toml", "[gui]\ncheck_update = true\n");
+        let cfg = Config::load_from_dir(dir.path()).expect("load");
+        assert_eq!(cfg.gui.update_channel, UpdateChannel::Stable);
     }
 }

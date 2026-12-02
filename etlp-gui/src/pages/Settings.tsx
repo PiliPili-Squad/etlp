@@ -53,6 +53,7 @@ interface ConfigDto {
     download_dir: string;
     silent_start: boolean;
     check_update: boolean;
+    update_channel: string;
     disable_progress_report: boolean;
     completion_percent: number;
     trakt_client_id: string;
@@ -1756,6 +1757,7 @@ interface UpdateInfo {
     latest: string;
     has_update: boolean;
     url: string;
+    channel?: "stable" | "nightly";
 }
 
 /** Live progress frame emitted by the backend on the `update-progress` event. */
@@ -2404,6 +2406,7 @@ function SystemSection({
         try {
             await invoke("download_and_apply_update", {
                 version: updateResult.latest,
+                channel: updateResult.channel ?? null,
             });
         } catch (e) {
             addToast(mapBackendError(e, t), true);
@@ -2600,6 +2603,19 @@ function SystemSection({
                     checked={cfg.check_update}
                     onChange={(v) => update("gui", "check_update", v)}
                 />
+                <SegmentedRow
+                    label={t("cfg_update_channel")}
+                    desc={t("cfg_update_channel_desc")}
+                    value={cfg.update_channel || "stable"}
+                    options={[
+                        { value: "stable", label: t("cfg_update_channel_stable") },
+                        { value: "nightly", label: t("cfg_update_channel_nightly") },
+                    ]}
+                    onChange={(v) => {
+                        setUpdateResult(null);
+                        void update("gui", "update_channel", v);
+                    }}
+                />
                 <ButtonRow
                     label={t("cfg_update_check")}
                     desc={t("cfg_update_check_desc")}
@@ -2653,6 +2669,7 @@ function SystemSection({
                                 <span
                                     className={
                                         !updateResult.has_update &&
+                                        updateResult.channel !== "nightly" &&
                                         updateResult.current !== updateResult.latest
                                             ? "update-result-ver update-result-ver-ahead"
                                             : "update-result-ver"

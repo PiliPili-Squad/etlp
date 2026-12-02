@@ -388,6 +388,11 @@ export const en: typeof zhCN = {
     cfg_update_auto: "Auto-check for updates",
     cfg_update_auto_desc:
         "Check GitHub for new releases on startup and show a hint on the overview",
+    cfg_update_channel: "Update channel",
+    cfg_update_channel_desc:
+        "Stable tracks upstream releases; Nightly tracks development builds while still surfacing newer upstream stable releases",
+    cfg_update_channel_stable: "Stable",
+    cfg_update_channel_nightly: "Nightly",
     cfg_update_check: "Check Now",
     cfg_update_check_desc: "Check GitHub for a newer version right now",
     cfg_update_checking: "Checking…",

@@ -305,6 +305,7 @@ pub struct ConfigDto {
     pub download_dir: String,
     pub silent_start: bool,
     pub check_update: bool,
+    pub update_channel: String,
     // [trakt]
     pub trakt_client_id: String,
     pub trakt_client_secret: String,
@@ -371,6 +372,10 @@ impl From<&Config> for ConfigDto {
                 .unwrap_or_default(),
             silent_start: c.gui.silent_start,
             check_update: c.gui.check_update,
+            update_channel: match c.gui.update_channel {
+                etlp_config::UpdateChannel::Stable => "stable".to_string(),
+                etlp_config::UpdateChannel::Nightly => "nightly".to_string(),
+            },
             trakt_client_id: c.trakt.client_id.clone(),
             trakt_client_secret: c.trakt.client_secret.clone(),
             trakt_user_name: c.trakt.user_name.clone(),
@@ -1986,14 +1991,21 @@ pub fn get_app_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// GitHub repository releases are checked against, in `owner/repo` form.
+/// GitHub repository stable releases are checked against, in `owner/repo` form.
 const GITHUB_REPO: &str = "PiliPili-Team/etlp";
+/// GitHub repository nightly pre-releases are checked against, in `owner/repo` form.
+const NIGHTLY_GITHUB_REPO: &str = "PiliPili-Squad/etlp";
+const NIGHTLY_TAG: &str = "nightly";
+const BUILD_CHANNEL: &str = env!("ETLP_BUILD_CHANNEL");
+const BUILD_SHA: &str = env!("ETLP_BUILD_SHA");
 const GITHUB_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/%s/releases/latest";
 const GITHUB_TAGGED_RELEASE_API: &str =
     "https://api.github.com/repos/%s/releases/tags/%s";
 const GITHUB_LATEST_RELEASE_PAGE: &str =
     "https://github.com/%s/releases/latest";
+const GITHUB_TAGGED_RELEASE_PAGE: &str =
+    "https://github.com/%s/releases/tag/%s";
 const GITHUB_API_RETRY_LIMIT: usize = 5;
 
 /// Result of an update check surfaced to the frontend.
@@ -2007,6 +2019,8 @@ pub struct UpdateInfo {
     pub has_update: bool,
     /// The release page to open when the user chooses to update.
     pub url: String,
+    /// Channel providing this update (`"stable"` or `"nightly"`).
+    pub channel: String,
 }
 
 /// Live progress of the update pipeline, broadcast on the `update-progress`
@@ -2101,6 +2115,10 @@ fn build_proxied_download_client() -> Result<reqwest::Client, String> {
 #[derive(Debug, serde::Deserialize)]
 struct GithubRelease {
     tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    target_commitish: Option<String>,
     html_url: Option<String>,
     #[serde(default)]
     assets: Vec<GithubReleaseAsset>,
@@ -2112,18 +2130,161 @@ struct GithubReleaseAsset {
     browser_download_url: String,
 }
 
-fn latest_release_api_url() -> String {
-    GITHUB_LATEST_RELEASE_API.replace("%s", GITHUB_REPO)
+fn latest_release_api_url_for(repo: &str) -> String {
+    GITHUB_LATEST_RELEASE_API.replace("%s", repo)
 }
 
-fn tagged_release_api_url(tag: &str) -> String {
+fn tagged_release_api_url_for(repo: &str, tag: &str) -> String {
     GITHUB_TAGGED_RELEASE_API
-        .replacen("%s", GITHUB_REPO, 1)
+        .replacen("%s", repo, 1)
         .replacen("%s", tag, 1)
 }
 
-fn latest_release_page_url() -> String {
-    GITHUB_LATEST_RELEASE_PAGE.replace("%s", GITHUB_REPO)
+fn latest_release_page_url_for(repo: &str) -> String {
+    GITHUB_LATEST_RELEASE_PAGE.replace("%s", repo)
+}
+
+fn tagged_release_page_url_for(repo: &str, tag: &str) -> String {
+    GITHUB_TAGGED_RELEASE_PAGE
+        .replacen("%s", repo, 1)
+        .replacen("%s", tag, 1)
+}
+
+fn is_hex_sha(s: &str) -> bool {
+    (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn short_sha(s: &str) -> String {
+    s.chars().take(7).collect::<String>().to_ascii_lowercase()
+}
+
+fn extract_nightly_sha(release: &GithubRelease) -> Option<String> {
+    if let Some(name) = release.name.as_deref() {
+        for segment in name.split('(').skip(1) {
+            if let Some(candidate) = segment.split(')').next() {
+                let trimmed = candidate.trim();
+                if is_hex_sha(trimmed) {
+                    return Some(short_sha(trimmed));
+                }
+            }
+        }
+    }
+
+    if let Some(commitish) = release.target_commitish.as_deref() {
+        let trimmed = commitish.trim();
+        if is_hex_sha(trimmed) {
+            return Some(short_sha(trimmed));
+        }
+    }
+
+    None
+}
+
+fn current_version_label(
+    pkg_ver: &str,
+    build_channel: &str,
+    build_sha: &str,
+) -> String {
+    if build_channel.eq_ignore_ascii_case("nightly") {
+        let sha = build_sha.trim();
+        if sha.is_empty() {
+            format!("{pkg_ver}-nightly")
+        } else {
+            format!("{pkg_ver}-nightly+{}", short_sha(sha))
+        }
+    } else {
+        pkg_ver.to_owned()
+    }
+}
+
+fn resolve_stable_update(
+    pkg_ver: &str,
+    build_channel: &str,
+    build_sha: &str,
+    release: GithubRelease,
+) -> UpdateInfo {
+    let current = current_version_label(pkg_ver, build_channel, build_sha);
+    let url = release
+        .html_url
+        .unwrap_or_else(|| latest_release_page_url_for(GITHUB_REPO));
+    let latest = release.tag_name.trim_start_matches(['v', 'V']).to_owned();
+    let is_running_nightly = build_channel.eq_ignore_ascii_case("nightly");
+    let has_update = !latest.is_empty()
+        && (version_gt(&latest, pkg_ver)
+            || (is_running_nightly && !version_gt(pkg_ver, &latest)));
+    UpdateInfo {
+        current,
+        latest,
+        has_update,
+        url,
+        channel: "stable".to_owned(),
+    }
+}
+
+fn resolve_nightly_update(
+    pkg_ver: &str,
+    build_channel: &str,
+    build_sha: &str,
+    nightly: Option<GithubRelease>,
+    stable: Option<GithubRelease>,
+) -> Option<UpdateInfo> {
+    if let Some(ref stable_release) = stable {
+        let stable_latest = stable_release
+            .tag_name
+            .trim_start_matches(['v', 'V'])
+            .to_owned();
+        if !stable_latest.is_empty() && version_gt(&stable_latest, pkg_ver) {
+            let url = stable_release
+                .html_url
+                .clone()
+                .unwrap_or_else(|| latest_release_page_url_for(GITHUB_REPO));
+            return Some(UpdateInfo {
+                current: current_version_label(
+                    pkg_ver,
+                    build_channel,
+                    build_sha,
+                ),
+                latest: stable_latest,
+                has_update: true,
+                url,
+                channel: "stable".to_owned(),
+            });
+        }
+    }
+
+    if let Some(nightly_release) = nightly {
+        let current = current_version_label(pkg_ver, build_channel, build_sha);
+        let remote_sha = extract_nightly_sha(&nightly_release);
+        let latest = match &remote_sha {
+            Some(sha) => format!("nightly-{sha}"),
+            None => NIGHTLY_TAG.to_owned(),
+        };
+        let is_running_nightly = build_channel.eq_ignore_ascii_case("nightly");
+        let local_sha = short_sha(build_sha.trim());
+        let has_update = match &remote_sha {
+            Some(sha) => !is_running_nightly || local_sha != *sha,
+            None => !is_running_nightly,
+        };
+        let url = nightly_release.html_url.unwrap_or_else(|| {
+            tagged_release_page_url_for(NIGHTLY_GITHUB_REPO, NIGHTLY_TAG)
+        });
+        return Some(UpdateInfo {
+            current,
+            latest,
+            has_update,
+            url,
+            channel: "nightly".to_owned(),
+        });
+    }
+
+    None
+}
+
+fn configured_update_channel() -> etlp_config::UpdateChannel {
+    platform::config_dir()
+        .and_then(|dir| load_or_default_config(&dir).ok())
+        .map(|cfg| cfg.gui.update_channel)
+        .unwrap_or(etlp_config::UpdateChannel::Stable)
 }
 
 fn portable_asset_version(filename: &str) -> Option<&str> {
@@ -2264,27 +2425,60 @@ fn reset_update_staging_dir(dir: &std::path::Path) -> Result<(), String> {
 /// safe as "no update".
 #[tauri::command]
 pub async fn check_update() -> Result<UpdateInfo, String> {
-    let current = env!("CARGO_PKG_VERSION").to_owned();
-    let fallback_url = latest_release_page_url();
+    let pkg_ver = env!("CARGO_PKG_VERSION");
+    let channel = configured_update_channel();
 
-    let release = match github_release(&latest_release_api_url()).await {
-        Ok(release) => release,
-        Err(e) => {
-            debug!(error = %e, "update check failed");
-            return Err(format!("check update: {e}"));
+    let info = match channel {
+        etlp_config::UpdateChannel::Stable => {
+            let release =
+                match github_release(&latest_release_api_url_for(GITHUB_REPO))
+                    .await
+                {
+                    Ok(release) => release,
+                    Err(e) => {
+                        debug!(error = %e, "update check failed");
+                        return Err(format!("check update: {e}"));
+                    }
+                };
+            resolve_stable_update(pkg_ver, BUILD_CHANNEL, BUILD_SHA, release)
+        }
+        etlp_config::UpdateChannel::Nightly => {
+            let nightly_url =
+                tagged_release_api_url_for(NIGHTLY_GITHUB_REPO, NIGHTLY_TAG);
+            let stable_url = latest_release_api_url_for(GITHUB_REPO);
+            let (nightly_res, stable_res) = tokio::join!(
+                github_release(&nightly_url),
+                github_release(&stable_url),
+            );
+            let nightly_err = nightly_res.as_ref().err().cloned();
+            let stable_err = stable_res.as_ref().err().cloned();
+            match resolve_nightly_update(
+                pkg_ver,
+                BUILD_CHANNEL,
+                BUILD_SHA,
+                nightly_res.ok(),
+                stable_res.ok(),
+            ) {
+                Some(info) => info,
+                None => {
+                    let err = nightly_err
+                        .or(stable_err)
+                        .unwrap_or_else(|| "unknown error".to_owned());
+                    debug!(error = %err, "nightly update check failed");
+                    return Err(format!("check update: {err}"));
+                }
+            }
         }
     };
-    let tag = release.tag_name;
-    let url = release.html_url.unwrap_or(fallback_url);
-    let latest = tag.trim_start_matches(['v', 'V']).to_owned();
-    let has_update = !latest.is_empty() && version_gt(&latest, &current);
-    info!(current, latest, has_update, "update check");
-    Ok(UpdateInfo {
-        current,
-        latest,
-        has_update,
-        url,
-    })
+
+    info!(
+        current = %info.current,
+        latest = %info.latest,
+        channel = %info.channel,
+        has_update = info.has_update,
+        "update check"
+    );
+    Ok(info)
 }
 
 // ── Update download / install ─────────────────────────────────────────────────
@@ -2796,6 +2990,7 @@ pub async fn download_and_apply_update(
     app: tauri::AppHandle,
     state: State<'_, GuiState>,
     version: String,
+    channel: Option<String>,
 ) -> Result<(), String> {
     let active_players = state.active_players();
     if active_players > 0 {
@@ -2804,15 +2999,32 @@ pub async fn download_and_apply_update(
             "download_and_apply_update proceeding while player session is active"
         );
     }
-    let filename = platform_asset_filename(&version);
+
+    let is_nightly = channel
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case("nightly"))
+        || version.eq_ignore_ascii_case(NIGHTLY_TAG)
+        || version.starts_with("nightly-");
+
+    let asset_version = if is_nightly {
+        NIGHTLY_TAG
+    } else {
+        version.as_str()
+    };
+    let filename = platform_asset_filename(asset_version);
     if filename.is_empty() {
         return Err(
             "automatic update is not supported on this platform".to_owned()
         );
     }
 
-    let tag = format!("v{version}");
-    let release = github_release(&tagged_release_api_url(&tag)).await?;
+    let release_api = if is_nightly {
+        tagged_release_api_url_for(NIGHTLY_GITHUB_REPO, NIGHTLY_TAG)
+    } else {
+        let tag = format!("v{version}");
+        tagged_release_api_url_for(GITHUB_REPO, &tag)
+    };
+    let release = github_release(&release_api).await?;
     let url = release_asset_url(&release, &filename)?;
 
     // Portable installations stage updates inside the exe directory;
@@ -3254,7 +3466,8 @@ mod tests {
     use super::{
         GithubRelease, GithubReleaseAsset, GuiState, configured_listen_port,
         is_listen_port_field, listen_port_changed, read_lines_before,
-        release_asset_url, scan_system_fonts, version_gt,
+        release_asset_url, resolve_nightly_update, resolve_stable_update,
+        scan_system_fonts, version_gt,
     };
     use std::io::Write as _;
     use std::sync::Arc;
@@ -3347,6 +3560,8 @@ mod tests {
     fn release_asset_url_uses_github_asset_metadata() {
         let release = GithubRelease {
             tag_name: "v0.0.18".to_owned(),
+            name: None,
+            target_commitish: None,
             html_url: None,
             assets: vec![
                 GithubReleaseAsset {
@@ -3376,6 +3591,118 @@ mod tests {
             "https://download/portable"
         );
         assert!(release_asset_url(&release, "missing.AppImage").is_err());
+    }
+
+    #[test]
+    fn dual_channel_update_resolution() {
+        let nightly = GithubRelease {
+            tag_name: "nightly".to_owned(),
+            name: Some("Nightly (abcdef1)".to_owned()),
+            target_commitish: Some("main".to_owned()),
+            html_url: Some("https://nightly/release".to_owned()),
+            assets: vec![],
+        };
+        let stable_same = GithubRelease {
+            tag_name: "v0.1.7".to_owned(),
+            name: None,
+            target_commitish: None,
+            html_url: Some("https://stable/0.1.7".to_owned()),
+            assets: vec![],
+        };
+        let stable_newer = GithubRelease {
+            tag_name: "v0.1.8".to_owned(),
+            name: None,
+            target_commitish: None,
+            html_url: Some("https://stable/0.1.8".to_owned()),
+            assets: vec![],
+        };
+
+        // Stable build on Nightly channel picks up nightly when stable is not newer.
+        let info = resolve_nightly_update(
+            "0.1.7",
+            "stable",
+            "1111111",
+            Some(nightly),
+            Some(stable_same),
+        )
+        .expect("update info");
+        assert!(info.has_update);
+        assert_eq!(info.channel, "nightly");
+        assert_eq!(info.latest, "nightly-abcdef1");
+
+        // Nightly build with matching SHA is up to date.
+        let nightly_same = GithubRelease {
+            tag_name: "nightly".to_owned(),
+            name: Some("Nightly (abcdef1)".to_owned()),
+            target_commitish: None,
+            html_url: None,
+            assets: vec![],
+        };
+        let info = resolve_nightly_update(
+            "0.1.7",
+            "nightly",
+            "abcdef1",
+            Some(nightly_same),
+            None,
+        )
+        .expect("update info");
+        assert!(!info.has_update);
+        assert_eq!(info.current, "0.1.7-nightly+abcdef1");
+        assert_eq!(info.latest, "nightly-abcdef1");
+
+        // Upstream newer stable takes priority even on Nightly channel.
+        let nightly_old = GithubRelease {
+            tag_name: "nightly".to_owned(),
+            name: Some("Nightly (abcdef1)".to_owned()),
+            target_commitish: None,
+            html_url: None,
+            assets: vec![],
+        };
+        let info = resolve_nightly_update(
+            "0.1.7",
+            "nightly",
+            "abcdef1",
+            Some(nightly_old),
+            Some(stable_newer),
+        )
+        .expect("update info");
+        assert!(info.has_update);
+        assert_eq!(info.channel, "stable");
+        assert_eq!(info.latest, "0.1.8");
+
+        // Nightly build switched back to Stable channel can return to 0.1.7 stable.
+        let stable_return = GithubRelease {
+            tag_name: "v0.1.7".to_owned(),
+            name: None,
+            target_commitish: None,
+            html_url: None,
+            assets: vec![],
+        };
+        let info =
+            resolve_stable_update("0.1.7", "nightly", "abcdef1", stable_return);
+        assert!(info.has_update);
+        assert_eq!(info.channel, "stable");
+        assert_eq!(info.latest, "0.1.7");
+
+        // When nightly fetch fails and upstream has no newer stable, do not
+        // falsely offer a same-version stable downgrade.
+        let stable_same_fallback = GithubRelease {
+            tag_name: "v0.1.7".to_owned(),
+            name: None,
+            target_commitish: None,
+            html_url: None,
+            assets: vec![],
+        };
+        assert!(
+            resolve_nightly_update(
+                "0.1.7",
+                "nightly",
+                "abcdef1",
+                None,
+                Some(stable_same_fallback),
+            )
+            .is_none()
+        );
     }
 
     fn write_tmp(content: &str) -> tempfile::NamedTempFile {
