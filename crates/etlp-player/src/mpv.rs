@@ -399,6 +399,10 @@ pub fn build_args(args: &LaunchArgs, ipc: &IpcPath) -> Vec<String> {
     let ipc_str = ipc.path.to_string_lossy();
     cmd.push(format!("--input-ipc-server={ipc_str}"));
     cmd.push("--script-opts-append=autoload-disabled=yes".into());
+    // Emby/etlp owns playback progress; prevent mpv's watch_later from
+    // overriding the start position or accumulating stale stream entries.
+    cmd.push("--resume-playback=no".into());
+    cmd.push("--save-position-on-quit=no".into());
     // stdout/stderr are redirected to null at spawn time; the log file captures
     // mpv internals without --really-quiet which would suppress --log-file too.
     if let Some(ref log_file) = args.mpv_log_file {
@@ -1042,6 +1046,8 @@ mod tests {
         assert!(flat.contains("--start=30"));
         assert!(flat.contains("--input-ipc-server="));
         assert!(flat.contains("autoload-disabled=yes"));
+        assert!(flat.contains("--resume-playback=no"));
+        assert!(flat.contains("--save-position-on-quit=no"));
     }
 
     #[test]
