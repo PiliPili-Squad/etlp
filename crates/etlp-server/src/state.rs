@@ -46,8 +46,9 @@ pub struct AppState {
     pub active_sessions:
         std::sync::Mutex<HashMap<usize, etlp_core::ActiveSession>>,
     /// Per-server (`netloc`) cache of whether the Emby `Shows/{id}/Episodes`
-    /// endpoint supports `Fields=AlternateMediaSources` (collapsed shape).
-    pub alt_media_sources_support: RwLock<HashMap<String, bool>>,
+    /// endpoint supports `Fields=AlternateMediaSources` (collapsed shape),
+    /// paired with the timestamp when recorded so negative entries can expire.
+    pub alt_media_sources_support: RwLock<HashMap<String, (bool, Instant)>>,
 }
 
 /// The shared handle used by every route handler.
@@ -121,13 +122,19 @@ impl AppState {
 
     /// Look up whether `netloc` is known to support `AlternateMediaSources`.
     ///
-    /// Returns `None` if not yet probed (or if the lock is poisoned).
+    /// Returns `None` if not yet probed, if a cached `false` entry has expired,
+    /// or if the lock is poisoned.
     #[must_use]
     pub fn alt_media_sources_supported(&self, netloc: &str) -> Option<bool> {
-        self.alt_media_sources_support
-            .read()
-            .ok()
-            .and_then(|map| map.get(netloc).copied())
+        const NEGATIVE_TTL: Duration = Duration::from_secs(600);
+        self.alt_media_sources_support.read().ok().and_then(|map| {
+            let &(supported, recorded_at) = map.get(netloc)?;
+            if supported || recorded_at.elapsed() < NEGATIVE_TTL {
+                Some(supported)
+            } else {
+                None
+            }
+        })
     }
 
     /// Cache whether `netloc` supports `AlternateMediaSources`.
@@ -137,7 +144,7 @@ impl AppState {
         supported: bool,
     ) {
         if let Ok(mut map) = self.alt_media_sources_support.write() {
-            map.insert(netloc.to_owned(), supported);
+            map.insert(netloc.to_owned(), (supported, Instant::now()));
         }
     }
 
