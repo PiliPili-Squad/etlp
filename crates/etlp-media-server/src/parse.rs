@@ -475,7 +475,11 @@ pub async fn parse_received_data_emby(
         video_type: source.video_type.as_deref(),
         server_version,
     });
-    let server_stream_url = server_media_url(scheme, netloc, source);
+    let server_stream_url = if is_strm && is_http_source {
+        server_media_url(scheme, netloc, source)
+    } else {
+        None
+    };
     let has_server_stream_url = server_stream_url.is_some();
     if let Some(server_url) = &server_stream_url {
         stream_url = server_url.clone();
@@ -1007,6 +1011,111 @@ mod tests {
         );
         assert_eq!(data.media_path, data.stream_url);
         assert_ne!(data.stream_url, "https://nas.example/media.mkv");
+    }
+
+    #[test]
+    fn regular_media_ignores_browser_transcoding_url() {
+        let payload = r#"{
+            "mountDiskEnable": "false",
+            "playbackUrl": "https://e/emby/Items/4994/PlaybackInfo?X-Emby-Token=KEY",
+            "ApiClient": {
+                "_serverAddress": "https://e",
+                "_serverVersion": "4.9.0.15"
+            },
+            "request": {"headers": {}},
+            "playbackData": {
+                "PlaySessionId": "ps-direct",
+                "MediaSources": [
+                    {
+                        "Id": "src-mkv",
+                        "Name": "Severance S01E01",
+                        "Path": "/media/Severance/S01E01.mkv",
+                        "Container": "mkv",
+                        "SupportsDirectPlay": false,
+                        "SupportsDirectStream": false,
+                        "DirectStreamUrl": "/videos/4994/master.m3u8?direct=1",
+                        "TranscodingUrl": "/videos/4994/master.m3u8?TranscodeReasons=AudioCodecNotSupported",
+                        "MediaStreams": [
+                            {"Type": "Video", "Index": 0, "Codec": "hevc"},
+                            {"Type": "Audio", "Index": 1, "Codec": "eac3"}
+                        ]
+                    }
+                ]
+            },
+            "extraData": {
+                "mainEpInfo": {
+                    "Id": "4994",
+                    "Name": "Good News About Hell",
+                    "Path": "/media/Severance/S01E01.mkv",
+                    "Type": "Episode",
+                    "SeasonId": "s1",
+                    "SeriesName": "Severance",
+                    "IndexNumber": 1,
+                    "ParentIndexNumber": 1
+                },
+                "episodesInfo": [{"Id": "4994", "IndexNumber": 1}],
+                "playlistInfo": []
+            }
+        }"#;
+        let received: ReceivedData =
+            serde_json::from_str(payload).expect("payload");
+        let data = parse_sample(&received);
+
+        assert!(!data.is_strm);
+        assert!(!data.is_http_source);
+        assert!(
+            data.stream_url.contains("/emby/videos/4994/original.mkv?"),
+            "regular media must keep static original URL, got: {}",
+            data.stream_url
+        );
+        assert!(data.stream_url.contains("Static=true"));
+        assert!(!data.stream_url.contains("master.m3u8"));
+        assert_eq!(data.media_path, data.stream_url);
+    }
+
+    #[test]
+    fn local_strm_ignores_browser_transcoding_url() {
+        let payload = r#"{
+            "mountDiskEnable": "false",
+            "playbackUrl": "https://e/emby/Items/4995/PlaybackInfo?X-Emby-Token=KEY",
+            "ApiClient": {
+                "_serverAddress": "https://e",
+                "_serverVersion": "4.9.0.15"
+            },
+            "request": {"headers": {}},
+            "playbackData": {
+                "PlaySessionId": "ps-local-strm",
+                "MediaSources": [
+                    {
+                        "Id": "src-local-strm",
+                        "Name": "Local strm",
+                        "Path": "/mnt/disk/Severance/S01E01.mkv",
+                        "Container": "mkv",
+                        "SupportsDirectPlay": false,
+                        "TranscodingUrl": "/videos/4995/master.m3u8?TranscodeReasons=AudioCodecNotSupported"
+                    }
+                ]
+            },
+            "extraData": {
+                "mainEpInfo": {
+                    "Id": "4995",
+                    "Name": "Ep1",
+                    "Path": "/library/Severance/S01E01.strm",
+                    "Type": "Episode"
+                },
+                "episodesInfo": [{"Id": "4995", "IndexNumber": 1}],
+                "playlistInfo": []
+            }
+        }"#;
+        let received: ReceivedData =
+            serde_json::from_str(payload).expect("payload");
+        let data = parse_sample(&received);
+
+        assert!(data.is_strm);
+        assert!(!data.is_http_source);
+        assert!(data.stream_url.contains("/emby/videos/4995/original.mkv?"));
+        assert!(data.stream_url.contains("Static=true"));
+        assert!(!data.stream_url.contains("master.m3u8"));
     }
 
     #[test]
