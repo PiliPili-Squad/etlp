@@ -1702,7 +1702,7 @@ function NetworkSection({
                     label={t("net_proxy_https")}
                     desc={t("net_proxy_https_desc")}
                     value={cfg.proxy_https}
-                    defaultScheme="https"
+                    defaultScheme="http"
                     onCommit={(v) => update("dev", "proxy_https", v)}
                 />
                 <ToggleRow

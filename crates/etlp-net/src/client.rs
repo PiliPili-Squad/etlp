@@ -256,10 +256,29 @@ fn build_inner(
     builder.build().map_err(|e| NetError::Build(e.to_string()))
 }
 
+fn select_proxy_for_scheme<'a>(
+    scheme: &str,
+    proxy_http: Option<&'a str>,
+    proxy_https: Option<&'a str>,
+) -> Option<&'a str> {
+    let non_empty = |s: &'a str| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    };
+    let ph = proxy_http.and_then(non_empty);
+    let ps = proxy_https.and_then(non_empty);
+    match scheme {
+        "http" => ph,
+        "https" => ps.or(ph),
+        _ => None,
+    }
+}
+
 /// Build the bypass-aware custom proxy, or `None` when no proxy URL is set.
 ///
-/// The returned [`Proxy`] routes by request scheme and skips
-/// local/private/`plex.direct` hosts via [`is_bypass_host`].
+/// The returned [`Proxy`] routes by request scheme (falling back to
+/// `proxy_http` for HTTPS requests when `proxy_https` is unset/empty) and
+/// skips local/private/`plex.direct` hosts via [`is_bypass_host`].
 fn custom_proxy(
     proxy_http: &Option<String>,
     proxy_https: &Option<String>,
@@ -278,12 +297,9 @@ fn custom_proxy(
             );
             return None;
         }
-        // Route by request scheme.
-        let candidate: Option<&str> = match url.scheme() {
-            "http" => ph.as_deref(),
-            "https" => ps.as_deref(),
-            _ => None,
-        };
+        // Route by request scheme, falling back to proxy_http for HTTPS.
+        let candidate =
+            select_proxy_for_scheme(url.scheme(), ph.as_deref(), ps.as_deref());
         candidate.and_then(|proxy_url| {
             tracing::debug!(
                 target_url = %url,
@@ -572,6 +588,34 @@ mod tests {
             Some("http://127.0.0.1:7890")
         );
         assert_eq!(normalize_proxy_url("   "), None);
+    }
+
+    #[test]
+    fn https_scheme_falls_back_to_http_proxy_when_unset_or_blank() {
+        let http = Some("http://127.0.0.1:1080");
+        let https = Some("http://127.0.0.1:1081");
+
+        // Explicit HTTPS proxy wins for https requests.
+        assert_eq!(
+            select_proxy_for_scheme("https", http, https),
+            Some("http://127.0.0.1:1081")
+        );
+        // Unset or whitespace-only HTTPS proxy falls back to HTTP proxy.
+        assert_eq!(
+            select_proxy_for_scheme("https", http, None),
+            Some("http://127.0.0.1:1080")
+        );
+        assert_eq!(
+            select_proxy_for_scheme("https", http, Some("   ")),
+            Some("http://127.0.0.1:1080")
+        );
+        // HTTP requests use HTTP proxy only.
+        assert_eq!(
+            select_proxy_for_scheme("http", http, https),
+            Some("http://127.0.0.1:1080")
+        );
+        assert_eq!(select_proxy_for_scheme("http", None, https), None);
+        assert_eq!(select_proxy_for_scheme("https", None, None), None);
     }
 
     #[derive(Debug, Deserialize, PartialEq, Eq)]
