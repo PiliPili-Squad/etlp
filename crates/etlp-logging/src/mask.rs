@@ -110,6 +110,19 @@ impl Masker {
         }
     }
 
+    /// Replace the registered user-identifying strings with `user_names`,
+    /// ignoring empty or duplicate entries.
+    pub fn set_users(&self, user_names: &[&str]) {
+        if let Ok(mut rules) = self.rules.write() {
+            rules.users.clear();
+            for &name in user_names {
+                if !name.is_empty() && !rules.users.iter().any(|u| u == name) {
+                    rules.users.push(name.to_owned());
+                }
+            }
+        }
+    }
+
     /// Register an additional account name (e.g. a Bangumi / Trakt user) to
     /// redact. Empty or already-registered names are ignored, so a blank config
     /// field is a no-op and duplicates do not pile up.
@@ -183,6 +196,15 @@ mod tests {
         m.add_user("alice"); // duplicates do not stack
         assert_eq!(m.mask("nothing to hide"), "nothing to hide");
         assert_eq!(m.mask("user=alice"), "user=_hide_user_");
+    }
+
+    #[test]
+    fn set_users_replaces_and_deduplicates_entries() {
+        let m = Masker::new(true);
+        m.set_users(&["alice", "", "bob", "alice"]);
+        assert_eq!(m.mask("alice and bob"), "_hide_user_ and _hide_user_");
+        m.set_users(&["charlie"]);
+        assert_eq!(m.mask("alice and charlie"), "alice and _hide_user_");
     }
 
     #[test]

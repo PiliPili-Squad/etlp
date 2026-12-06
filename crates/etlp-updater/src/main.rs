@@ -49,11 +49,12 @@ fn main() {
         log_error(
             &args.install_dir,
             &format!(
-                "timed out waiting for pid {} to exit after {}s; attempting copy anyway",
+                "timed out waiting for pid {} to exit after {}s; aborting update to avoid partial overwrite",
                 args.pid,
                 WAIT_TIMEOUT.as_secs()
             ),
         );
+        return;
     }
     match apply_update(&args.update_dir, &args.install_dir) {
         Ok(()) => {

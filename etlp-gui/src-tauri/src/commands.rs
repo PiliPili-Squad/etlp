@@ -211,6 +211,10 @@ pub struct GuiState {
     pub app_state: Mutex<Option<SharedState>>,
     pub shutdown_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     pub lifecycle_lock: tokio::sync::Mutex<()>,
+    /// Serializes `update_config_field` and `reload_config` so concurrent UI
+    /// edits (e.g. proxy input blur + proxy toggle click) cannot apply stale
+    /// config snapshots out of order.
+    pub config_lock: tokio::sync::Mutex<()>,
     pub port: AtomicU16,
     /// Monotonic instant the service last started, or `None` while stopped.
     /// Lives in the backend so uptime survives window reloads but resets on a
@@ -247,6 +251,7 @@ impl Default for GuiState {
             app_state: Mutex::new(None),
             shutdown_tx: Mutex::new(None),
             lifecycle_lock: tokio::sync::Mutex::new(()),
+            config_lock: tokio::sync::Mutex::new(()),
             port: AtomicU16::new(initial_port),
             started_at: Mutex::new(None),
             log_file: Mutex::new(
@@ -476,6 +481,10 @@ async fn start_server_locked(state: &GuiState) -> Result<u16, String> {
                 config.dev.log_max_files,
             ));
             handle.set_mix_log(config.dev.mix_log);
+            handle.set_mask_users(&[
+                &config.bangumi.username,
+                &config.trakt.user_name,
+            ]);
         }
     }
 
@@ -714,6 +723,7 @@ pub async fn update_config_field(
     key: String,
     value: serde_json::Value,
 ) -> Result<(), String> {
+    let _cfg_guard = state.config_lock.lock().await;
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
     // The app reads and writes the same single `config.toml`, so the path we
     // patch always matches the one that was loaded.
@@ -758,14 +768,22 @@ pub async fn update_config_field(
             {
                 apply_log_rotation(&state, &cfg_dir);
             }
-            if section == "dev"
-                && key == "mix_log"
-                && let Some(enabled) = value.as_bool()
+            if ((section == "dev" && key == "mix_log")
+                || (section == "bangumi" && key == "username")
+                || (section == "trakt" && key == "user_name"))
+                && let Ok(new_config) = load_or_default_config(&cfg_dir)
                 && let Ok(guard) = state.log_handle.lock()
                 && let Some(handle) = guard.as_ref()
             {
-                handle.set_mix_log(enabled);
-                info!(enabled, "log masking applied live");
+                handle.set_mix_log(new_config.dev.mix_log);
+                handle.set_mask_users(&[
+                    &new_config.bangumi.username,
+                    &new_config.trakt.user_name,
+                ]);
+                info!(
+                    enabled = new_config.dev.mix_log,
+                    "log masking rules applied live"
+                );
             }
             let should_reload = if let Some(previous) = previous_listen_port {
                 let next = configured_listen_port(&cfg_dir)?;
@@ -782,7 +800,7 @@ pub async fn update_config_field(
                 needs_server_reload(&section, &key)
             };
             if should_reload {
-                reload_config(state).await?;
+                reload_config_locked(&state).await?;
             } else {
                 // Keep the running server's in-memory config in sync for fields
                 // that don't require rebuilding HTTP/download clients.
@@ -1098,6 +1116,11 @@ pub fn validate_regex(pattern: String) -> Result<(), String> {
 /// effect without requiring a full server restart.
 #[tauri::command]
 pub async fn reload_config(state: State<'_, GuiState>) -> Result<(), String> {
+    let _cfg_guard = state.config_lock.lock().await;
+    reload_config_locked(&state).await
+}
+
+async fn reload_config_locked(state: &GuiState) -> Result<(), String> {
     let working_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
     let new_config = load_or_default_config(&working_dir)?;
     let new_port = u16::try_from(new_config.server.listen_port)
@@ -1117,6 +1140,10 @@ pub async fn reload_config(state: State<'_, GuiState>) -> Result<(), String> {
                 new_config.dev.log_max_files,
             ));
             handle.set_mix_log(new_config.dev.mix_log);
+            handle.set_mask_users(&[
+                &new_config.bangumi.username,
+                &new_config.trakt.user_name,
+            ]);
         }
     }
 
@@ -1127,9 +1154,9 @@ pub async fn reload_config(state: State<'_, GuiState>) -> Result<(), String> {
         if state.running.load(Ordering::Acquire)
             && state.port.load(Ordering::Acquire) != new_port
         {
-            stop_server_locked(&state).await?;
+            stop_server_locked(state).await?;
             tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-            start_server_locked(&state).await?;
+            start_server_locked(state).await?;
         }
         return Ok(());
     }
@@ -2733,10 +2760,14 @@ fn extract_zip(
 }
 
 /// Launch the downloaded installer on the current platform.
+///
+/// Returns `Ok(true)` when the app is exiting to hand off to an installer or
+/// helper script, or `Ok(false)` when a manual fallback (e.g. opening a DMG)
+/// was launched while keeping the current app running.
 fn apply_update_installer(
     app: &tauri::AppHandle,
     dest: &std::path::Path,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     apply_installer_inner(app, dest)
 }
 
@@ -2744,7 +2775,7 @@ fn apply_update_installer(
 fn apply_installer_inner(
     app: &tauri::AppHandle,
     dest: &std::path::Path,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     // Resolve the running `.app` bundle from the executable path:
     // `<Bundle>.app/Contents/MacOS/<bin>` → the bundle is three levels up.
     let exe = std::env::current_exe()
@@ -2758,7 +2789,8 @@ fn apply_installer_inner(
     // Without a resolvable bundle (e.g. a `cargo run` dev build), fall back to
     // opening the DMG for a manual drag-install.
     let Some(bundle) = bundle else {
-        return open_dmg_fallback(dest);
+        open_dmg_fallback(dest)?;
+        return Ok(false);
     };
 
     let pid = std::process::id();
@@ -2771,14 +2803,20 @@ DMG="$2"
 TARGET="$3"
 NEW="${TARGET}.new"
 OLD="${TARGET}.old"
+UPDATED=0
 
 # Wait for the running app to exit so its bundle can be replaced safely.
 while kill -0 "$PID" 2>/dev/null; do sleep 0.3; done
 
 MOUNT=$(mktemp -d /tmp/etlp-update.XXXXXX)
 cleanup() {
+    rc=$?
     hdiutil detach "$MOUNT" >/dev/null 2>&1 || true
     rmdir "$MOUNT" 2>/dev/null || true
+    rm -rf "$NEW" 2>/dev/null || true
+    if [ "$rc" -ne 0 ] && [ "$UPDATED" -eq 0 ]; then
+        open "$DMG" >/dev/null 2>&1 || open -a "$TARGET" >/dev/null 2>&1 || true
+    fi
     rm -f "$0"
 }
 trap cleanup EXIT
@@ -2786,6 +2824,7 @@ trap cleanup EXIT
 if ! hdiutil attach "$DMG" -nobrowse -noautoopen -mountpoint "$MOUNT" \
         >/dev/null 2>&1; then
     open "$DMG"
+    UPDATED=1
     exit 0
 fi
 
@@ -2797,6 +2836,7 @@ if [ -n "$SRC" ]; then
     mv "$TARGET" "$OLD"
     if mv "$NEW" "$TARGET"; then
         rm -rf "$OLD"
+        UPDATED=1
     else
         mv "$OLD" "$TARGET" || true
         exit 1
@@ -2822,7 +2862,7 @@ open -a "$TARGET"
         .map_err(|e| format!("launch install script: {e}"))?;
     info!("macOS update helper launched; exiting to allow bundle swap");
     app.exit(0);
-    Ok(())
+    Ok(true)
 }
 
 /// Open the DMG in Finder so the user can drag-install manually. Used as the
@@ -2925,13 +2965,13 @@ fn should_retry_with_elevation(error: &std::io::Error) -> bool {
 fn apply_installer_inner(
     app: &tauri::AppHandle,
     dest: &std::path::Path,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     // Silent NSIS install. Exit the app immediately so the installer can
     // replace the locked executable without a file-lock conflict.
     shell_execute_runas(dest, &[String::from("/S")])?;
 
     app.exit(0);
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(target_os = "windows")]
@@ -2982,7 +3022,7 @@ fn launch_portable_updater(
 fn apply_installer_inner(
     app: &tauri::AppHandle,
     dest: &std::path::Path,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     use std::os::unix::fs::PermissionsExt as _;
 
     let mut perms = std::fs::metadata(dest)
@@ -2992,15 +3032,31 @@ fn apply_installer_inner(
     std::fs::set_permissions(dest, perms)
         .map_err(|e| format!("chmod AppImage: {e}"))?;
 
-    // Launch the downloaded AppImage directly and exit the old process so the
-    // single-instance guard does not intercept the new process and the frontend
-    // does not stay stuck in the installing state.
-    let launch_downloaded = || -> Result<(), String> {
-        std::process::Command::new(dest)
+    let pid = std::process::id();
+
+    // Wait for the running process to exit before launching the downloaded
+    // AppImage so the single-instance lock is released first.
+    let launch_downloaded = || -> Result<bool, String> {
+        let script = r#"#!/bin/sh
+set -e
+PID="$1"
+NEW="$2"
+trap 'rm -f "$0"' EXIT
+while kill -0 "$PID" 2>/dev/null; do sleep 0.3; done
+"$NEW" &
+"#;
+        let script_path =
+            std::env::temp_dir().join(format!("etlp-update-launch-{pid}.sh"));
+        std::fs::write(&script_path, script)
+            .map_err(|e| format!("write launch script: {e}"))?;
+        std::process::Command::new("/bin/sh")
+            .arg(&script_path)
+            .arg(pid.to_string())
+            .arg(dest)
             .spawn()
-            .map_err(|e| format!("launch AppImage: {e}"))?;
+            .map_err(|e| format!("launch AppImage helper: {e}"))?;
         app.exit(0);
-        Ok(())
+        Ok(true)
     };
 
     // The `APPIMAGE` env var holds the path of the running `.AppImage` file
@@ -3010,7 +3066,6 @@ fn apply_installer_inner(
         return launch_downloaded();
     };
 
-    let pid = std::process::id();
     let script = r#"#!/bin/sh
 # ETLP Linux auto-update: wait for the app to quit, atomically overwrite the
 # installed AppImage with the downloaded one, then relaunch it.
@@ -3043,7 +3098,7 @@ mv -f "$STAGED" "$TARGET"
         .map_err(|e| format!("launch install script: {e}"))?;
     info!("Linux update helper launched; exiting to allow AppImage swap");
     app.exit(0);
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(not(any(
@@ -3054,7 +3109,7 @@ mv -f "$STAGED" "$TARGET"
 fn apply_installer_inner(
     _app: &tauri::AppHandle,
     _dest: &std::path::Path,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     Err("automatic update is not supported on this platform".to_owned())
 }
 
@@ -3073,7 +3128,7 @@ pub async fn download_and_apply_update(
     state: State<'_, GuiState>,
     version: String,
     channel: Option<String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let _update_guard = state
         .try_begin_update()
         .ok_or_else(|| "update already in progress".to_owned())?;
@@ -3184,7 +3239,7 @@ pub async fn download_and_apply_update(
 
         info!("updater-runner.exe launched; exiting to allow file swap");
         app.exit(0);
-        return Ok(());
+        return Ok(true);
     }
 
     // Installer builds (DMG / NSIS / AppImage): announce the install stage, then

@@ -557,6 +557,7 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     );
     const [updateInstallErr, setUpdateInstallErr] = useState<string | null>(null);
     const installToastedRef = useRef(false);
+    const downloadingUpdateRef = useRef(false);
     const [windowFocused, setWindowFocused] = useState(true);
     const [customIconUrl, setCustomIconUrl] = useState<string | null>(null);
     const toastIdRef = useRef(0);
@@ -642,6 +643,7 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     // Single app-level listener for backend `update-progress` frames so tab
     // switches between Overview and Settings never drop the progress bar.
     useEffect(() => {
+        let cancelled = false;
         let unlisten: (() => void) | undefined;
         listen<UpdateProgressEvent>("update-progress", (e) => {
             setUpdateProgress(e.payload);
@@ -650,36 +652,48 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                 addToast(t("ov_update_installing"));
             }
         }).then((fn) => {
-            unlisten = fn;
+            if (cancelled) {
+                fn();
+            } else {
+                unlisten = fn;
+            }
         });
         return () => {
+            cancelled = true;
             unlisten?.();
         };
     }, [addToast, t]);
 
     const startInstallUpdate = useCallback(
         async (version: string, channel?: string | null) => {
-            if (downloadingUpdate) return;
+            if (downloadingUpdateRef.current) return;
+            downloadingUpdateRef.current = true;
             setDownloadingUpdate(true);
             setUpdateInstallErr(null);
             setUpdateProgress(null);
             installToastedRef.current = false;
             try {
-                await invoke("download_and_apply_update", {
+                const exiting = await invoke<boolean>("download_and_apply_update", {
                     version,
                     channel: channel ?? null,
                 });
+                if (!exiting) {
+                    downloadingUpdateRef.current = false;
+                    setDownloadingUpdate(false);
+                }
             } catch (e) {
                 const raw = String(e);
-                const msg = raw.includes("update already in progress")
-                    ? t("ov_update_in_progress")
-                    : raw;
-                setUpdateInstallErr(msg);
+                const alreadyInProgress = raw.includes("update already in progress");
+                const msg = alreadyInProgress ? t("ov_update_in_progress") : raw;
                 addToast(msg, true);
+                if (!alreadyInProgress) {
+                    setUpdateInstallErr(msg);
+                }
+                downloadingUpdateRef.current = false;
                 setDownloadingUpdate(false);
             }
         },
-        [downloadingUpdate, addToast, t],
+        [addToast, t],
     );
 
     const updateInstall: UpdateInstallState = {

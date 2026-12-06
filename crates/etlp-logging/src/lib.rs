@@ -213,6 +213,11 @@ impl LogHandle {
     pub fn set_mix_log(&self, enabled: bool) {
         self.masker.set_enabled(enabled);
     }
+
+    /// Replace the user-identifying names redacted by log masking at runtime.
+    pub fn set_mask_users(&self, user_names: &[&str]) {
+        self.masker.set_users(user_names);
+    }
 }
 
 // ── init ──────────────────────────────────────────────────────────────────────

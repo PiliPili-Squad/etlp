@@ -688,6 +688,9 @@ pub fn run() {
         .map(|c| c.dev.mix_log)
         .unwrap_or(true);
     let masker = etlp_logging::Masker::new(initial_mix_log);
+    if let Some(cfg) = initial_config.as_ref() {
+        masker.set_users(&[&cfg.bangumi.username, &cfg.trakt.user_name]);
+    }
     let log_handle = etlp_logging::init(
         masker,
         &initial_log_level,
@@ -769,7 +772,9 @@ pub fn run() {
                         let app_c = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let state = app_c.state::<GuiState>();
-                            let _ = commands::restart_server(app_c.clone(), state).await;
+                            let _ =
+                                commands::restart_server(app_c.clone(), state)
+                                    .await;
                         });
                     }
                     "about" => {
@@ -805,8 +810,9 @@ pub fn run() {
                 if let Ok((icon_buf, icon_w, icon_h)) = decode_png_icon(
                     include_bytes!("../icons/icon-windows-rounded.png"),
                 ) {
-                    let icon =
-                        tauri::image::Image::new_owned(icon_buf, icon_w, icon_h);
+                    let icon = tauri::image::Image::new_owned(
+                        icon_buf, icon_w, icon_h,
+                    );
                     let _ = window.set_icon(icon);
                 }
                 // ── Window material ───────────────────────────────────────────
@@ -832,7 +838,9 @@ pub fn run() {
                 let app_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let state = app_handle.state::<GuiState>();
-                    match commands::start_server(app_handle.clone(), state).await {
+                    match commands::start_server(app_handle.clone(), state)
+                        .await
+                    {
                         Ok(port) => {
                             tracing::info!(port, "service started");
                         }
