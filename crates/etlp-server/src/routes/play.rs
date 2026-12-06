@@ -156,10 +156,163 @@ fn read_launch_cfg(state: &SharedState) -> Option<LaunchCfg> {
 
 // ── Core play chain ───────────────────────────────────────────────────────────
 
+/// Episode list passed into [`run_player_chain`]: either already materialized
+/// (Plex or non-mpv players) or still fetching concurrently in the background
+/// (Emby + mpv family).
+enum PendingPlaylist {
+    Ready(Vec<PlaybackData>),
+    InFlight(tokio::task::JoinHandle<(Option<Vec<PlaybackData>>, u128)>),
+}
+
+impl PendingPlaylist {
+    async fn resolve(
+        self,
+        fallback: &PlaybackData,
+        metrics: &mut PlayMetrics,
+    ) -> Vec<PlaybackData> {
+        let resolved = match self {
+            Self::Ready(list) => Some(list),
+            Self::InFlight(handle) => match handle.await {
+                Ok((list, fetch_ms)) => {
+                    metrics.episode_fetch_ms = Some(fetch_ms);
+                    list
+                }
+                Err(e) => {
+                    warn!("background episode_fetch task failed: {e}");
+                    None
+                }
+            },
+        };
+        match resolved {
+            Some(list) if !list.is_empty() => list,
+            _ => vec![fallback.clone()],
+        }
+    }
+}
+
+/// Windowed view of an episode list around the currently playing episode.
+struct PlaylistWindow<'a> {
+    before: &'a [PlaybackData],
+    after: &'a [PlaybackData],
+    windowed: &'a [PlaybackData],
+    cur_in_window: usize,
+}
+
+fn find_current_episode_index(
+    episode_list: &[PlaybackData],
+    data: &PlaybackData,
+) -> usize {
+    episode_list
+        .iter()
+        .position(|e| {
+            e.item_id == data.item_id
+                || (!data.media_source_id.is_empty()
+                    && e.media_source_id == data.media_source_id)
+                || (data.index.is_some() && e.index == data.index)
+                || (!data.file_path.is_empty()
+                    && paths_equal(&e.file_path, &data.file_path))
+        })
+        .unwrap_or_else(|| {
+            warn!(
+                item_id = %data.item_id,
+                media_source_id = %data.media_source_id,
+                "current episode not found; defaulting cur_idx=0"
+            );
+            0
+        })
+}
+
+/// Window the episode list around `cur_idx`: fill forward first, then backfill
+/// with earlier episodes up to `playlist_limit`.
+fn compute_playlist_window<'a>(
+    episode_list: &'a [PlaybackData],
+    cur_idx: usize,
+    playlist_limit: usize,
+) -> PlaylistWindow<'a> {
+    if episode_list.is_empty() {
+        return PlaylistWindow {
+            before: &[],
+            after: &[],
+            windowed: &[],
+            cur_in_window: 0,
+        };
+    }
+    let safe_cur = cur_idx.min(episode_list.len().saturating_sub(1));
+    let (window_start, cur_in_window) = if playlist_limit >= episode_list.len()
+    {
+        (0, safe_cur)
+    } else {
+        let limit = playlist_limit;
+        let forward =
+            (episode_list.len() - safe_cur - 1).min(limit.saturating_sub(1));
+        let backward = safe_cur.min(limit.saturating_sub(1) - forward);
+        (safe_cur - backward, backward)
+    };
+    let window_end = window_start
+        .saturating_add(playlist_limit)
+        .min(episode_list.len());
+    let windowed = episode_list
+        .get(window_start..window_end)
+        .unwrap_or(episode_list);
+    let before = windowed.get(..cur_in_window).unwrap_or(&[]);
+    let after = windowed
+        .get(cur_in_window.saturating_add(1)..)
+        .unwrap_or(&[]);
+    PlaylistWindow {
+        before,
+        after,
+        windowed,
+        cur_in_window,
+    }
+}
+
+fn build_m3u8_content(episodes: &[PlaybackData]) -> String {
+    let mut m3u8 = String::from("#EXTM3U\n");
+    for ep in episodes {
+        let title = ep.media_title.replace(['\n', '\r'], " ");
+        m3u8.push_str(&format!("#EXTINF:-1,{title}\n{}\n", ep.media_path));
+    }
+    m3u8
+}
+
+/// Write `episodes` to `m3u8_path` and inject them into a running mpv instance
+/// via `loadlist`. Returns `true` when injection succeeded (or was a no-op).
+async fn inject_mpv_m3u8(
+    client: &etlp_player::MpvClient,
+    m3u8_path: &std::path::Path,
+    episodes: &[PlaybackData],
+    load_args: &[Value],
+) -> bool {
+    if episodes.is_empty() {
+        return true;
+    }
+    let m3u8 = build_m3u8_content(episodes);
+    if let Err(e) = std::fs::write(m3u8_path, &m3u8) {
+        warn!(path = %m3u8_path.display(), "M3U8 write failed ({e})");
+        return false;
+    }
+    let mut args = Vec::with_capacity(1 + load_args.len());
+    args.push(json!(m3u8_path.display().to_string()));
+    args.extend(load_args.iter().cloned());
+    match client.command("loadlist", &args).await {
+        Ok(_) => {
+            debug!(
+                path = %m3u8_path.display(),
+                entries = episodes.len(),
+                "M3U8 playlist injected via loadlist"
+            );
+            true
+        }
+        Err(e) => {
+            warn!(path = %m3u8_path.display(), "loadlist failed ({e})");
+            false
+        }
+    }
+}
+
 /// Spawn the player, manage the playlist, run progress loops, and write
 /// stop-time back to the media server.
 ///
-/// `episode_list` must include the currently playing episode (at any index).
 /// `active_players` must be incremented by the caller before invoking; this
 /// function always decrements it before returning.
 /// `session_id` is generated by the caller and used for metrics correlation
@@ -167,12 +320,12 @@ fn read_launch_cfg(state: &SharedState) -> Option<LaunchCfg> {
 async fn run_player_chain(
     state: SharedState,
     mut data: PlaybackData,
-    mut episode_list: Vec<PlaybackData>,
+    pending_playlist: PendingPlaylist,
     session_id: usize,
     mut metrics: PlayMetrics,
 ) {
     let chain_start = std::time::Instant::now();
-    let playlist_m3u8 = format!("etlp_playlist_{session_id}.m3u8");
+    let mut temp_m3u8_paths: Vec<std::path::PathBuf> = Vec::new();
 
     let mut cfg = match read_launch_cfg(&state) {
         Some(c) => c,
@@ -186,9 +339,6 @@ async fn run_player_chain(
     };
 
     data.completion_percent = cfg.completion_percent;
-    for ep in &mut episode_list {
-        ep.completion_percent = cfg.completion_percent;
-    }
 
     // A macOS `.app` is a directory; spawning it fails with "Permission denied"
     // (os error 13). Unwrap such a bundle to the executable inside it (e.g.
@@ -205,104 +355,55 @@ async fn run_player_chain(
 
     let kind = PlayerKind::detect_from_path(&cfg.player_exe)
         .unwrap_or(PlayerKind::Mpv);
-    let play_multiple = episode_list.len() > 1;
+
+    // Non-mpv players keep their synchronous pre-spawn playlist resolution.
+    // mpv-family players spawn immediately with the current episode so the
+    // window appears without waiting for the remote season episode list.
+    let (mut pre_resolved_episodes, mut deferred_playlist) =
+        if kind.is_mpv_family() {
+            (None, Some(pending_playlist))
+        } else {
+            let mut eps = pending_playlist.resolve(&data, &mut metrics).await;
+            for ep in &mut eps {
+                ep.completion_percent = cfg.completion_percent;
+            }
+            (Some(eps), None)
+        };
+
+    let play_multiple_at_spawn = pre_resolved_episodes
+        .as_ref()
+        .is_some_and(|eps| eps.len() > 1);
     debug!(
         player_kind = ?kind,
         exe = %cfg.player_exe,
         mount_disk_mode = data.mount_disk_mode,
-        episode_count = episode_list.len(),
+        mpv_async_playlist = kind.is_mpv_family(),
         "launching player",
     );
 
-    // For mpv: write the full episode list as a playlist file before spawn so
-    // that all entries (including those before the current episode) appear in
-    // the playlist panel immediately, and titles come from #EXTINF rather than
-    // a post-launch IPC write (which is silently discarded in mpv ≥0.38).
-    let (
-        launch_media_path,
-        launch_playlist_start,
-        launch_cur_idx,
-        ordered_episodes,
-    ) = if play_multiple && kind.is_mpv_family() {
-        let cur_idx = episode_list
-            .iter()
-            .position(|e| {
-                e.item_id == data.item_id
-                    || (!data.media_source_id.is_empty()
-                        && e.media_source_id == data.media_source_id)
-                    || (data.index.is_some() && e.index == data.index)
-                    || (!data.file_path.is_empty()
-                        && paths_equal(&e.file_path, &data.file_path))
-            })
-            .unwrap_or_else(|| {
-                warn!(
-                    item_id = %data.item_id,
-                    media_source_id = %data.media_source_id,
-                    "current episode not found; defaulting cur_idx=0"
-                );
-                0
-            });
-        debug!(cur_idx, "current episode index in assembled playlist");
-
-        // Window the episode list around the current episode.
-        // Fill forward first, then backfill with earlier episodes up to
-        // the limit. Total entries never exceeds `cfg.playlist_limit`.
-        let (window_start, windowed_cur_idx) =
-            if cfg.playlist_limit >= episode_list.len() {
-                (0, cur_idx)
-            } else {
-                let limit = cfg.playlist_limit;
-                let forward = (episode_list.len() - cur_idx - 1)
-                    .min(limit.saturating_sub(1));
-                let backward = cur_idx.min(limit.saturating_sub(1) - forward);
-                (cur_idx - backward, backward)
-            };
-        let window_end =
-            (window_start + cfg.playlist_limit).min(episode_list.len());
-        let windowed = episode_list
-            .get(window_start..window_end)
-            .unwrap_or(&episode_list[..]);
-
-        let m3u8_path = std::env::temp_dir().join(&playlist_m3u8);
-        debug!(
-            path = %m3u8_path.display(),
-            entries = windowed.len(),
-            cur_idx = windowed_cur_idx,
-            "M3U8 playlist path for launch"
-        );
-        let mut m3u8 = String::from("#EXTM3U\n");
-        for ep in windowed {
-            let title = ep.media_title.replace(['\n', '\r'], " ");
-            m3u8.push_str(&format!("#EXTINF:-1,{title}\n{}\n", ep.media_path));
-        }
-        let m3u8_span = Span::new("m3u8_write").with_session(session_id);
-        match std::fs::write(&m3u8_path, &m3u8) {
+    // For mpv-family: write a 1-entry M3U8 locally (<1ms, zero network wait)
+    // so the initial episode immediately carries an `#EXTINF` title in the
+    // playlist panel instead of showing the raw stream URL while buffering.
+    let (launch_media_path, launch_playlist_start) = if kind.is_mpv_family() {
+        let init_path = std::env::temp_dir()
+            .join(format!("etlp_playlist_{session_id}_init.m3u8"));
+        let init_m3u8 = build_m3u8_content(std::slice::from_ref(&data));
+        match std::fs::write(&init_path, &init_m3u8) {
             Ok(()) => {
-                metrics.m3u8_write_ms = Some(m3u8_span.finish());
-                debug!(
-                    path = %m3u8_path.display(),
-                    entries = windowed.len(),
-                    cur_idx = windowed_cur_idx,
-                    "M3U8 playlist written for launch"
-                );
-                (
-                    m3u8_path.display().to_string(),
-                    Some(windowed_cur_idx),
-                    cur_idx,
-                    windowed.to_vec(),
-                )
+                let path_str = init_path.display().to_string();
+                temp_m3u8_paths.push(init_path);
+                (path_str, Some(0))
             }
             Err(e) => {
-                let _ = m3u8_span.finish();
                 warn!(
-                    "M3U8 write failed ({e}); \
+                    "initial single-entry M3U8 write failed ({e}); \
                      falling back to direct media path"
                 );
-                (data.media_path.clone(), None, cur_idx, episode_list.clone())
+                (data.media_path.clone(), None)
             }
         }
     } else {
-        (data.media_path.clone(), None, 0, episode_list.clone())
+        (data.media_path.clone(), None)
     };
 
     // `media_path` is the resolved play URL (HTTP stream or translated local path).
@@ -322,7 +423,10 @@ async fn run_player_chain(
         media_title: data.media_title.clone(),
         start_sec: (data.start_sec > 0).then_some(data.start_sec as f64),
         sub: data.sub.clone(),
-        is_multiple_episodes: play_multiple,
+        // For mpv-family we launch directly into the current episode without
+        // `--pause` and inject the season playlist via IPC `loadlist` after
+        // spawn, so `--start` applies immediately on stream open.
+        is_multiple_episodes: !kind.is_mpv_family() && play_multiple_at_spawn,
         mount_disk_mode: data.mount_disk_mode,
         intro: data.intro,
         fullscreen: cfg.fullscreen && !defer_fullscreen,
@@ -414,9 +518,9 @@ async fn run_player_chain(
     // Playback-latency metric (mpv family): measure how long after the stream
     // URL is handed to mpv (spawn + IPC connected) the media is actually loaded
     // and ready to render. `time-pos` is `null` until mpv has opened the file,
-    // so its first non-null read marks playback-ready. Runs detached so it does
-    // not delay playlist setup; logs `playback_started` with both the URL→ready
-    // latency and the overall click→playing time.
+    // so its first non-null read marks playback-ready. Once the initial file is
+    // open, clear `options/start` and `start` so subsequent playlist entries
+    // begin from 0 without losing the initial CLI `--start` seek.
     if let PlayerHandle::Mpv(ref h) = mgr.handle {
         let client = h.client.clone();
         let sid = session_id;
@@ -424,6 +528,9 @@ async fn run_player_chain(
         let chain_start_for_task = chain_start;
         let spawn_done = std::time::Instant::now();
         let resume_sec = data.start_sec;
+        // CLI `--start` is skipped only for iina + mount_disk_mode (see mpv.rs).
+        let needs_ipc_seek =
+            resume_sec > 0 && h.is_iina && data.mount_disk_mode;
         tokio::spawn(async move {
             let deadline = spawn_done + std::time::Duration::from_secs(60);
             loop {
@@ -448,10 +555,7 @@ async fn run_player_chain(
                             player_spawn_ms = ?spawn_ms,
                             "playback_started"
                         );
-                        // When resuming a playlist, seek to start_sec via IPC
-                        // so mpv's CLI args remain clean and do not pollute
-                        // subsequent playlist entries.
-                        if resume_sec > 0 {
+                        if needs_ipc_seek {
                             let _ = client
                                 .command(
                                     "seek",
@@ -472,7 +576,16 @@ async fn run_player_chain(
                             )
                             .await;
                         let _ = client
-                            .command("set", &[json!("pause"), json!("no")])
+                            .command(
+                                "set_property",
+                                &[json!("options/osd-playing-msg"), json!("")],
+                            )
+                            .await;
+                        let _ = client
+                            .command(
+                                "set_property",
+                                &[json!("osd-playing-msg"), json!("")],
+                            )
                             .await;
                         break;
                     }
@@ -490,8 +603,27 @@ async fn run_player_chain(
         });
     }
 
-    // For mpv / iina: verify the playlist loaded correctly then unpause.
-    if play_multiple
+    // Resolve the deferred episode list now that mpv is already spawned and
+    // loading the current episode.
+    let episode_list: Vec<PlaybackData> =
+        if let Some(eps) = pre_resolved_episodes.take() {
+            eps
+        } else if let Some(pending) = deferred_playlist.take() {
+            let mut eps = pending.resolve(&data, &mut metrics).await;
+            for ep in &mut eps {
+                ep.completion_percent = cfg.completion_percent;
+            }
+            eps
+        } else {
+            vec![data.clone()]
+        };
+    let play_multiple = episode_list.len() > 1;
+
+    // For mpv / iina: inject surrounding episodes via temporary M3U8 + IPC
+    // `loadlist` (`append` for later episodes, `insert-at 0` for earlier
+    // episodes when supported) so `#EXTINF` titles and full-season order are
+    // preserved without blocking launch.
+    let ordered_episodes: Vec<PlaybackData> = if play_multiple
         && kind.is_mpv_family()
         && let PlayerHandle::Mpv(ref h) = mgr.handle
     {
@@ -503,65 +635,26 @@ async fn run_player_chain(
             debug!("mpv version: {ver}");
         }
 
-        // M3U8 write failed before spawn — fall back to appending after-episodes
-        // via a post-launch loadlist. Titles will not show for earlier episodes.
-        if launch_playlist_start.is_none() {
-            let new_fmt = h.detect_new_loadfile_format().await;
-            let after: Vec<&PlaybackData> = episode_list
-                .iter()
-                .skip(launch_cur_idx + 1)
-                .take(cfg.playlist_limit)
-                .collect();
-            debug!(
-                after_count = after.len(),
-                "fallback: appending episodes via loadlist"
-            );
+        let cur_idx = find_current_episode_index(&episode_list, &data);
+        let win =
+            compute_playlist_window(&episode_list, cur_idx, cfg.playlist_limit);
+        let new_fmt = h.detect_new_loadfile_format().await;
 
-            let m3u8_path = std::env::temp_dir().join(&playlist_m3u8);
-            debug!(
-                path = %m3u8_path.display(),
-                entries = after.len(),
-                "M3U8 fallback playlist path"
-            );
-            let mut m3u8 = String::from("#EXTM3U\n");
-            for ep in &after {
-                let title = ep.media_title.replace(['\n', '\r'], " ");
-                m3u8.push_str(&format!(
-                    "#EXTINF:-1,{title}\n{}\n",
-                    ep.media_path
-                ));
-            }
-            let loaded_via_m3u8 = match std::fs::write(&m3u8_path, &m3u8) {
-                Err(e) => {
-                    warn!("M3U8 fallback write failed ({e})");
-                    false
-                }
-                Ok(()) => {
-                    let path_str = m3u8_path.display().to_string();
-                    match h
-                        .client
-                        .command(
-                            "loadlist",
-                            &[json!(path_str), json!("append")],
-                        )
-                        .await
-                    {
-                        Ok(_) => {
-                            debug!(
-                                "M3U8 fallback loaded ({} entries)",
-                                after.len()
-                            );
-                            true
-                        }
-                        Err(e) => {
-                            warn!("loadlist fallback: {e}");
-                            false
-                        }
-                    }
-                }
-            };
-            if !loaded_via_m3u8 {
-                for ep in &after {
+        let m3u8_span = Span::new("m3u8_write").with_session(session_id);
+        let after_path = std::env::temp_dir()
+            .join(format!("etlp_playlist_{session_id}_after.m3u8"));
+        if !win.after.is_empty() {
+            let injected_after = inject_mpv_m3u8(
+                &h.client,
+                &after_path,
+                win.after,
+                &[json!("append")],
+            )
+            .await;
+            if injected_after {
+                temp_m3u8_paths.push(after_path);
+            } else {
+                for ep in win.after {
                     let opts = LoadOptions {
                         media_title: Some(ep.media_title.clone()),
                         ..LoadOptions::default()
@@ -581,7 +674,36 @@ async fn run_player_chain(
             }
         }
 
-        let expected_count = episode_list.len() as i64;
+        let before_inserted = if win.before.is_empty() {
+            true
+        } else if new_fmt {
+            let before_path = std::env::temp_dir()
+                .join(format!("etlp_playlist_{session_id}_before.m3u8"));
+            let ok = inject_mpv_m3u8(
+                &h.client,
+                &before_path,
+                win.before,
+                &[json!("insert-at"), json!(0)],
+            )
+            .await;
+            if ok {
+                temp_m3u8_paths.push(before_path);
+            }
+            ok
+        } else {
+            debug!(
+                before_count = win.before.len(),
+                "playlist insert-at skipped (legacy mpv without index arg)"
+            );
+            false
+        };
+        metrics.m3u8_write_ms = Some(m3u8_span.finish());
+
+        let expected_count = if before_inserted {
+            win.windowed.len()
+        } else {
+            win.windowed.len().saturating_sub(win.cur_in_window)
+        };
         if let Ok(Some(cnt)) = h
             .client
             .command("get_property", &[json!("playlist-count")])
@@ -590,15 +712,17 @@ async fn run_player_chain(
             debug!("playlist-count: {cnt} (expected {expected_count})");
         }
 
-        // When resuming at start_sec > 0, unpausing is deferred to the
-        // background task after seeking to the resume position.
-        if data.start_sec <= 0 {
-            match h.set_pause(false).await {
-                Ok(()) => {}
-                Err(e) => warn!("mpv unpause: {e}"),
-            }
+        if before_inserted {
+            win.windowed.to_vec()
+        } else {
+            win.windowed
+                .get(win.cur_in_window..)
+                .map(<[PlaybackData]>::to_vec)
+                .unwrap_or_else(|| vec![data.clone()])
         }
-    }
+    } else {
+        episode_list.clone()
+    };
 
     // For VLC: the launch URL plays the current episode; enqueue every later
     // episode through the HTTP control interface so playback continues across
@@ -680,6 +804,9 @@ async fn run_player_chain(
     sync_trakt(&state, &entries).await;
     sync_bangumi(&state, &entries).await;
     state.remove_active_session(session_id);
+    for path in temp_m3u8_paths {
+        let _ = std::fs::remove_file(path);
+    }
 
     metrics.total_ms = Some(chain_start.elapsed().as_millis());
     metrics.report();
@@ -859,14 +986,38 @@ async fn start_emby_play(state: SharedState, received: ReceivedData) {
         data.file_path,
     );
 
-    let fetch_span = Span::new("episode_fetch").with_session(session_id);
-    let episode_list =
-        build_emby_playlist(&state, &received, &data, &parse_cfg)
-            .await
-            .unwrap_or_else(|| vec![data.clone()]);
-    metrics.episode_fetch_ms = Some(fetch_span.finish());
+    let is_mpv_family = read_launch_cfg(&state)
+        .map(|cfg| {
+            let exe = resolve_player_executable(&cfg.player_exe);
+            PlayerKind::detect_from_path(&exe)
+                .unwrap_or(PlayerKind::Mpv)
+                .is_mpv_family()
+        })
+        .unwrap_or(true);
 
-    run_player_chain(state, data, episode_list, session_id, metrics).await;
+    let pending_playlist = if is_mpv_family {
+        let state_bg = state.clone();
+        let data_bg = data.clone();
+        let handle = tokio::spawn(async move {
+            let fetch_span =
+                Span::new("episode_fetch").with_session(session_id);
+            let list =
+                build_emby_playlist(&state_bg, &received, &data_bg, &parse_cfg)
+                    .await;
+            (list, fetch_span.finish())
+        });
+        PendingPlaylist::InFlight(handle)
+    } else {
+        let fetch_span = Span::new("episode_fetch").with_session(session_id);
+        let episode_list =
+            build_emby_playlist(&state, &received, &data, &parse_cfg)
+                .await
+                .unwrap_or_else(|| vec![data.clone()]);
+        metrics.episode_fetch_ms = Some(fetch_span.finish());
+        PendingPlaylist::Ready(episode_list)
+    };
+
+    run_player_chain(state, data, pending_playlist, session_id, metrics).await;
 }
 
 /// Fetch the season episode list from Emby and assemble the playlist.
@@ -915,38 +1066,77 @@ async fn build_emby_playlist(
         playlist: !received.extra_data.playlist_info.is_empty(),
         config: parse_cfg,
     };
-    // Probe the AlternateMediaSources interface first: a server that supports
-    // it returns the collapsed shape (one item per episode, every version in
-    // MediaSources). A server that ignores the field returns the legacy
-    // one-item-per-version shape, so fall back to the plain interface and the
-    // legacy assembler. No config switch — the response shape decides.
-    let episodes = match emby.episodes(show_id, season_id, true).await {
-        Ok(list)
-            if !list.items.is_empty()
-                && !looks_like_legacy_shape(&list.items) =>
-        {
-            debug!(
-                fetched_count = list.items.len(),
-                "build_emby_playlist: using AlternateMediaSources shape",
-            );
-            assemble_episodes_alt(&ctx, &list.items)
-        }
-        probe => {
-            if let Err(e) = &probe {
-                debug!("AlternateMediaSources probe failed ({e}); using plain");
+    // Probe the AlternateMediaSources interface unless this server (`netloc`)
+    // is already cached as legacy-only. A server that supports it returns the
+    // collapsed shape (one item per episode, every version in MediaSources).
+    // A server that ignores the field returns the legacy one-item-per-version
+    // shape, so we cache `false` and fall back to the plain interface.
+    // Transient network errors are not cached so a temporary outage never
+    // permanently disables the collapsed endpoint.
+    let cached_alt = state.alt_media_sources_supported(&data.netloc);
+    let episodes = if cached_alt == Some(false) {
+        debug!(
+            netloc = %data.netloc,
+            "build_emby_playlist: skipping AlternateMediaSources probe (cached legacy)"
+        );
+        let fetched = match emby.episodes(show_id, season_id, false).await {
+            Ok(list) => list,
+            Err(e) => {
+                warn!("fetch episodes for {show_id}: {e}");
+                return None;
             }
-            let fetched = match emby.episodes(show_id, season_id, false).await {
-                Ok(list) => list,
-                Err(e) => {
-                    warn!("fetch episodes for {show_id}: {e}");
-                    return None;
+        };
+        debug!(
+            fetched_count = fetched.items.len(),
+            "build_emby_playlist: using plain (cached legacy) shape",
+        );
+        assemble_episodes(&ctx, &fetched.items)
+    } else {
+        match emby.episodes(show_id, season_id, true).await {
+            Ok(list)
+                if !list.items.is_empty()
+                    && !looks_like_legacy_shape(&list.items) =>
+            {
+                state.set_alt_media_sources_supported(&data.netloc, true);
+                debug!(
+                    fetched_count = list.items.len(),
+                    "build_emby_playlist: using AlternateMediaSources shape",
+                );
+                assemble_episodes_alt(&ctx, &list.items)
+            }
+            probe => {
+                match &probe {
+                    Ok(list) if looks_like_legacy_shape(&list.items) => {
+                        state.set_alt_media_sources_supported(
+                            &data.netloc,
+                            false,
+                        );
+                        debug!(
+                            netloc = %data.netloc,
+                            "AlternateMediaSources returned legacy shape; caching false"
+                        );
+                    }
+                    Err(e) => {
+                        debug!(
+                            "AlternateMediaSources probe failed ({e}); using plain"
+                        );
+                    }
+                    _ => {}
                 }
-            };
-            debug!(
-                fetched_count = fetched.items.len(),
-                "build_emby_playlist: using plain (legacy) shape",
-            );
-            assemble_episodes(&ctx, &fetched.items)
+                let fetched =
+                    match emby.episodes(show_id, season_id, false).await {
+                        Ok(list) => list,
+                        Err(e) => {
+                            warn!("fetch episodes for {show_id}: {e}");
+                            return None;
+                        }
+                    };
+                debug!(
+                    fetched_count = fetched.items.len(),
+                    "build_emby_playlist: using plain (legacy) shape",
+                );
+                assemble_episodes(&ctx, &fetched.items)
+            }
         }
     };
     debug!(
@@ -1035,7 +1225,14 @@ async fn start_plex_play(state: SharedState, received: PlexReceivedData) {
         data.file_path,
     );
 
-    run_player_chain(state, data, episode_list, session_id, metrics).await;
+    run_player_chain(
+        state,
+        data,
+        PendingPlaylist::Ready(episode_list),
+        session_id,
+        metrics,
+    )
+    .await;
 }
 
 // ── Trakt / Bangumi sync helpers ──────────────────────────────────────────────
@@ -3416,5 +3613,194 @@ mod tests {
         let empty: std::collections::HashSet<i64> =
             std::collections::HashSet::new();
         assert_eq!(super::next_phase2_anchor(&pending, false, &empty), None);
+    }
+
+    fn make_ep(id: &str, idx: i64) -> PlaybackData {
+        PlaybackData {
+            item_id: id.into(),
+            index: Some(idx),
+            media_title: format!("Ep {idx}"),
+            media_path: format!("http://emby/videos/{id}/original.mkv"),
+            ..PlaybackData::default()
+        }
+    }
+
+    #[test]
+    fn compute_playlist_window_splits_before_and_after_with_limit() {
+        let eps: Vec<PlaybackData> =
+            (1..=6).map(|i| make_ep(&format!("id-{i}"), i)).collect();
+
+        // Middle episode (E03, idx=2) with limit=4: fills forward (E04..E06)
+        // first, so window is [E03, E04, E05, E06].
+        let w = super::compute_playlist_window(&eps, 2, 4);
+        assert_eq!(w.before.len(), 0);
+        assert_eq!(w.after.len(), 3);
+        assert_eq!(w.cur_in_window, 0);
+        assert_eq!(w.windowed.len(), 4);
+
+        // Near-end episode (E05, idx=4) with limit=4: forward=1 (E06),
+        // backfill backward=2 (E03, E04) → window [E03, E04, E05, E06].
+        let w = super::compute_playlist_window(&eps, 4, 4);
+        let before_ids: Vec<&str> =
+            w.before.iter().map(|e| e.item_id.as_str()).collect();
+        let after_ids: Vec<&str> =
+            w.after.iter().map(|e| e.item_id.as_str()).collect();
+        assert_eq!(before_ids, vec!["id-3", "id-4"]);
+        assert_eq!(after_ids, vec!["id-6"]);
+        assert_eq!(w.cur_in_window, 2);
+        assert_eq!(w.windowed.len(), 4);
+    }
+
+    #[test]
+    fn compute_playlist_window_handles_unlimited_and_empty() {
+        let empty = super::compute_playlist_window(&[], 0, 10);
+        assert!(empty.windowed.is_empty());
+        assert!(empty.before.is_empty());
+        assert!(empty.after.is_empty());
+
+        let eps: Vec<PlaybackData> =
+            (1..=3).map(|i| make_ep(&format!("id-{i}"), i)).collect();
+        let w = super::compute_playlist_window(&eps, 1, usize::MAX);
+        assert_eq!(w.before.len(), 1);
+        assert_eq!(w.after.len(), 1);
+        assert_eq!(w.cur_in_window, 1);
+        assert_eq!(w.windowed.len(), 3);
+    }
+
+    #[test]
+    fn build_m3u8_content_sanitizes_newlines() {
+        let mut ep = make_ep("1", 1);
+        ep.media_title = "Show\r\nEp 1".into();
+        let m3u8 = super::build_m3u8_content(&[ep]);
+        assert_eq!(
+            m3u8,
+            "#EXTM3U\n#EXTINF:-1,Show  Ep 1\nhttp://emby/videos/1/original.mkv\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_emby_playlist_caches_legacy_server_and_skips_second_probe()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let alt_hits = Arc::new(AtomicUsize::new(0));
+        let plain_hits = Arc::new(AtomicUsize::new(0));
+        let alt_hits_c = Arc::clone(&alt_hits);
+        let plain_hits_c = Arc::clone(&plain_hits);
+
+        // Legacy Emby server: returns two items sharing the same IndexNumber
+        // (one-item-per-version shape), which triggers `looks_like_legacy_shape`.
+        let legacy_body = serde_json::json!({
+            "Items": [
+                {
+                    "Id": "ep1-a",
+                    "Name": "Ep 1",
+                    "IndexNumber": 1,
+                    "ParentIndexNumber": 1,
+                    "Path": "/media/ep1-1080p.mkv",
+                    "MediaSources": [{
+                        "Id": "src1a",
+                        "Path": "/media/ep1-1080p.mkv",
+                        "Container": "mkv",
+                        "MediaStreams": []
+                    }]
+                },
+                {
+                    "Id": "ep1-b",
+                    "Name": "Ep 1",
+                    "IndexNumber": 1,
+                    "ParentIndexNumber": 1,
+                    "Path": "/media/ep1-4k.mkv",
+                    "MediaSources": [{
+                        "Id": "src1b",
+                        "Path": "/media/ep1-4k.mkv",
+                        "Container": "mkv",
+                        "MediaStreams": []
+                    }]
+                }
+            ]
+        });
+
+        let mock_app = axum::Router::new().route(
+            "/emby/Shows/{show_id}/Episodes",
+            axum::routing::get(
+                move |axum::extract::Query(params): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| {
+                    let alt_hits = Arc::clone(&alt_hits_c);
+                    let plain_hits = Arc::clone(&plain_hits_c);
+                    let body = legacy_body.clone();
+                    async move {
+                        let is_alt = params.get("Fields").is_some_and(|f| {
+                            f.contains("AlternateMediaSources")
+                        });
+                        if is_alt {
+                            alt_hits.fetch_add(1, Ordering::SeqCst);
+                        } else {
+                            plain_hits.fetch_add(1, Ordering::SeqCst);
+                        }
+                        axum::Json(body)
+                    }
+                },
+            ),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let (state, _dir) = test_state();
+        let netloc = addr.to_string();
+        let data = PlaybackData {
+            server: Server::Emby,
+            scheme: "http".into(),
+            netloc: netloc.clone(),
+            api_key: "tok".into(),
+            user_id: "u1".into(),
+            item_id: "ep1-a".into(),
+            media_source_id: "src1a".into(),
+            file_path: "/media/ep1-1080p.mkv".into(),
+            ..PlaybackData::default()
+        };
+        let received: etlp_media_server::ReceivedData = serde_json::from_value(
+            serde_json::json!({
+                "playbackUrl": format!("http://{netloc}/emby/Items/ep1-a/PlaybackInfo"),
+                "ApiClient": {
+                    "_serverAddress": format!("http://{netloc}"),
+                    "_serverVersion": "4.8.0.0"
+                },
+                "extraData": {
+                    "mainEpInfo": {
+                        "SeriesId": "show1",
+                        "SeasonId": "season1",
+                        "IndexNumber": 1
+                    }
+                }
+            }),
+        )?;
+        let parse_cfg = etlp_media_server::EmbyParseConfig::default();
+
+        // First call probes AlternateMediaSources (1 alt + 1 plain) and caches false.
+        let first =
+            super::build_emby_playlist(&state, &received, &data, &parse_cfg)
+                .await;
+        assert!(first.is_some());
+        assert_eq!(alt_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(plain_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(state.alt_media_sources_supported(&netloc), Some(false));
+
+        // Second call skips AlternateMediaSources probe (0 alt + 1 plain).
+        let second =
+            super::build_emby_playlist(&state, &received, &data, &parse_cfg)
+                .await;
+        assert!(second.is_some());
+        assert_eq!(alt_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(plain_hits.load(Ordering::SeqCst), 2);
+
+        server_task.abort();
+        Ok(())
     }
 }

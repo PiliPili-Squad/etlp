@@ -45,6 +45,9 @@ pub struct AppState {
     /// tracking across restarts (e.g. updater or crash).
     pub active_sessions:
         std::sync::Mutex<HashMap<usize, etlp_core::ActiveSession>>,
+    /// Per-server (`netloc`) cache of whether the Emby `Shows/{id}/Episodes`
+    /// endpoint supports `Fields=AlternateMediaSources` (collapsed shape).
+    pub alt_media_sources_support: RwLock<HashMap<String, bool>>,
 }
 
 /// The shared handle used by every route handler.
@@ -71,6 +74,7 @@ impl AppState {
             device_id: crate::platform::device_id::load_or_create(),
             recent_syncs: RwLock::new(HashMap::new()),
             active_sessions: std::sync::Mutex::new(initial_sessions),
+            alt_media_sources_support: RwLock::new(HashMap::new()),
         }
     }
 
@@ -113,6 +117,28 @@ impl AppState {
         }
         map.insert(key.to_owned(), now);
         false
+    }
+
+    /// Look up whether `netloc` is known to support `AlternateMediaSources`.
+    ///
+    /// Returns `None` if not yet probed (or if the lock is poisoned).
+    #[must_use]
+    pub fn alt_media_sources_supported(&self, netloc: &str) -> Option<bool> {
+        self.alt_media_sources_support
+            .read()
+            .ok()
+            .and_then(|map| map.get(netloc).copied())
+    }
+
+    /// Cache whether `netloc` supports `AlternateMediaSources`.
+    pub fn set_alt_media_sources_supported(
+        &self,
+        netloc: &str,
+        supported: bool,
+    ) {
+        if let Ok(mut map) = self.alt_media_sources_support.write() {
+            map.insert(netloc.to_owned(), supported);
+        }
     }
 
     /// Record a freshly launched player session to memory and disk.
@@ -236,5 +262,26 @@ mod tests {
             state.sync_recently_done("bangumi:h:2", Duration::from_secs(60))
         );
         assert!(state.sync_recently_done("trakt:h:1", Duration::MAX));
+    }
+
+    #[test]
+    fn alt_media_sources_support_caches_per_netloc() {
+        let (state, _dir) = test_state();
+
+        assert_eq!(state.alt_media_sources_supported("emby.a:8096"), None);
+        assert_eq!(state.alt_media_sources_supported("emby.b:8096"), None);
+
+        state.set_alt_media_sources_supported("emby.a:8096", false);
+        state.set_alt_media_sources_supported("emby.b:8096", true);
+
+        assert_eq!(
+            state.alt_media_sources_supported("emby.a:8096"),
+            Some(false)
+        );
+        assert_eq!(
+            state.alt_media_sources_supported("emby.b:8096"),
+            Some(true)
+        );
+        assert_eq!(state.alt_media_sources_supported("emby.c:8096"), None);
     }
 }

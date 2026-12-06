@@ -167,6 +167,11 @@ impl PlayerManager {
     /// Create a new manager wrapping the given player handle and primary data.
     pub fn new(handle: PlayerHandle, data: PlaybackData) -> Self {
         let initial_active = Some(data.media_title.clone());
+        let mut initial_resolved = HashMap::new();
+        if !data.media_path.is_empty() && !data.media_title.is_empty() {
+            initial_resolved
+                .insert(data.media_path.clone(), data.media_title.clone());
+        }
         Self {
             handle,
             data,
@@ -178,7 +183,7 @@ impl PlayerManager {
             completed_episodes: Arc::new(Mutex::new(HashMap::new())),
             playlist_durations: Arc::new(Mutex::new(HashMap::new())),
             active_episode: Arc::new(Mutex::new(initial_active)),
-            resolved_urls: Arc::new(Mutex::new(HashMap::new())),
+            resolved_urls: Arc::new(Mutex::new(initial_resolved)),
             realtime_started: Arc::new(AtomicBool::new(false)),
             disable_progress_report: false,
         }

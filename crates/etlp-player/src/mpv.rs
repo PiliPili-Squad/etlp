@@ -380,13 +380,15 @@ pub fn build_args(args: &LaunchArgs, ipc: &IpcPath) -> Vec<String> {
         }
     }
 
-    // In playlist / multiple episodes mode, passing `--start` on mpv's CLI
-    // pollutes subsequent playlist items because mpv saves it as a
-    // persistent option. Seeking to start_sec is handled via IPC once the
-    // initial file loads. Also skipped for iina in disk mode.
+    // In multi-episode playlist mode, passing `--start` on mpv's CLI pollutes
+    // subsequent playlist items because mpv saves it as a persistent option.
+    // A single-entry initial `.m3u8` (`playlist_start == Some(0)` with
+    // `is_multiple_episodes == false`) still passes `--start` for immediate
+    // resume; the server clears `options/start` once the first frame opens.
+    // Also skipped for iina in disk mode.
     if let Some(sec) = args.start_sec
         && !args.is_multiple_episodes
-        && args.playlist_start.is_none()
+        && args.playlist_start.is_none_or(|n| n == 0)
         && !(is_iina && args.mount_disk_mode)
     {
         cmd.push(format!("--start={sec}"));
@@ -450,12 +452,12 @@ pub fn build_args(args: &LaunchArgs, ipc: &IpcPath) -> Vec<String> {
 
 /// Connect to the mpv IPC socket with exponential retry.
 ///
-/// Delay sequence: `[0.3, 0.5, 1.5]` then `2.0` × 15 attempts.
+/// Delay sequence: `[0.05, 0.1, 0.15, 0.3, 0.5]` then `2.0` × 15 attempts.
 pub async fn connect_with_retry(
     path: &std::path::Path,
     event_handler: Option<EventHandler>,
 ) -> Result<MpvClient, PlayerError> {
-    const INITIAL_DELAYS_MS: &[u64] = &[300, 500, 1500];
+    const INITIAL_DELAYS_MS: &[u64] = &[50, 100, 150, 300, 500];
     const LONG_DELAY_MS: u64 = 2000;
     const LONG_RETRIES: usize = 15;
 
@@ -1082,6 +1084,26 @@ mod tests {
         let cmd = build_args(&args, &ipc);
         let flat = cmd.join(" ");
         assert!(!flat.contains("--start="));
+    }
+
+    #[test]
+    fn build_args_single_entry_m3u8_keeps_cli_start_and_drops_title_override() {
+        let mut args = default_launch();
+        args.media_path = "/tmp/etlp_playlist_0_init.m3u8".into();
+        args.playlist_start = Some(0);
+        args.is_multiple_episodes = false;
+        let ipc = IpcPath::generate();
+        let cmd = build_args(&args, &ipc);
+        let flat = cmd.join(" ");
+        assert!(
+            cmd.iter()
+                .any(|s| s == "--playlist=/tmp/etlp_playlist_0_init.m3u8")
+        );
+        assert!(flat.contains("--playlist-start=0"));
+        assert!(flat.contains("--start=30"));
+        assert!(!flat.contains("--pause"));
+        assert!(!flat.contains("--force-media-title="));
+        assert!(!flat.contains("--osd-playing-msg="));
     }
 
     #[test]
