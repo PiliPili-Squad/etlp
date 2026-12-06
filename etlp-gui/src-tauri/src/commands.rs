@@ -475,6 +475,7 @@ async fn start_server_locked(state: &GuiState) -> Result<u16, String> {
                 config.dev.log_max_size_mb,
                 config.dev.log_max_files,
             ));
+            handle.set_mix_log(config.dev.mix_log);
         }
     }
 
@@ -671,6 +672,22 @@ fn is_listen_port_field(section: &str, key: &str) -> bool {
     section == "server" && key == "listen_port"
 }
 
+/// Fields whose runtime objects (`HttpClient`, `DownloadManager`) are built
+/// from config and therefore require [`reload_config`] to take effect live.
+fn needs_server_reload(section: &str, key: &str) -> bool {
+    matches!(
+        (section, key),
+        (
+            "dev",
+            "proxy_http"
+                | "proxy_https"
+                | "proxy_enabled"
+                | "skip_certificate_verify"
+                | "user_agent"
+        ) | ("gui", "speed_limit_mb")
+    )
+}
+
 fn config_listen_port(config: &Config) -> Result<u16, String> {
     u16::try_from(config.server.listen_port)
         .map_err(|e| format!("invalid listen port: {e}"))
@@ -741,15 +758,44 @@ pub async fn update_config_field(
             {
                 apply_log_rotation(&state, &cfg_dir);
             }
-            if let Some(previous) = previous_listen_port {
+            if section == "dev"
+                && key == "mix_log"
+                && let Some(enabled) = value.as_bool()
+                && let Ok(guard) = state.log_handle.lock()
+                && let Some(handle) = guard.as_ref()
+            {
+                handle.set_mix_log(enabled);
+                info!(enabled, "log masking applied live");
+            }
+            let should_reload = if let Some(previous) = previous_listen_port {
                 let next = configured_listen_port(&cfg_dir)?;
                 if listen_port_changed(previous, next) {
-                    reload_config(state).await?;
+                    true
                 } else {
                     debug!(
                         port = next,
                         "listen port unchanged; skipping server reload"
                     );
+                    false
+                }
+            } else {
+                needs_server_reload(&section, &key)
+            };
+            if should_reload {
+                reload_config(state).await?;
+            } else {
+                // Keep the running server's in-memory config in sync for fields
+                // that don't require rebuilding HTTP/download clients.
+                let app_state = state
+                    .app_state
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.as_ref().cloned());
+                if let Some(app_state) = app_state
+                    && let Ok(new_config) = load_or_default_config(&cfg_dir)
+                    && let Ok(mut cfg) = app_state.config.write()
+                {
+                    *cfg = new_config;
                 }
             }
             Ok(())
@@ -1070,6 +1116,7 @@ pub async fn reload_config(state: State<'_, GuiState>) -> Result<(), String> {
                 new_config.dev.log_max_size_mb,
                 new_config.dev.log_max_files,
             ));
+            handle.set_mix_log(new_config.dev.mix_log);
         }
     }
 
@@ -1117,6 +1164,8 @@ pub async fn reload_config(state: State<'_, GuiState>) -> Result<(), String> {
     };
 
     if let Some(app_state) = app_state {
+        let new_speed_limit =
+            new_config.gui.speed_limit_mb.saturating_mul(1024 * 1024);
         {
             let mut cfg = app_state
                 .config
@@ -1131,7 +1180,9 @@ pub async fn reload_config(state: State<'_, GuiState>) -> Result<(), String> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *http = new_http_client;
         }
-        app_state.dl_manager.lock().await.set_client(new_dl_client);
+        let mut dl_mgr = app_state.dl_manager.lock().await;
+        dl_mgr.set_client(new_dl_client);
+        dl_mgr.set_speed_limit(new_speed_limit);
     }
 
     Ok(())
@@ -3507,9 +3558,9 @@ fn default_config_template() -> String {
 mod tests {
     use super::{
         GithubRelease, GithubReleaseAsset, GuiState, configured_listen_port,
-        is_listen_port_field, listen_port_changed, read_lines_before,
-        release_asset_url, resolve_nightly_update, resolve_stable_update,
-        scan_system_fonts, version_gt,
+        is_listen_port_field, listen_port_changed, needs_server_reload,
+        read_lines_before, release_asset_url, resolve_nightly_update,
+        resolve_stable_update, scan_system_fonts, version_gt,
     };
     use std::io::Write as _;
     use std::sync::Arc;
@@ -3521,6 +3572,25 @@ mod tests {
         assert!(is_listen_port_field("server", "listen_port"));
         assert!(!is_listen_port_field("server", "other"));
         assert!(!is_listen_port_field("dev", "listen_port"));
+    }
+
+    #[test]
+    fn server_reload_fields_cover_network_and_download_settings() {
+        for (sec, key) in [
+            ("dev", "proxy_http"),
+            ("dev", "proxy_https"),
+            ("dev", "proxy_enabled"),
+            ("dev", "skip_certificate_verify"),
+            ("dev", "user_agent"),
+            ("gui", "speed_limit_mb"),
+        ] {
+            assert!(
+                needs_server_reload(sec, key),
+                "expected {sec}.{key} to trigger reload"
+            );
+        }
+        assert!(!needs_server_reload("emby", "fullscreen"));
+        assert!(!needs_server_reload("dev", "log_level"));
     }
 
     #[test]

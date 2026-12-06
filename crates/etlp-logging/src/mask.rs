@@ -83,6 +83,13 @@ impl Masker {
         }
     }
 
+    /// Enable or disable log redaction at runtime (corresponds to `dev.mix_log`).
+    pub fn set_enabled(&self, enabled: bool) {
+        if let Ok(mut rules) = self.rules.write() {
+            rules.enabled = enabled;
+        }
+    }
+
     /// Update the per-request secrets (the Python `logger_setup`).
     pub fn set_request(&self, api_key: &str, netloc: &str) {
         if let Ok(mut rules) = self.rules.write() {
@@ -182,6 +189,17 @@ mod tests {
     fn disabled_masker_is_identity() {
         let m = Masker::new(false);
         m.set_request("SECRETKEY", "media.example.com:8096");
+        assert_eq!(m.mask("api_key=SECRETKEY"), "api_key=SECRETKEY");
+    }
+
+    #[test]
+    fn masker_toggles_enabled_live() {
+        let m = Masker::new(false);
+        m.set_request("SECRETKEY", "media.example.com:8096");
+        assert_eq!(m.mask("api_key=SECRETKEY"), "api_key=SECRETKEY");
+        m.set_enabled(true);
+        assert_ne!(m.mask("api_key=SECRETKEY"), "api_key=SECRETKEY");
+        m.set_enabled(false);
         assert_eq!(m.mask("api_key=SECRETKEY"), "api_key=SECRETKEY");
     }
 

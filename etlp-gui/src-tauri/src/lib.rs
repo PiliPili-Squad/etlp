@@ -683,7 +683,11 @@ pub fn run() {
             )
         })
         .unwrap_or_default();
-    let masker = etlp_logging::Masker::new(false);
+    let initial_mix_log = initial_config
+        .as_ref()
+        .map(|c| c.dev.mix_log)
+        .unwrap_or(true);
+    let masker = etlp_logging::Masker::new(initial_mix_log);
     let log_handle = etlp_logging::init(
         masker,
         &initial_log_level,

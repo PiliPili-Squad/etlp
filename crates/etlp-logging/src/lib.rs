@@ -167,6 +167,8 @@ pub struct LogHandle {
     /// writer so [`clear_log_file`](Self::clear_log_file) can truncate the file
     /// under the same lock the writer uses, avoiding torn writes or sparse holes.
     file: Option<SharedFile>,
+    /// Shared redaction ruleset so `dev.mix_log` changes apply live.
+    masker: Masker,
 }
 
 impl LogHandle {
@@ -206,6 +208,11 @@ impl LogHandle {
             f.set_rotation(rotation);
         }
     }
+
+    /// Enable or disable log masking (`dev.mix_log`) at runtime.
+    pub fn set_mix_log(&self, enabled: bool) {
+        self.masker.set_enabled(enabled);
+    }
 }
 
 // ── init ──────────────────────────────────────────────────────────────────────
@@ -237,7 +244,7 @@ pub fn init(
     };
 
     let make_writer = MaskingMakeWriter {
-        masker,
+        masker: masker.clone(),
         file: file.clone(),
     };
     let filter = build_initial_filter(level);
@@ -263,7 +270,11 @@ pub fn init(
         .try_init()
         .map_err(|e| e.to_string())?;
 
-    Ok(LogHandle { handle, file })
+    Ok(LogHandle {
+        handle,
+        file,
+        masker,
+    })
 }
 
 #[cfg(test)]

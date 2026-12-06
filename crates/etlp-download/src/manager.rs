@@ -78,6 +78,12 @@ impl DownloadManager {
         }
     }
 
+    /// Update the per-download speed limit (bytes/s, `0` = unlimited) for
+    /// **new** downloads without restarting the server.
+    pub fn set_speed_limit(&mut self, speed_limit: u64) {
+        self.speed_limit = speed_limit;
+    }
+
     /// Swap the HTTP client used for **new** downloads.
     ///
     /// In-flight tasks keep the client they were spawned with; only downloads
@@ -356,6 +362,15 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mgr = make_manager(&tmp);
         assert!(!mgr.delete("nonexistent").await);
+    }
+
+    #[test]
+    fn set_speed_limit_updates_limit_live() {
+        let tmp = TempDir::new().unwrap();
+        let mut mgr = make_manager(&tmp);
+        assert_eq!(mgr.speed_limit, 0);
+        mgr.set_speed_limit(5 * 1024 * 1024);
+        assert_eq!(mgr.speed_limit, 5 * 1024 * 1024);
     }
 
     #[tokio::test]
