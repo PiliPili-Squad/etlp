@@ -221,6 +221,18 @@ pub struct GuiState {
     pub log_file: Mutex<PathBuf>,
     pub log_read_pos: Mutex<u64>,
     pub log_handle: Mutex<Option<etlp_logging::LogHandle>>,
+    /// Single-flight flag preventing concurrent `download_and_apply_update`
+    /// calls from racing on the update staging directory.
+    pub update_in_progress: AtomicBool,
+}
+
+/// RAII guard that resets [`GuiState::update_in_progress`] when dropped.
+pub struct UpdateInProgressGuard<'a>(&'a AtomicBool);
+
+impl Drop for UpdateInProgressGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl Default for GuiState {
@@ -242,6 +254,7 @@ impl Default for GuiState {
             ),
             log_read_pos: Mutex::new(0),
             log_handle: Mutex::new(None),
+            update_in_progress: AtomicBool::new(false),
         }
     }
 }
@@ -254,10 +267,18 @@ impl GuiState {
             .lock()
             .ok()
             .and_then(|g| {
-                g.as_ref()
-                    .map(|s| s.active_players.load(Ordering::Acquire))
+                g.as_ref().map(|s| s.active_players.load(Ordering::Acquire))
             })
             .unwrap_or(0)
+    }
+
+    /// Claim the single-flight update lock, returning a guard that releases it
+    /// automatically on drop. Returns `None` if an update is already running.
+    pub fn try_begin_update(&self) -> Option<UpdateInProgressGuard<'_>> {
+        self.update_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| UpdateInProgressGuard(&self.update_in_progress))
     }
 }
 
@@ -1985,10 +2006,16 @@ pub async fn reset_config(state: State<'_, GuiState>) -> Result<(), String> {
 
 // ── App info ───────────────────────────────────────────────────────────────────
 
-/// Return the application version string from the Cargo manifest.
+/// Return the running application version string: `nightly-<short_sha>` for
+/// nightly builds (when a build SHA is embedded), or `CARGO_PKG_VERSION` for
+/// stable builds.
 #[tauri::command]
-pub fn get_app_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+pub fn get_app_version() -> String {
+    if BUILD_CHANNEL.eq_ignore_ascii_case("nightly") && !BUILD_SHA.is_empty() {
+        format!("nightly-{}", short_sha(BUILD_SHA))
+    } else {
+        env!("CARGO_PKG_VERSION").to_owned()
+    }
 }
 
 /// GitHub repository stable releases are checked against, in `owner/repo` form.
@@ -2677,37 +2704,34 @@ fn apply_installer_inner(
             .unwrap_or(false)
     });
 
-    // Without a resolvable bundle (e.g. a `cargo run` dev build) or with paths
-    // we cannot safely embed in the helper script, fall back to opening the DMG
-    // for a manual drag-install.
+    // Without a resolvable bundle (e.g. a `cargo run` dev build), fall back to
+    // opening the DMG for a manual drag-install.
     let Some(bundle) = bundle else {
         return open_dmg_fallback(dest);
     };
-    let (Some(dmg_str), Some(bundle_str)) = (dest.to_str(), bundle.to_str())
-    else {
-        return open_dmg_fallback(dest);
-    };
-    if [dmg_str, bundle_str]
-        .iter()
-        .any(|s| s.contains('"') || s.contains('\n'))
-    {
-        return open_dmg_fallback(dest);
-    }
 
     let pid = std::process::id();
-    let script = format!(
-        r#"#!/bin/sh
-# ETLP macOS auto-update: wait for the app to quit, replace the installed
-# bundle from the downloaded DMG, then relaunch the new version.
+    let script = r#"#!/bin/sh
+# ETLP macOS auto-update: wait for the app to quit, atomically replace the
+# installed bundle from the downloaded DMG, then relaunch the new version.
 set -e
-PID={pid}
-DMG="{dmg_str}"
-TARGET="{bundle_str}"
+PID="$1"
+DMG="$2"
+TARGET="$3"
+NEW="${TARGET}.new"
+OLD="${TARGET}.old"
 
-# Wait for the running app to exit so its bundle can be overwritten.
+# Wait for the running app to exit so its bundle can be replaced safely.
 while kill -0 "$PID" 2>/dev/null; do sleep 0.3; done
 
 MOUNT=$(mktemp -d /tmp/etlp-update.XXXXXX)
+cleanup() {
+    hdiutil detach "$MOUNT" >/dev/null 2>&1 || true
+    rmdir "$MOUNT" 2>/dev/null || true
+    rm -f "$0"
+}
+trap cleanup EXIT
+
 if ! hdiutil attach "$DMG" -nobrowse -noautoopen -mountpoint "$MOUNT" \
         >/dev/null 2>&1; then
     open "$DMG"
@@ -2716,27 +2740,33 @@ fi
 
 SRC=$(ls -d "$MOUNT"/*.app 2>/dev/null | head -n 1)
 if [ -n "$SRC" ]; then
-    rm -rf "$TARGET"
-    ditto "$SRC" "$TARGET"
-    xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
+    rm -rf "$NEW" "$OLD"
+    ditto "$SRC" "$NEW"
+    xattr -dr com.apple.quarantine "$NEW" 2>/dev/null || true
+    mv "$TARGET" "$OLD"
+    if mv "$NEW" "$TARGET"; then
+        rm -rf "$OLD"
+    else
+        mv "$OLD" "$TARGET" || true
+        exit 1
+    fi
 fi
 
-hdiutil detach "$MOUNT" >/dev/null 2>&1 || true
-rmdir "$MOUNT" 2>/dev/null || true
-
 open -a "$TARGET"
-"#
-    );
+"#;
 
     let script_path =
         std::env::temp_dir().join(format!("etlp-update-{pid}.sh"));
     std::fs::write(&script_path, script)
         .map_err(|e| format!("write install script: {e}"))?;
 
-    // Spawn detached via `/bin/sh`: a GUI app has no controlling terminal, so
-    // the child is reparented to launchd (not killed) when we exit below.
+    // Spawn detached via `/bin/sh` with positional arguments so arbitrary paths
+    // (including `$`, backticks, quotes, or spaces) are never shell-expanded.
     std::process::Command::new("/bin/sh")
         .arg(&script_path)
+        .arg(pid.to_string())
+        .arg(dest)
+        .arg(bundle)
         .spawn()
         .map_err(|e| format!("launch install script: {e}"))?;
     info!("macOS update helper launched; exiting to allow bundle swap");
@@ -2881,7 +2911,14 @@ fn launch_portable_updater(
             .to_owned(),
     ];
 
-    match std::process::Command::new(updater_exe).args(&args).spawn() {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    match std::process::Command::new(updater_exe)
+        .args(&args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
         Ok(_) => Ok(()),
         Err(e) if should_retry_with_elevation(&e) => {
             shell_execute_runas(updater_exe, &args)
@@ -2904,52 +2941,43 @@ fn apply_installer_inner(
     std::fs::set_permissions(dest, perms)
         .map_err(|e| format!("chmod AppImage: {e}"))?;
 
-    // Launch the downloaded AppImage directly. The macOS/portable in-place swap
-    // is unnecessary on Linux: the user runs an arbitrary `.AppImage` file and
-    // there is no fixed install location to overwrite.
+    // Launch the downloaded AppImage directly and exit the old process so the
+    // single-instance guard does not intercept the new process and the frontend
+    // does not stay stuck in the installing state.
     let launch_downloaded = || -> Result<(), String> {
         std::process::Command::new(dest)
             .spawn()
             .map_err(|e| format!("launch AppImage: {e}"))?;
+        app.exit(0);
         Ok(())
     };
 
     // The `APPIMAGE` env var holds the path of the running `.AppImage` file
     // (`current_exe()` instead points into the temporary squashfs mount). When
-    // present, overwrite that file in place and relaunch it via a detached
-    // helper — launching the downloaded copy directly would be intercepted by
-    // the single-instance guard and forwarded to the still-running old process.
+    // present, overwrite that file atomically via a detached helper.
     let Some(target) = std::env::var_os("APPIMAGE") else {
         return launch_downloaded();
     };
-    let (Some(new_str), Some(target_str)) = (dest.to_str(), target.to_str())
-    else {
-        return launch_downloaded();
-    };
-    if [new_str, target_str]
-        .iter()
-        .any(|s| s.contains('"') || s.contains('\n'))
-    {
-        return launch_downloaded();
-    }
 
     let pid = std::process::id();
-    let script = format!(
-        r#"#!/bin/sh
-# ETLP Linux auto-update: wait for the app to quit, overwrite the installed
-# AppImage with the downloaded one, then relaunch it.
+    let script = r#"#!/bin/sh
+# ETLP Linux auto-update: wait for the app to quit, atomically overwrite the
+# installed AppImage with the downloaded one, then relaunch it.
 set -e
-PID={pid}
-NEW="{new_str}"
-TARGET="{target_str}"
+PID="$1"
+NEW="$2"
+TARGET="$3"
+STAGED="${TARGET}.new"
+
+trap 'rm -f "$0" "$STAGED"' EXIT
 
 while kill -0 "$PID" 2>/dev/null; do sleep 0.3; done
 
-cp -f "$NEW" "$TARGET"
-chmod 0755 "$TARGET"
+cp -f "$NEW" "$STAGED"
+chmod 0755 "$STAGED"
+mv -f "$STAGED" "$TARGET"
 "$TARGET" &
-"#
-    );
+"#;
 
     let script_path =
         std::env::temp_dir().join(format!("etlp-update-{pid}.sh"));
@@ -2957,6 +2985,9 @@ chmod 0755 "$TARGET"
         .map_err(|e| format!("write install script: {e}"))?;
     std::process::Command::new("/bin/sh")
         .arg(&script_path)
+        .arg(pid.to_string())
+        .arg(dest)
+        .arg(&target)
         .spawn()
         .map_err(|e| format!("launch install script: {e}"))?;
     info!("Linux update helper launched; exiting to allow AppImage swap");
@@ -2992,6 +3023,10 @@ pub async fn download_and_apply_update(
     version: String,
     channel: Option<String>,
 ) -> Result<(), String> {
+    let _update_guard = state
+        .try_begin_update()
+        .ok_or_else(|| "update already in progress".to_owned())?;
+
     let active_players = state.active_players();
     if active_players > 0 {
         warn!(
@@ -3080,16 +3115,23 @@ pub async fn download_and_apply_update(
                 .to_owned());
         }
 
+        // Run a staged copy of updater.exe from `update/` so the installed
+        // `<install_dir>/updater.exe` is unlocked and can be overwritten by the
+        // new release package without hitting a Windows sharing violation.
+        let runner_exe = dl_dir.join("updater-runner.exe");
+        std::fs::copy(&updater_exe, &runner_exe)
+            .map_err(|e| format!("stage updater runner: {e}"))?;
+
         let pid = std::process::id();
         launch_portable_updater(
-            &updater_exe,
+            &runner_exe,
             pid,
             &tmp_dir,
             install_dir,
             &current_exe,
         )?;
 
-        info!("updater.exe launched; exiting to allow file swap");
+        info!("updater-runner.exe launched; exiting to allow file swap");
         app.exit(0);
         return Ok(());
     }
@@ -3750,5 +3792,15 @@ mod tests {
         let len = f.path().metadata().unwrap().len();
         let (_, lines) = read_lines_before(f.path(), len, 5).unwrap();
         assert_eq!(lines, vec!["x".to_owned(), "y".to_owned()]);
+    }
+
+    #[test]
+    fn update_in_progress_guard_prevents_reentry_and_releases_on_drop() {
+        let state = GuiState::default();
+        let guard = state.try_begin_update();
+        assert!(guard.is_some());
+        assert!(state.try_begin_update().is_none());
+        drop(guard);
+        assert!(state.try_begin_update().is_some());
     }
 }

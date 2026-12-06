@@ -386,6 +386,8 @@ export const zhCN = {
     ov_update_failed: "更新失败",
     ov_update_extracting: "正在解压更新…",
     ov_update_installing: "新版本开始安装…",
+    ov_update_completed: "已更新至 {version}",
+    ov_update_in_progress: "更新正在进行中，请稍候",
     sys_privacy: "隐私",
     sys_no_progress: "禁止上报播放进度",
     sys_no_progress_desc: "开启后不向 Emby/Jellyfin 服务器发送播放进度",

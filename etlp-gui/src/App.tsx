@@ -410,6 +410,24 @@ export interface UpdateInfo {
     channel?: "stable" | "nightly";
 }
 
+/** Live progress frame emitted by the backend on the `update-progress` event. */
+export interface UpdateProgressEvent {
+    /** Pipeline stage: download → extract (portable only) → install. */
+    phase: "download" | "extract" | "install";
+    /** Units done so far (bytes while downloading, entries while extracting). */
+    received: number;
+    /** Total units; 0 when unknown, rendered as an indeterminate bar. */
+    total: number;
+}
+
+/** Shared update-install controller lifted to App so tab switches keep progress. */
+export interface UpdateInstallState {
+    downloading: boolean;
+    progress: UpdateProgressEvent | null;
+    error: string | null;
+    startInstall: (version: string, channel?: string | null) => Promise<void>;
+}
+
 interface ShellConfig {
     check_update: boolean;
 }
@@ -515,6 +533,8 @@ function isVersionNewer(a: string, b: string): boolean {
 // future remount (error-boundary recovery, a parent `key` change) would each
 // re-trigger a network call; this flag makes "once" hold across all of them.
 let autoUpdateChecked = false;
+let postUpdateNotified = false;
+const LAST_RUN_VERSION_KEY = "etlp_last_run_version";
 
 interface AppInnerProps {
     display: DisplaySettings;
@@ -531,6 +551,12 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     const [toasts, setToasts] = useState<Toast[]>([]);
     const [showAbout, setShowAbout] = useState(false);
     const [update, setUpdate] = useState<UpdateInfo | null>(null);
+    const [downloadingUpdate, setDownloadingUpdate] = useState(false);
+    const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(
+        null,
+    );
+    const [updateInstallErr, setUpdateInstallErr] = useState<string | null>(null);
+    const installToastedRef = useRef(false);
     const [windowFocused, setWindowFocused] = useState(true);
     const [customIconUrl, setCustomIconUrl] = useState<string | null>(null);
     const toastIdRef = useRef(0);
@@ -572,7 +598,8 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                 if (dismissed && !isVersionNewer(info.latest, dismissed)) return;
                 setUpdate(info);
             } catch {
-                if (!cancelled) addToast(t("cfg_update_check_failed"), true);
+                // Background auto-check fails silently when offline or before
+                // a login-time proxy is ready; manual checks still surface errors.
             }
         };
         const id = setTimeout(run, AUTO_UPDATE_CHECK_DELAY_MS);
@@ -580,7 +607,87 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
             cancelled = true;
             clearTimeout(id);
         };
+    }, []);
+
+    // Post-update confirmation: compare the running version against the last
+    // recorded version in localStorage and show a one-shot toast after an upgrade.
+    useEffect(() => {
+        if (postUpdateNotified) return;
+        let cancelled = false;
+        const checkPostUpdate = async () => {
+            try {
+                const ver = cachedVersion ?? (await invoke<string>("get_app_version"));
+                cachedVersion = ver;
+                if (cancelled || postUpdateNotified) return;
+                postUpdateNotified = true;
+                const prev = localStorage.getItem(LAST_RUN_VERSION_KEY);
+                localStorage.setItem(LAST_RUN_VERSION_KEY, ver);
+                if (prev && prev !== ver) {
+                    const displayVer =
+                        ver.startsWith("nightly") || ver.startsWith("v")
+                            ? ver
+                            : `v${ver}`;
+                    addToast(t("ov_update_completed", { version: displayVer }));
+                }
+            } catch {
+                /* ignore */
+            }
+        };
+        void checkPostUpdate();
+        return () => {
+            cancelled = true;
+        };
     }, [addToast, t]);
+
+    // Single app-level listener for backend `update-progress` frames so tab
+    // switches between Overview and Settings never drop the progress bar.
+    useEffect(() => {
+        let unlisten: (() => void) | undefined;
+        listen<UpdateProgressEvent>("update-progress", (e) => {
+            setUpdateProgress(e.payload);
+            if (e.payload.phase === "install" && !installToastedRef.current) {
+                installToastedRef.current = true;
+                addToast(t("ov_update_installing"));
+            }
+        }).then((fn) => {
+            unlisten = fn;
+        });
+        return () => {
+            unlisten?.();
+        };
+    }, [addToast, t]);
+
+    const startInstallUpdate = useCallback(
+        async (version: string, channel?: string | null) => {
+            if (downloadingUpdate) return;
+            setDownloadingUpdate(true);
+            setUpdateInstallErr(null);
+            setUpdateProgress(null);
+            installToastedRef.current = false;
+            try {
+                await invoke("download_and_apply_update", {
+                    version,
+                    channel: channel ?? null,
+                });
+            } catch (e) {
+                const raw = String(e);
+                const msg = raw.includes("update already in progress")
+                    ? t("ov_update_in_progress")
+                    : raw;
+                setUpdateInstallErr(msg);
+                addToast(msg, true);
+                setDownloadingUpdate(false);
+            }
+        },
+        [downloadingUpdate, addToast, t],
+    );
+
+    const updateInstall: UpdateInstallState = {
+        downloading: downloadingUpdate,
+        progress: updateProgress,
+        error: updateInstallErr,
+        startInstall: startInstallUpdate,
+    };
 
     useEffect(() => {
         let cancelled = false;
@@ -760,6 +867,7 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                             addToast={addToast}
                             update={update}
                             onDismissUpdate={dismissUpdate}
+                            updateInstall={updateInstall}
                         />
                     )}
                     {SETTINGS_TABS.has(tab) && (
@@ -771,6 +879,7 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                             customIconUrl={customIconUrl}
                             onCustomIconChange={setCustomIconUrl}
                             onAbout={() => setShowAbout(true)}
+                            updateInstall={updateInstall}
                         />
                     )}
                     {/* Logs stays mounted so its buffer survives tab switches;

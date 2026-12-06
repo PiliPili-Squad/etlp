@@ -412,6 +412,8 @@ export const en: typeof zhCN = {
     ov_update_failed: "Update failed",
     ov_update_extracting: "Extracting update…",
     ov_update_installing: "Installing the new version…",
+    ov_update_completed: "Updated to {version}",
+    ov_update_in_progress: "Update already in progress",
     sys_privacy: "Privacy",
     sys_no_progress: "Disable Progress Reporting",
     sys_no_progress_desc: "Do not report playback progress to the Emby/Jellyfin server",

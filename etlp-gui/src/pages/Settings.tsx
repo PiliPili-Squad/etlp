@@ -8,7 +8,6 @@ import {
 } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
@@ -21,6 +20,7 @@ import type {
 import { ACCENT_PALETTES, THEME_ACCENT_SWATCHES } from "../display";
 import { useI18n } from "../i18n";
 import type { I18nKey } from "../i18n";
+import type { UpdateInstallState } from "../App";
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -98,6 +98,7 @@ interface Props {
     customIconUrl: string | null;
     onCustomIconChange: (url: string | null) => void;
     onAbout: () => void;
+    updateInstall: UpdateInstallState;
 }
 
 interface CustomIconInfo {
@@ -1344,6 +1345,7 @@ export default function Settings({
     customIconUrl,
     onCustomIconChange,
     onAbout,
+    updateInstall,
 }: Props) {
     const t = useI18n();
     const [cfg, setCfg] = useState<ConfigDto | null>(null);
@@ -1445,6 +1447,7 @@ export default function Settings({
                 onCustomIconChange={onCustomIconChange}
                 addToast={addToast}
                 onAbout={onAbout}
+                updateInstall={updateInstall}
             />
         );
     return null;
@@ -2305,6 +2308,7 @@ function SystemSection({
     onCustomIconChange,
     addToast,
     onAbout,
+    updateInstall,
 }: {
     cfg: ConfigDto;
     update: (s: string, k: string, v: unknown) => void;
@@ -2316,6 +2320,7 @@ function SystemSection({
     onCustomIconChange: (url: string | null) => void;
     addToast: (msg: string, err?: boolean) => void;
     onAbout: () => void;
+    updateInstall: UpdateInstallState;
 }) {
     const t = useI18n();
 
@@ -2362,29 +2367,11 @@ function SystemSection({
     // ── Update ─────────────────────────────────────────────────────────────────
     const [checking, setChecking] = useState(false);
     const [updateResult, setUpdateResult] = useState<UpdateInfo | null>(null);
-    const [downloadingUpdate, setDownloadingUpdate] = useState(false);
-    const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(
-        null,
-    );
-
-    // Drive the inline download bar and the one-shot "installing" toast from the
-    // backend's update-progress frames (see Overview for the matching listener).
-    useEffect(() => {
-        let unlisten: (() => void) | undefined;
-        let installToasted = false;
-        listen<UpdateProgressEvent>("update-progress", (e) => {
-            setUpdateProgress(e.payload);
-            if (e.payload.phase === "install" && !installToasted) {
-                installToasted = true;
-                addToast(t("ov_update_installing"));
-            }
-        }).then((fn) => {
-            unlisten = fn;
-        });
-        return () => {
-            unlisten?.();
-        };
-    }, [addToast, t]);
+    const {
+        downloading: downloadingUpdate,
+        progress: updateProgress,
+        startInstall: startInstallUpdate,
+    } = updateInstall;
 
     const doCheckUpdate = async () => {
         setChecking(true);
@@ -2401,18 +2388,7 @@ function SystemSection({
 
     const doInstallUpdate = async () => {
         if (!updateResult?.has_update || downloadingUpdate) return;
-        setDownloadingUpdate(true);
-        setUpdateProgress(null);
-        try {
-            await invoke("download_and_apply_update", {
-                version: updateResult.latest,
-                channel: updateResult.channel ?? null,
-            });
-        } catch (e) {
-            addToast(mapBackendError(e, t), true);
-            // Only a failed install returns here; success exits the process.
-            setDownloadingUpdate(false);
-        }
+        await startInstallUpdate(updateResult.latest, updateResult.channel ?? null);
     };
 
     const LANG_OPTIONS = [
@@ -2623,91 +2599,90 @@ function SystemSection({
                     onClick={() => void doCheckUpdate()}
                     disabled={checking}
                 />
-                {updateResult &&
-                    (downloadingUpdate ? (
-                        <div className="update-result-row update-result-progress">
-                            <span className="update-progress-label">
-                                {(() => {
-                                    const phase = updateProgress?.phase ?? "download";
-                                    const pct = progressPercent(updateProgress);
-                                    const label =
-                                        phase === "install"
-                                            ? t("ov_update_installing")
-                                            : phase === "extract"
-                                              ? t("ov_update_extracting")
-                                              : t("ov_update_downloading");
-                                    return pct !== null && phase !== "install"
-                                        ? `${label} ${pct}%`
-                                        : label;
-                                })()}
-                            </span>
+                {downloadingUpdate ? (
+                    <div className="update-result-row update-result-progress">
+                        <span className="update-progress-label">
+                            {(() => {
+                                const phase = updateProgress?.phase ?? "download";
+                                const pct = progressPercent(updateProgress);
+                                const label =
+                                    phase === "install"
+                                        ? t("ov_update_installing")
+                                        : phase === "extract"
+                                          ? t("ov_update_extracting")
+                                          : t("ov_update_downloading");
+                                return pct !== null && phase !== "install"
+                                    ? `${label} ${pct}%`
+                                    : label;
+                            })()}
+                        </span>
+                        <div
+                            className={`update-progress-track${
+                                progressPercent(updateProgress) === null
+                                    ? " indeterminate"
+                                    : ""
+                            }`}
+                        >
                             <div
-                                className={`update-progress-track${
-                                    progressPercent(updateProgress) === null
-                                        ? " indeterminate"
-                                        : ""
-                                }`}
+                                className="update-progress-fill"
+                                style={
+                                    progressPercent(updateProgress) !== null
+                                        ? {
+                                              width: `${progressPercent(updateProgress)}%`,
+                                          }
+                                        : undefined
+                                }
+                            />
+                        </div>
+                    </div>
+                ) : updateResult ? (
+                    <div className="update-result-row">
+                        <div className="update-result-info">
+                            <span className="update-result-label">
+                                {t("cfg_update_current_ver")}
+                            </span>
+                            <span
+                                className={
+                                    !updateResult.has_update &&
+                                    updateResult.channel !== "nightly" &&
+                                    updateResult.current !== updateResult.latest
+                                        ? "update-result-ver update-result-ver-ahead"
+                                        : "update-result-ver"
+                                }
                             >
-                                <div
-                                    className="update-progress-fill"
-                                    style={
-                                        progressPercent(updateProgress) !== null
-                                            ? {
-                                                  width: `${progressPercent(updateProgress)}%`,
-                                              }
-                                            : undefined
-                                    }
-                                />
-                            </div>
+                                {updateResult.current}
+                            </span>
+                            <span className="update-result-label">
+                                {t("cfg_update_latest_ver")}
+                            </span>
+                            <span
+                                className={
+                                    updateResult.has_update
+                                        ? "update-result-ver update-result-ver-new"
+                                        : "update-result-ver"
+                                }
+                            >
+                                {updateResult.latest}
+                            </span>
                         </div>
-                    ) : (
-                        <div className="update-result-row">
-                            <div className="update-result-info">
-                                <span className="update-result-label">
-                                    {t("cfg_update_current_ver")}
-                                </span>
-                                <span
-                                    className={
-                                        !updateResult.has_update &&
-                                        updateResult.channel !== "nightly" &&
-                                        updateResult.current !== updateResult.latest
-                                            ? "update-result-ver update-result-ver-ahead"
-                                            : "update-result-ver"
-                                    }
-                                >
-                                    {updateResult.current}
-                                </span>
-                                <span className="update-result-label">
-                                    {t("cfg_update_latest_ver")}
-                                </span>
-                                <span
-                                    className={
-                                        updateResult.has_update
-                                            ? "update-result-ver update-result-ver-new"
-                                            : "update-result-ver"
-                                    }
-                                >
-                                    {updateResult.latest}
-                                </span>
-                            </div>
-                            <div className="update-result-actions">
-                                {updateResult.has_update && (
-                                    <button
-                                        className="update-result-install"
-                                        onClick={() => void doInstallUpdate()}
-                                    >
-                                        {t("cfg_update_install")}
-                                    </button>
-                                )}
+                        <div className="update-result-actions">
+                            {updateResult.has_update && (
                                 <button
-                                    className="update-result-close"
-                                    onClick={() => setUpdateResult(null)}
+                                    className="update-result-install"
+                                    onClick={() => void doInstallUpdate()}
                                 >
-                                    ×
+                                    {t("cfg_update_install")}
                                 </button>
-                            </div>
+                            )}
+                            <button
+                                className="update-result-close"
+                                onClick={() => setUpdateResult(null)}
+                            >
+                                ×
+                            </button>
                         </div>
-                    ))}
+                    </div>
+                ) : null}
             </div>
 
             {/* Logs */}

@@ -374,6 +374,8 @@ export const zhTW: typeof zhCN = {
     ov_update_failed: "更新失敗",
     ov_update_extracting: "正在解壓更新…",
     ov_update_installing: "新版本開始安裝…",
+    ov_update_completed: "已更新至 {version}",
+    ov_update_in_progress: "更新正在進行中，請稍候",
     sys_privacy: "隱私",
     sys_no_progress: "停用播放進度回報",
     sys_no_progress_desc: "開啟後不向 Emby/Jellyfin 伺服器傳送播放進度",
