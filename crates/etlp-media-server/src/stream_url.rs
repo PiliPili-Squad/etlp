@@ -67,6 +67,23 @@ pub fn server_media_url(
         })
 }
 
+/// Return an external absolute `DirectStreamUrl` provided by the server when it
+/// points directly to a media stream (not a relative path and not an HLS
+/// `.m3u8` browser-transcoding playlist).
+#[must_use]
+pub fn external_direct_stream_url(
+    source: &crate::dto::MediaSource,
+) -> Option<String> {
+    let raw = source.direct_stream_url.as_deref()?.trim();
+    if !(raw.starts_with("http://") || raw.starts_with("https://")) {
+        return None;
+    }
+    if raw.to_ascii_lowercase().contains(".m3u8") {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
 /// The file extension (including the dot) of a path, lowercased dot kept as-is.
 fn extension_with_dot(file_path: &str) -> String {
     match file_path.rsplit_once('.') {

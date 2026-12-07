@@ -23,7 +23,10 @@ use crate::dto::MediaSource;
 use crate::meta::{emby_title, intro_markers};
 use crate::received::ReceivedData;
 use crate::resolve::{ResolveInput, classify_source, resolve_stream};
-use crate::stream_url::{StreamUrlInput, build_stream_url, server_media_url};
+use crate::stream_url::{
+    StreamUrlInput, build_stream_url, external_direct_stream_url,
+    server_media_url,
+};
 use crate::subtitle::subtitle_checker;
 use crate::version::select_version_index;
 
@@ -478,7 +481,7 @@ pub async fn parse_received_data_emby(
     let server_stream_url = if is_strm && is_http_source {
         server_media_url(scheme, netloc, source)
     } else {
-        None
+        external_direct_stream_url(source)
     };
     let has_server_stream_url = server_stream_url.is_some();
     if let Some(server_url) = &server_stream_url {
@@ -1115,6 +1118,96 @@ mod tests {
         assert!(!data.is_http_source);
         assert!(data.stream_url.contains("/emby/videos/4995/original.mkv?"));
         assert!(data.stream_url.contains("Static=true"));
+        assert!(!data.stream_url.contains("master.m3u8"));
+    }
+
+    #[test]
+    fn external_direct_stream_url_used_for_custom_cdn_source() {
+        let payload = r#"{
+            "mountDiskEnable": "false",
+            "playbackUrl": "https://e/Items/417158/PlaybackInfo?UserId=u1",
+            "ApiClient": {
+                "_serverAddress": "https://e",
+                "_serverVersion": "4.10.2.0"
+            },
+            "request": {
+                "headers": {
+                    "X-Emby-Authorization": "MediaBrowser Client=\"etlp\", DeviceId=\"etlp-web\", Token=\"KEY\""
+                }
+            },
+            "playbackData": {
+                "PlaySessionId": "ps-cdn",
+                "MediaSources": [
+                    {
+                        "Id": "src-cdn",
+                        "Name": "CDN strm",
+                        "Path": "Show/Season 1/S01E01.strm",
+                        "Container": "mkv",
+                        "DirectStreamUrl": "https://cdn.example/s/signed-token/media.mkv"
+                    }
+                ]
+            },
+            "extraData": {
+                "mainEpInfo": {
+                    "Id": "417158",
+                    "Name": "Ep1",
+                    "Path": "Show/Season 1/S01E01.strm",
+                    "Type": "Episode"
+                },
+                "episodesInfo": [{"Id": "417158", "IndexNumber": 1}],
+                "playlistInfo": []
+            }
+        }"#;
+        let received: ReceivedData =
+            serde_json::from_str(payload).expect("payload");
+        let data = parse_sample(&received);
+
+        assert!(!data.is_http_source);
+        assert_eq!(
+            data.stream_url,
+            "https://cdn.example/s/signed-token/media.mkv"
+        );
+        assert_eq!(data.media_path, data.stream_url);
+    }
+
+    #[test]
+    fn external_hls_direct_stream_url_ignored_for_regular_media() {
+        let payload = r#"{
+            "mountDiskEnable": "false",
+            "playbackUrl": "https://e/emby/Items/4996/PlaybackInfo?X-Emby-Token=KEY",
+            "ApiClient": {
+                "_serverAddress": "https://e",
+                "_serverVersion": "4.9.0.15"
+            },
+            "request": {"headers": {}},
+            "playbackData": {
+                "PlaySessionId": "ps-hls",
+                "MediaSources": [
+                    {
+                        "Id": "src-mkv",
+                        "Name": "Regular",
+                        "Path": "/media/Show/S01E01.mkv",
+                        "Container": "mkv",
+                        "DirectStreamUrl": "https://cdn.example/videos/4996/master.m3u8"
+                    }
+                ]
+            },
+            "extraData": {
+                "mainEpInfo": {
+                    "Id": "4996",
+                    "Name": "Ep1",
+                    "Path": "/media/Show/S01E01.mkv",
+                    "Type": "Episode"
+                },
+                "episodesInfo": [{"Id": "4996", "IndexNumber": 1}],
+                "playlistInfo": []
+            }
+        }"#;
+        let received: ReceivedData =
+            serde_json::from_str(payload).expect("payload");
+        let data = parse_sample(&received);
+
+        assert!(data.stream_url.contains("/emby/videos/4996/original.mkv?"));
         assert!(!data.stream_url.contains("master.m3u8"));
     }
 
