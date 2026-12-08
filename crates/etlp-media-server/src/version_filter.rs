@@ -439,6 +439,33 @@ fn builtin_pass(
     Err(Vec::new())
 }
 
+/// Extract deduplicated lowercased fingerprint tokens from `text` using the
+/// configured `[playlist] version_filter` regex (stripping CR/LF).
+pub(crate) fn extract_filter_tokens(
+    version_filter_re: &str,
+    text: &str,
+) -> Option<Vec<String>> {
+    let ver_re = version_filter_re.trim().trim_matches('|');
+    if ver_re.is_empty() {
+        return Some(Vec::new());
+    }
+    let single_line: String = ver_re.split(['\n', '\r']).collect();
+    let outer = RegexBuilder::new(&single_line)
+        .case_insensitive(true)
+        .build()
+        .ok()?;
+    if text.is_empty() {
+        return Some(Vec::new());
+    }
+    let tokens = outer
+        .find_iter(text)
+        .map(|m| m.as_str().to_lowercase())
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    Some(tokens)
+}
+
 /// Filter a season's episodes down to one file per episode for the playlist.
 ///
 /// Ports `data_parser.version_filter`. Every branch degrades safely: when the
@@ -684,10 +711,7 @@ pub fn version_filter(
     // path yields the same number of token matches. Strip both CR and LF so a
     // multi-line config (especially Windows CRLF) does not leave a stray \r
     // glued onto an alternative, which would silently never match.
-    let single_line: String = ver_re.split(['\n', '\r']).collect();
-    let Ok(outer) = RegexBuilder::new(&single_line)
-        .case_insensitive(true)
-        .build()
+    let Some(filter_tokens) = extract_filter_tokens(ver_re, input.file_path)
     else {
         debug!(
             "version_filter: invalid filter regex {:?}, falling back",
@@ -695,12 +719,6 @@ pub fn version_filter(
         );
         return fallback(builtin_res, ep_current);
     };
-    let filter_tokens: Vec<String> = outer
-        .find_iter(input.file_path)
-        .map(|m| m.as_str().to_lowercase())
-        .collect::<std::collections::HashSet<_>>()
-        .into_iter()
-        .collect();
     debug!(
         "version_filter: filter-regex extracted tokens {:?} from {:?}",
         filter_tokens, input.file_path

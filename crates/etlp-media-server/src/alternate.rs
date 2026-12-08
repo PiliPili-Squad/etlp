@@ -18,7 +18,9 @@ use tracing::debug;
 use crate::dto::{Item, MediaSource};
 use crate::list_episodes::{ListContext, finalize_playlist};
 use crate::version::select_version_index;
-use crate::version_filter::{build_episode_template_regex, paths_equal, stem};
+use crate::version_filter::{
+    build_episode_template_regex, extract_filter_tokens, paths_equal, stem,
+};
 
 /// The final path component, splitting on both separators.
 fn basename(path: &str) -> &str {
@@ -71,20 +73,40 @@ fn source_matches_template(source: &MediaSource, re: &Regex) -> bool {
         || (!source.name.is_empty() && re.is_match(&source.name))
 }
 
+/// Whether `source` matches all fingerprint tokens (checking its path first,
+/// then its release label).
+fn source_matches_tokens(source: &MediaSource, tokens: &[String]) -> bool {
+    if tokens.is_empty() {
+        return false;
+    }
+    let path_lower = source.path.to_lowercase();
+    if !path_lower.is_empty()
+        && tokens.iter().all(|t| path_lower.contains(t.as_str()))
+    {
+        return true;
+    }
+    let name_lower = source.name.to_lowercase();
+    !name_lower.is_empty()
+        && tokens.iter().all(|t| name_lower.contains(t.as_str()))
+}
+
 /// Pick the one source to play for a single episode.
 ///
-/// The currently playing source (matched by id or path) always wins, so the
-/// playlist entry for the active episode is exactly the version the user
-/// selected. Every other episode first checks the season/episode template
-/// derived from the active source (keeping one exact release even when names
-/// carry `SxxExx`), and falls back to `preference` keywords (the active
-/// version's label first, then `dev.version_prefer`). Returns `None` only for
-/// an episode with no source.
+/// Selection order:
+/// 1. Currently playing source (matched by id or path).
+/// 2. Season/episode template derived from the active source (unique match).
+/// 3. `[playlist] version_filter` fingerprint tokens derived from the active
+///    source (unique match).
+/// 4. `preference` keywords (active version's label first, then
+///    `dev.version_prefer`), falling back to index 0.
+///
+/// Returns `None` only for an episode with no source.
 fn pick_alt_source<'a>(
     item: &'a Item,
     current_source_id: &str,
     current_path: &str,
     template_re: Option<&Regex>,
+    filter_tokens: &[String],
     preference: &[String],
 ) -> Option<&'a MediaSource> {
     if !current_source_id.is_empty()
@@ -111,6 +133,17 @@ fn pick_alt_source<'a>(
             .media_sources
             .iter()
             .filter(|s| source_matches_template(s, re));
+        if let Some(first) = matched.next()
+            && matched.next().is_none()
+        {
+            return Some(first);
+        }
+    }
+    if !filter_tokens.is_empty() {
+        let mut matched = item
+            .media_sources
+            .iter()
+            .filter(|s| source_matches_tokens(s, filter_tokens));
         if let Some(first) = matched.next()
             && matched.next().is_none()
         {
@@ -209,6 +242,22 @@ pub fn assemble_episodes_alt(
         None => None,
     };
 
+    let filter_tokens: Vec<String> = match current_match {
+        Some((_, src)) => {
+            let from_path =
+                extract_filter_tokens(&ctx.config.version_filter, &src.path)
+                    .unwrap_or_default();
+            if !from_path.is_empty() {
+                from_path
+            } else {
+                extract_filter_tokens(&ctx.config.version_filter, &src.name)
+                    .unwrap_or_default()
+            }
+        }
+        None => extract_filter_tokens(&ctx.config.version_filter, current_path)
+            .unwrap_or_default(),
+    };
+
     // The label of the version the user is watching takes top preference so the
     // rest of the season follows the same release whenever it is available.
     let mut preference: Vec<String> = Vec::new();
@@ -225,6 +274,7 @@ pub fn assemble_episodes_alt(
                 current_id,
                 current_path,
                 template_re.as_ref(),
+                &filter_tokens,
                 &preference,
             )?;
             Some(version_item(item, source))
@@ -234,11 +284,12 @@ pub fn assemble_episodes_alt(
 
     debug!(
         "assemble_episodes_alt: selected {} of {} fetched episodes \
-         (current_id={:?}, template_active={}, preference={:?})",
+         (current_id={:?}, template_active={}, filter_tokens={:?}, preference={:?})",
         episodes.len(),
         fetched.len(),
         current_id,
         template_re.is_some(),
+        filter_tokens,
         preference
     );
 
@@ -291,6 +342,7 @@ mod tests {
             r"\mnt\media\S01E0x WEB-DL.LINETV.mkv",
             None,
             &[],
+            &[],
         )
         .expect("a source");
         assert_eq!(chosen.id, "mediasource_291");
@@ -301,8 +353,9 @@ mod tests {
     fn pick_alt_source_prefers_current_id() {
         let ep = alt_episode("29", 1);
         // Current selection is the LINETV source -> it wins over preference.
-        let chosen = pick_alt_source(&ep, "mediasource_291", "", None, &[])
-            .expect("a source");
+        let chosen =
+            pick_alt_source(&ep, "mediasource_291", "", None, &[], &[])
+                .expect("a source");
         assert_eq!(chosen.id, "mediasource_291");
         assert_eq!(chosen.name, "WEB-DL.LINETV");
     }
@@ -313,7 +366,7 @@ mod tests {
         // Not the current episode (no id match); preference points to LINETV.
         let preference = vec!["web-dl.linetv".to_owned()];
         let chosen =
-            pick_alt_source(&ep, "mediasource_291", "", None, &preference)
+            pick_alt_source(&ep, "mediasource_291", "", None, &[], &preference)
                 .expect("a source");
         assert_eq!(chosen.name, "WEB-DL.LINETV");
     }
@@ -321,8 +374,8 @@ mod tests {
     #[test]
     fn pick_alt_source_defaults_to_first_without_preference() {
         let ep = alt_episode("31", 3);
-        let chosen =
-            pick_alt_source(&ep, "absent", "", None, &[]).expect("a source");
+        let chosen = pick_alt_source(&ep, "absent", "", None, &[], &[])
+            .expect("a source");
         assert_eq!(chosen.name, "WEB-DL.Baha");
     }
 
@@ -501,5 +554,75 @@ mod tests {
         let ids: Vec<&str> =
             result.iter().map(|e| e.item_id.as_str()).collect();
         assert_eq!(ids, vec!["1_plain", "2_chd", "3_plain"]);
+    }
+
+    #[test]
+    fn assemble_uses_fingerprint_when_template_misses_before_prefer() {
+        // Episode 1 is `baha@adweb`, episode 2 renamed to `baha@newweb` (breaks
+        // exact template match), while `CR` ranks higher in version_prefer.
+        // Configured version_filter (`Baha|CR`) extracts `baha` and uniquely
+        // matches `2_baha` before falling back to version_prefer.
+        let make_src = |id: &str, name: &str| MediaSource {
+            id: format!("ms_{id}"),
+            item_id: Some(id.to_owned()),
+            name: name.to_owned(),
+            path: format!("/media/Show/{name}.mkv"),
+            run_time_ticks: Some(12_000_000_000),
+            ..MediaSource::default()
+        };
+
+        let ep1 = Item {
+            id: "ep1".into(),
+            parent_index_number: Some(1),
+            index_number: Some(1),
+            media_sources: vec![
+                make_src("1_cr", "Show - S01E01 - 1080p - CR"),
+                make_src("1_baha", "Show - S01E01 - 1080p - baha@adweb"),
+            ],
+            ..Item::default()
+        };
+        let ep2 = Item {
+            id: "ep2".into(),
+            parent_index_number: Some(1),
+            index_number: Some(2),
+            media_sources: vec![
+                make_src("2_cr", "Show - S01E02 - 1080p - CR"),
+                make_src("2_baha", "Show - S01E02 - 1080p - baha@newweb"),
+            ],
+            ..Item::default()
+        };
+        // Episode 3 has two Baha sources (ambiguous fingerprint) -> falls back to prefer.
+        let ep3 = Item {
+            id: "ep3".into(),
+            parent_index_number: Some(1),
+            index_number: Some(3),
+            media_sources: vec![
+                make_src("3_baha_v1", "Show - S01E03 - 1080p - baha@v1"),
+                make_src("3_baha_v2", "Show - S01E03 - 1080p - baha@v2"),
+                make_src("3_cr", "Show - S01E03 - 1080p - CR"),
+            ],
+            ..Item::default()
+        };
+
+        let cfg = EmbyParseConfig {
+            version_filter: "Baha|CR".into(),
+            version_prefer: vec!["CR".into()],
+            ..EmbyParseConfig::default()
+        };
+        let mut played = base_playing("ms_1_baha");
+        played.file_path =
+            "/media/Show/Show - S01E01 - 1080p - baha@adweb.mkv".into();
+        let ctx = ListContext {
+            base: &played,
+            episodes_info: &[],
+            season_id: "s1",
+            playlist: false,
+            config: &cfg,
+        };
+
+        let result = assemble_episodes_alt(&ctx, &[ep1, ep2, ep3]);
+        let ids: Vec<&str> =
+            result.iter().map(|e| e.item_id.as_str()).collect();
+        assert_eq!(ids, vec!["1_baha", "2_baha", "3_cr"]);
     }
 }
