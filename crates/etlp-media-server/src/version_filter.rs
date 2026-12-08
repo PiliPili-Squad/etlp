@@ -36,7 +36,7 @@ fn basename(path: &str) -> &str {
 }
 
 /// The stem (basename without its final extension) of a path.
-fn stem(path: &str) -> &str {
+pub(crate) fn stem(path: &str) -> &str {
     let name = basename(path);
     match name.rsplit_once('.') {
         // A leading dot (dotfile) is part of the name, not an extension.
@@ -226,8 +226,9 @@ fn name_rules(file_path: &str) -> (Option<&str>, Option<String>) {
     (official, clean)
 }
 
-/// Construct a regex pattern from `cur_name` where season and episode markers are parameterized.
-fn build_episode_template_regex(
+/// Construct a regex pattern from `cur_name` (typically a file stem or release label)
+/// where season and episode markers are parameterized.
+pub(crate) fn build_episode_template_regex(
     cur_name: &str,
     _parent_index: Option<i64>,
     index: Option<i64>,
@@ -293,24 +294,36 @@ fn build_episode_template_regex(
     Some(format!("^{pattern}$"))
 }
 
-/// Try to match the whole playlist using a template derived from the current episode's basename.
+/// Outcome of [`template_match`].
+enum TemplateMatch {
+    /// Every unique episode key in the season matched exactly one candidate.
+    Full(Vec<Item>),
+    /// A proper subset of episode keys (at least 2, including the current
+    /// episode) matched uniquely.
+    Partial(Vec<Item>),
+}
+
+/// Try to match the playlist using a template derived from the current episode's file stem.
 ///
-/// Abstract the season and episode number into a regex pattern and check whether every episode
-/// in `seq_keys` has exactly one candidate item matching this template. If so, return the
-/// matched items in order.
+/// Abstract the season and episode number into a regex pattern (ignoring file
+/// extensions so `.mkv` / `.mp4` differences do not break matching) and collect
+/// every episode in `seq_keys` that has exactly one candidate matching the
+/// template. Returns [`TemplateMatch::Full`] when every key matches, or
+/// [`TemplateMatch::Partial`] when at least two keys (including the current
+/// episode) match uniquely.
 fn template_match(
     episodes: &[Item],
     ep_current: &Item,
     seq_keys: &[String],
     file_path: &str,
-) -> Option<Vec<Item>> {
-    let cur_name = basename(file_path);
-    if cur_name.is_empty() {
+) -> Option<TemplateMatch> {
+    let cur_stem = stem(file_path);
+    if cur_stem.is_empty() {
         return None;
     }
 
     let pattern = build_episode_template_regex(
-        cur_name,
+        cur_stem,
         ep_current.parent_index_number,
         ep_current.index_number,
     )?;
@@ -320,8 +333,8 @@ fn template_match(
         .ok()?;
 
     // Sanity check: the current episode itself must match the generated regex.
-    if !re.is_match(cur_name) {
-        debug!(cur_name = ?cur_name, "version_filter: template_match self match failed");
+    if !re.is_match(cur_stem) {
+        debug!(cur_stem = ?cur_stem, "version_filter: template_match self match failed");
         return None;
     }
 
@@ -332,28 +345,34 @@ fn template_match(
             .iter()
             .filter(|i| episode_key(i).as_deref() == Some(key.as_str()))
             .filter(|i| {
-                let name = i.path.as_deref().map(basename).unwrap_or("");
-                re.is_match(name)
+                let candidate_stem = i.path.as_deref().map(stem).unwrap_or("");
+                re.is_match(candidate_stem)
             })
             .collect();
 
-        // Must match exactly one item per key to be an unambiguous template match.
-        if candidates.len() != 1 {
-            return None;
+        // Only accept unambiguous single-candidate matches per episode key.
+        if candidates.len() == 1
+            && let Some(first) = candidates.first()
+        {
+            matched.push((*first).clone());
         }
-        let first = candidates.first()?;
-        matched.push((*first).clone());
     }
 
     // Sanity check: must contain the current episode or an item with equal path.
-    if !matched
-        .iter()
-        .any(|i| paths_equal(i.path.as_deref().unwrap_or(""), file_path))
-    {
+    if !matched.iter().any(|i| {
+        paths_equal(i.path.as_deref().unwrap_or(""), file_path)
+            || i == ep_current
+    }) {
         return None;
     }
 
-    Some(matched)
+    if matched.len() == seq_keys.len() {
+        Some(TemplateMatch::Full(matched))
+    } else if matched.len() >= 2 {
+        Some(TemplateMatch::Partial(matched))
+    } else {
+        None
+    }
 }
 
 /// The builtin substring pass over `official_rule` / `clean_path`.
@@ -474,61 +493,6 @@ pub fn version_filter(
         input.file_path
     );
 
-    // When no regex is configured, applying the filter pass would produce garbage
-    // (an empty pattern matches everywhere).  Try version_prefer directly as
-    // the sole version selector; if that's also disabled, return all.
-    if ver_re.is_empty() {
-        let Some(ep_current) =
-            find_current(episodes, input.file_path, input.media_source_id)
-        else {
-            debug!(
-                "version_filter: no regex and cannot locate current episode \
-                 (file_path={:?}), returning all",
-                input.file_path
-            );
-            return episodes.to_vec();
-        };
-        let Some(current_key) = episode_key(ep_current) else {
-            return episodes.to_vec();
-        };
-        debug!(
-            "version_filter: no regex — trying version_prefer \
-             (enabled={}, {} rules, current_key={:?})",
-            input.version_prefer_enabled,
-            input.version_prefer.len(),
-            current_key
-        );
-        let prefer = version_prefer_for_playlist(
-            &keys,
-            episodes,
-            &[],
-            &current_key,
-            input.file_path,
-            input.version_prefer,
-            input.version_prefer_enabled,
-        );
-        return match prefer {
-            Some(ref p) => {
-                debug!(
-                    "version_filter: version_prefer selected {} episodes: {}",
-                    p.len(),
-                    summarize_paths(p)
-                );
-                p.clone()
-            }
-            None => {
-                debug!(
-                    "version_filter: version_prefer disabled/no rules, \
-                     returning all {} episodes",
-                    episodes.len()
-                );
-                episodes.to_vec()
-            }
-        };
-    }
-
-    // ── regex-based path (ver_re is non-empty) ────────────────────────────────
-
     let Some(ep_current) =
         find_current(episodes, input.file_path, input.media_source_id)
     else {
@@ -554,7 +518,7 @@ pub fn version_filter(
         current_key, curr_count, curr_raw_index
     );
 
-    // Only the first episode is multi-version: collapse and we are done.
+    // Only the current episode is multi-version: collapse and we are done.
     if curr_count > 1 {
         let mut trimmed = Vec::with_capacity(episodes.len());
         for (i, ep) in episodes.iter().enumerate() {
@@ -606,18 +570,90 @@ pub fn version_filter(
         }
     }
 
-    // 0. Template matching pass: derive a season/episode-agnostic template from the played
-    // file's basename. If every unique episode key in the season matches exactly one candidate
-    // file under that template, we have an exact full-season version match.
-    if let Some(matched) =
-        template_match(episodes, ep_current, &seq_keys, input.file_path)
-    {
+    // 0. Template matching pass: derive a season/episode-agnostic template from
+    // the played file's stem. Runs even when `version_filter` regex is empty.
+    let template_partial: Vec<Item> = match template_match(
+        episodes,
+        ep_current,
+        &seq_keys,
+        input.file_path,
+    ) {
+        Some(TemplateMatch::Full(matched)) => {
+            debug!(
+                "version_filter: [DECISION] template full match selected {} episodes",
+                matched.len()
+            );
+            return matched;
+        }
+        Some(TemplateMatch::Partial(partial)) => {
+            debug!(
+                "version_filter: template partial match found {}/{} episodes",
+                partial.len(),
+                seq_keys.len()
+            );
+            partial
+        }
+        None => Vec::new(),
+    };
+
+    // When no regex is configured, applying the filter pass would produce garbage
+    // (an empty pattern matches everywhere). Combine any partial template match
+    // with `version_prefer`; if neither yields a selection, return all.
+    if ver_re.is_empty() {
         debug!(
-            "version_filter: [DECISION] template match selected {} episodes",
-            matched.len()
+            "version_filter: no regex — trying version_prefer \
+             (enabled={}, {} rules, current_key={:?}, template_partial={})",
+            input.version_prefer_enabled,
+            input.version_prefer.len(),
+            current_key,
+            template_partial.len()
         );
-        return matched;
+        let success_map: Vec<(String, Item)> = template_partial
+            .iter()
+            .filter_map(|i| episode_key(i).map(|k| (k, i.clone())))
+            .collect();
+        let prefer = version_prefer_for_playlist(
+            &keys,
+            episodes,
+            &success_map,
+            &current_key,
+            input.file_path,
+            input.version_prefer,
+            input.version_prefer_enabled,
+        );
+        return match prefer {
+            Some(ref p) if !p.is_empty() => {
+                let selected = if template_partial.is_empty() {
+                    p.clone()
+                } else {
+                    merge_by_key(p, &template_partial, &seq_keys)
+                };
+                debug!(
+                    "version_filter: version_prefer selected {} episodes: {}",
+                    selected.len(),
+                    summarize_paths(&selected)
+                );
+                selected
+            }
+            _ if !template_partial.is_empty() => {
+                debug!(
+                    "version_filter: [DECISION] no regex/prefer, keeping template partial ({} episodes)",
+                    template_partial.len()
+                );
+                template_partial
+            }
+            _ => {
+                debug!(
+                    "version_filter: version_prefer disabled/no rules, \
+                     returning all {} episodes",
+                    episodes.len()
+                );
+                episodes.to_vec()
+            }
+        };
     }
+
+    // ── regex-based path (ver_re is non-empty) ────────────────────────────────
 
     let rules = name_rules(input.file_path);
     let builtin_res = match builtin_pass(
@@ -696,10 +732,19 @@ pub fn version_filter(
         return ep_data;
     }
 
-    let success_map: Vec<(String, Item)> = ep_data
+    let mut success_map: Vec<(String, Item)> = ep_data
         .iter()
         .filter_map(|i| episode_key(i).map(|k| (k, i.clone())))
         .collect();
+    if !template_partial.is_empty() {
+        for item in &template_partial {
+            if let Some(k) = episode_key(item)
+                && !success_map.iter().any(|(existing, _)| existing == &k)
+            {
+                success_map.push((k, item.clone()));
+            }
+        }
+    }
     let prefer = version_prefer_for_playlist(
         &keys,
         episodes,
@@ -711,34 +756,53 @@ pub fn version_filter(
     );
     let has_prefer = prefer.as_ref().is_some_and(|p| !p.is_empty());
     debug!(
-        "version_filter: version_prefer has_prefer={}, ep_data={}, builtin_res={}",
+        "version_filter: version_prefer has_prefer={}, ep_data={}, builtin_res={}, template_partial={}",
         has_prefer,
         ep_data.len(),
-        builtin_res.len()
+        builtin_res.len(),
+        template_partial.len()
     );
 
     let mut seq_res: Vec<Item> = Vec::new();
     if ep_data.is_empty() {
         if !has_prefer {
-            return fallback(builtin_res, ep_current);
+            let best = if template_partial.len() > builtin_res.len() {
+                template_partial
+            } else {
+                builtin_res
+            };
+            return fallback(best, ep_current);
         }
     } else {
         let seq = sequence_from_current(&ep_data, ep_current, &cut_keys);
         let success = seq.len() >= 2;
         if !has_prefer {
-            if success {
-                return if builtin_res.len() > seq.len() {
-                    builtin_res
-                } else {
-                    seq
-                };
+            let mut best = builtin_res;
+            if template_partial.len() > best.len() {
+                best = template_partial;
             }
-            return fallback(builtin_res, ep_current);
+            if success && seq.len() > best.len() {
+                return seq;
+            }
+            return fallback(best, ep_current);
         }
         seq_res = seq;
     }
 
     let prefer = prefer.unwrap_or_default();
+    if !template_partial.is_empty()
+        && template_partial.len() >= seq_res.len()
+        && template_partial.len() >= builtin_res.len()
+    {
+        let merged = merge_by_key(&prefer, &template_partial, &seq_keys);
+        debug!(
+            "version_filter: [DECISION] merged template_partial({} eps)+prefer -> {} episodes: {}",
+            template_partial.len(),
+            merged.len(),
+            summarize_paths(&merged)
+        );
+        return merged;
+    }
     let filter_res = if seq_res.len() > builtin_res.len() {
         seq_res
     } else {
@@ -846,6 +910,32 @@ fn merge_prefer(
     let mut res = head.to_vec();
     res.extend(filter_res.iter().cloned());
     res.extend(tail.iter().cloned());
+    res
+}
+
+/// Merge per-key matched items with `prefer`, preserving `seq_keys` order.
+///
+/// Unlike [`merge_prefer`] (which splices a single contiguous range), this
+/// handles non-contiguous partial matches without dropping intermediate keys.
+fn merge_by_key(
+    prefer: &[Item],
+    matched: &[Item],
+    seq_keys: &[String],
+) -> Vec<Item> {
+    let mut res = Vec::with_capacity(seq_keys.len());
+    for key in seq_keys {
+        if let Some(item) = matched
+            .iter()
+            .find(|i| episode_key(i).as_deref() == Some(key.as_str()))
+        {
+            res.push(item.clone());
+        } else if let Some(item) = prefer
+            .iter()
+            .find(|i| episode_key(i).as_deref() == Some(key.as_str()))
+        {
+            res.push(item.clone());
+        }
+    }
     res
 }
 
@@ -1118,5 +1208,97 @@ mod tests {
         let res = version_filter(&input(played, "Baha|WEB-DL"), &eps);
         let ids: Vec<&str> = res.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, vec!["ep1_both", "ep2_both"]);
+    }
+
+    #[test]
+    fn template_match_runs_with_empty_filter_and_ignores_extension() {
+        let eps = vec![
+            ep(
+                "e1_plain",
+                3,
+                1,
+                "/m/Show - S03E01 - 1080p - WEB - x264.mp4",
+            ),
+            ep(
+                "e1_chd",
+                3,
+                1,
+                "/m/Show - S03E01 - 1080p - WEB-DL - x264 - CHDWEB.mkv",
+            ),
+            ep(
+                "e2_plain",
+                3,
+                2,
+                "/m/Show - S03E02 - 1080p - WEB - x264.mkv",
+            ),
+            ep(
+                "e2_chd",
+                3,
+                2,
+                "/m/Show - S03E02 - 1080p - WEB-DL - x264 - CHDWEB.mkv",
+            ),
+        ];
+        let prefer = vec!["CHDWEB".to_owned()];
+        let vf_in = VersionFilterInput {
+            file_path: "/m/Show - S03E02 - 1080p - WEB - x264.mkv",
+            playlist: false,
+            version_filter_re: "",
+            media_source_id: "",
+            version_prefer: &prefer,
+            version_prefer_enabled: true,
+        };
+        let res = version_filter(&vf_in, &eps);
+        let ids: Vec<&str> = res.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["e1_plain", "e2_plain"]);
+    }
+
+    #[test]
+    fn template_partial_match_merges_missing_episode_from_prefer() {
+        let eps = vec![
+            ep(
+                "e1_plain",
+                3,
+                1,
+                "/m/Show - S03E01 - 1080p - WEB - x264.mkv",
+            ),
+            ep(
+                "e1_chd",
+                3,
+                1,
+                "/m/Show - S03E01 - 1080p - WEB-DL - x264 - CHDWEB.mkv",
+            ),
+            // Episode 2 has no plain x264 version -> filled by prefer (CHDWEB).
+            ep("e2_hevc", 3, 2, "/m/Show - S03E02 - 720p - WEB - HEVC.mkv"),
+            ep(
+                "e2_chd",
+                3,
+                2,
+                "/m/Show - S03E02 - 1080p - WEB-DL - x264 - CHDWEB.mkv",
+            ),
+            ep(
+                "e3_plain",
+                3,
+                3,
+                "/m/Show - S03E03 - 1080p - WEB - x264.mkv",
+            ),
+            ep(
+                "e3_chd",
+                3,
+                3,
+                "/m/Show - S03E03 - 1080p - WEB-DL - x264 - CHDWEB.mkv",
+            ),
+        ];
+        let prefer = vec!["CHDWEB".to_owned()];
+        let vf_in = VersionFilterInput {
+            file_path: "/m/Show - S03E03 - 1080p - WEB - x264.mkv",
+            playlist: false,
+            version_filter_re: "1080p|WEB|x264",
+            media_source_id: "",
+            version_prefer: &prefer,
+            version_prefer_enabled: true,
+        };
+        let res = version_filter(&vf_in, &eps);
+        let ids: Vec<&str> = res.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["e1_plain", "e2_chd", "e3_plain"]);
     }
 }
