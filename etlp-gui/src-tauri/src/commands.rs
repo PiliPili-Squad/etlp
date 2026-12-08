@@ -398,7 +398,10 @@ impl From<&Config> for ConfigDto {
                 .unwrap_or_default(),
             silent_start: c.gui.silent_start,
             check_update: c.gui.check_update,
-            update_channel: match c.gui.update_channel {
+            update_channel: match effective_update_channel(
+                c.gui.update_channel,
+                BUILD_CHANNEL,
+            ) {
                 etlp_config::UpdateChannel::Stable => "stable".to_string(),
                 etlp_config::UpdateChannel::Nightly => "nightly".to_string(),
             },
@@ -2313,10 +2316,7 @@ fn resolve_stable_update(
         .html_url
         .unwrap_or_else(|| latest_release_page_url_for(GITHUB_REPO));
     let latest = release.tag_name.trim_start_matches(['v', 'V']).to_owned();
-    let is_running_nightly = build_channel.eq_ignore_ascii_case("nightly");
-    let has_update = !latest.is_empty()
-        && (version_gt(&latest, pkg_ver)
-            || (is_running_nightly && !version_gt(pkg_ver, &latest)));
+    let has_update = !latest.is_empty() && version_gt(&latest, pkg_ver);
     UpdateInfo {
         current,
         latest,
@@ -2385,11 +2385,28 @@ fn resolve_nightly_update(
     None
 }
 
+fn default_update_channel_for(
+    build_channel: &str,
+) -> etlp_config::UpdateChannel {
+    if build_channel.eq_ignore_ascii_case("nightly") {
+        etlp_config::UpdateChannel::Nightly
+    } else {
+        etlp_config::UpdateChannel::Stable
+    }
+}
+
+fn effective_update_channel(
+    configured: Option<etlp_config::UpdateChannel>,
+    build_channel: &str,
+) -> etlp_config::UpdateChannel {
+    configured.unwrap_or_else(|| default_update_channel_for(build_channel))
+}
+
 fn configured_update_channel() -> etlp_config::UpdateChannel {
-    platform::config_dir()
+    let configured = platform::config_dir()
         .and_then(|dir| load_or_default_config(&dir).ok())
-        .map(|cfg| cfg.gui.update_channel)
-        .unwrap_or(etlp_config::UpdateChannel::Stable)
+        .and_then(|cfg| cfg.gui.update_channel);
+    effective_update_channel(configured, BUILD_CHANNEL)
 }
 
 fn portable_asset_version(filename: &str) -> Option<&str> {
@@ -3613,9 +3630,10 @@ fn default_config_template() -> String {
 mod tests {
     use super::{
         GithubRelease, GithubReleaseAsset, GuiState, configured_listen_port,
-        is_listen_port_field, listen_port_changed, needs_server_reload,
-        read_lines_before, release_asset_url, resolve_nightly_update,
-        resolve_stable_update, scan_system_fonts, version_gt,
+        effective_update_channel, is_listen_port_field, listen_port_changed,
+        needs_server_reload, read_lines_before, release_asset_url,
+        resolve_nightly_update, resolve_stable_update, scan_system_fonts,
+        version_gt,
     };
     use std::io::Write as _;
     use std::sync::Arc;
@@ -3837,19 +3855,66 @@ mod tests {
         assert_eq!(info.channel, "stable");
         assert_eq!(info.latest, "0.1.8");
 
-        // Nightly build switched back to Stable channel can return to 0.1.7 stable.
-        let stable_return = GithubRelease {
+        // Nightly build on Stable channel does not offer a same-version stable
+        // downgrade, and only updates when a strictly newer stable is released.
+        let stable_same_version = GithubRelease {
             tag_name: "v0.1.7".to_owned(),
             name: None,
             target_commitish: None,
             html_url: None,
             assets: vec![],
         };
-        let info =
-            resolve_stable_update("0.1.7", "nightly", "abcdef1", stable_return);
-        assert!(info.has_update);
+        let info = resolve_stable_update(
+            "0.1.7",
+            "nightly",
+            "abcdef1",
+            stable_same_version,
+        );
+        assert!(!info.has_update);
         assert_eq!(info.channel, "stable");
         assert_eq!(info.latest, "0.1.7");
+
+        let stable_newer_version = GithubRelease {
+            tag_name: "v0.1.8".to_owned(),
+            name: None,
+            target_commitish: None,
+            html_url: None,
+            assets: vec![],
+        };
+        let info = resolve_stable_update(
+            "0.1.7",
+            "nightly",
+            "abcdef1",
+            stable_newer_version,
+        );
+        assert!(info.has_update);
+        assert_eq!(info.channel, "stable");
+        assert_eq!(info.latest, "0.1.8");
+
+        // Unconfigured channel follows the running build's channel; explicit
+        // user configuration always wins.
+        assert_eq!(
+            effective_update_channel(None, "nightly"),
+            etlp_config::UpdateChannel::Nightly
+        );
+        assert_eq!(
+            effective_update_channel(None, "stable"),
+            etlp_config::UpdateChannel::Stable
+        );
+        assert_eq!(
+            effective_update_channel(
+                Some(etlp_config::UpdateChannel::Stable),
+                "nightly"
+            ),
+            etlp_config::UpdateChannel::Stable
+        );
+        assert_eq!(
+            effective_update_channel(
+                Some(etlp_config::UpdateChannel::Nightly),
+                "stable"
+            ),
+            etlp_config::UpdateChannel::Nightly
+        );
 
         // When nightly fetch fails and upstream has no newer stable, do not
         // falsely offer a same-version stable downgrade.

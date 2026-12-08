@@ -283,7 +283,11 @@ pub struct GuiSection {
     /// Periodically check GitHub for a newer release and surface an update hint.
     pub check_update: bool,
     /// Release channel used when checking for and installing updates.
-    pub update_channel: UpdateChannel,
+    ///
+    /// `None` means the user has not explicitly pinned a channel, so the GUI
+    /// follows the running build's channel (nightly builds default to `Nightly`,
+    /// release builds default to `Stable`).
+    pub update_channel: Option<UpdateChannel>,
     /// Legacy launch-at-login flag. The OS registration (LaunchAgent) is now the
     /// source of truth; this field is read only once, to carry an old AppleScript
     /// preference forward, after which the migration strips it from the config.
@@ -298,7 +302,7 @@ impl Default for GuiSection {
             download_dir: None,
             silent_start: false,
             check_update: true,
-            update_channel: UpdateChannel::Stable,
+            update_channel: None,
             autostart: false,
         }
     }
@@ -1278,10 +1282,18 @@ dst = 'F:\media'
             "[gui]\nupdate_channel = \"nightly\"\n",
         );
         let cfg = Config::load_from_dir(dir.path()).expect("load");
-        assert_eq!(cfg.gui.update_channel, UpdateChannel::Nightly);
+        assert_eq!(cfg.gui.update_channel, Some(UpdateChannel::Nightly));
+
+        write_config(
+            dir.path(),
+            "config.toml",
+            "[gui]\nupdate_channel = \"stable\"\n",
+        );
+        let cfg = Config::load_from_dir(dir.path()).expect("load");
+        assert_eq!(cfg.gui.update_channel, Some(UpdateChannel::Stable));
 
         write_config(dir.path(), "config.toml", "[gui]\ncheck_update = true\n");
         let cfg = Config::load_from_dir(dir.path()).expect("load");
-        assert_eq!(cfg.gui.update_channel, UpdateChannel::Stable);
+        assert_eq!(cfg.gui.update_channel, None);
     }
 }

@@ -137,4 +137,5 @@ check_update = true
 
 # Release channel for updates: "stable" (upstream official releases) or
 # "nightly" (development builds with upstream stable fallback).
-update_channel = "stable"
+# Omit to follow the running build's channel automatically.
+# update_channel = "stable"
