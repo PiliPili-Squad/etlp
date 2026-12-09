@@ -163,17 +163,29 @@ pub fn parse_episode_item(
     let source_path = source.path.clone();
     let item_id = item.id.clone();
     let container = extension_with_dot(&file_path);
+    let base_name = basename(&file_path).to_owned();
+    let is_current = base_name == ctx.main_ep_basename
+        || (!base.item_id.is_empty() && item_id == base.item_id);
+    // Keep the server-issued PlaySessionId for the initial episode, but mint a
+    // distinct session id for every sibling episode in the playlist: Emby-
+    // compatible servers that bind a PlaySessionId to its first streamed item
+    // reject subsequent episodes with 403 PLAY_SESSION_RESOURCE_MISMATCH when
+    // the same id is reused across the season.
+    let play_session_id = if is_current {
+        ctx.play_session_id.to_owned()
+    } else {
+        uuid::Uuid::new_v4().simple().to_string()
+    };
 
     let mut stream_url = format!(
         "{}://{}{}/videos/{item_id}/{}{container}?DeviceId={}\
-         &MediaSourceId={media_source_id}&PlaySessionId={}\
+         &MediaSourceId={media_source_id}&PlaySessionId={play_session_id}\
          &api_key={}&Static=true",
         ctx.scheme,
         ctx.netloc,
         ctx.extra,
         ctx.stream_name,
         ctx.device_id,
-        ctx.play_session_id,
         ctx.api_key,
     );
     if ctx.is_http_direct_strm {
@@ -196,7 +208,6 @@ pub fn parse_episode_item(
         stream_url.clone()
     };
 
-    let base_name = basename(&file_path).to_owned();
     let index = item.index_number.unwrap_or(0);
     let unique_key = episode_key(item);
     // Try the full composite key ("4-3") first, then the index-only key ("3").
@@ -238,7 +249,6 @@ pub fn parse_episode_item(
         )
     });
 
-    let is_current = base_name == ctx.main_ep_basename;
     let start_sec = if is_current { base.start_sec } else { 0 };
     let position = if total_sec > 0 {
         start_sec as f64 / total_sec as f64
@@ -251,6 +261,7 @@ pub fn parse_episode_item(
         media_basename,
         item_id,
         media_source_id,
+        play_session_id,
         file_path,
         source_path,
         stream_url,
@@ -565,6 +576,45 @@ mod tests {
         assert_eq!(
             data.sub.external.as_deref(),
             Some("https://h:8096/Videos/100/src-100/Subtitles/3/Stream.ass")
+        );
+    }
+
+    #[test]
+    fn sibling_episodes_get_distinct_play_session_ids() {
+        let maps = TitleIntroMaps::default();
+        let context = ctx(&maps);
+        let base = PlaybackData {
+            item_id: "100".to_owned(),
+            play_session_id: "ps".to_owned(),
+            ..PlaybackData::default()
+        };
+
+        let ep1 = ep_with_source("100", 1, "/m/s01e01.mkv", 12_000_000_000);
+        let ep2 = ep_with_source("200", 2, "/m/s01e02.mkv", 12_000_000_000);
+        let ep3 = ep_with_source("300", 3, "/m/s01e03.mkv", 12_000_000_000);
+
+        let d1 = parse_episode_item(&context, &base, &ep1, 0).expect("ep1");
+        let d2 = parse_episode_item(&context, &base, &ep2, 1).expect("ep2");
+        let d3 = parse_episode_item(&context, &base, &ep3, 2).expect("ep3");
+
+        // Current episode keeps the server-issued PlaySessionId.
+        assert_eq!(d1.play_session_id, "ps");
+        assert!(d1.stream_url.contains("PlaySessionId=ps&"));
+
+        // Sibling episodes get fresh, distinct 32-char hex PlaySessionIds
+        // matching both `PlaybackData.play_session_id` and `stream_url`.
+        assert_ne!(d2.play_session_id, "ps");
+        assert_ne!(d3.play_session_id, "ps");
+        assert_ne!(d2.play_session_id, d3.play_session_id);
+        assert_eq!(d2.play_session_id.len(), 32);
+        assert_eq!(d3.play_session_id.len(), 32);
+        assert!(
+            d2.stream_url
+                .contains(&format!("PlaySessionId={}&", d2.play_session_id))
+        );
+        assert!(
+            d3.stream_url
+                .contains(&format!("PlaySessionId={}&", d3.play_session_id))
         );
     }
 }
