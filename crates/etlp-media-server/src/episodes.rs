@@ -162,7 +162,10 @@ pub fn parse_episode_item(
     let file_path = item.path.clone().unwrap_or_default();
     let source_path = source.path.clone();
     let item_id = item.id.clone();
-    let container = extension_with_dot(&file_path);
+    let container = crate::stream_url::resolve_container_ext(
+        &file_path,
+        source.container.as_deref(),
+    );
     let base_name = basename(&file_path).to_owned();
     let is_current = base_name == ctx.main_ep_basename
         || (!base.item_id.is_empty() && item_id == base.item_id);
@@ -615,6 +618,25 @@ mod tests {
         assert!(
             d3.stream_url
                 .contains(&format!("PlaySessionId={}&", d3.play_session_id))
+        );
+    }
+
+    #[test]
+    fn strm_episode_uses_source_container_extension() {
+        let maps = TitleIntroMaps::default();
+        let context = ctx(&maps);
+        let base = PlaybackData::default();
+        let mut ep = ep_with_source("200", 2, "/strm/Show/S01E02.strm", 10);
+        if let Some(source) = ep.media_sources.first_mut() {
+            source.path = "https://cdn.example/s01e02.mkv".to_owned();
+            source.container = Some("mkv".to_owned());
+        }
+
+        let data = parse_episode_item(&context, &base, &ep, 1).expect("ep");
+        assert!(
+            data.stream_url.contains("/emby/videos/200/original.mkv?"),
+            "expected .mkv container in static URL, got: {}",
+            data.stream_url
         );
     }
 }
