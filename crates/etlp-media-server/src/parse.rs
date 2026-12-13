@@ -20,7 +20,7 @@ use thiserror::Error;
 use url::Url;
 
 use crate::dto::MediaSource;
-use crate::meta::{emby_title, intro_markers};
+use crate::meta::{emby_title, intro_markers, parse_chapters};
 use crate::received::ReceivedData;
 use crate::resolve::{ResolveInput, classify_source, resolve_stream};
 use crate::stream_url::{
@@ -620,6 +620,7 @@ pub async fn parse_received_data_emby(
         }));
 
     let intro = intro_markers(main_ep);
+    let chapters = parse_chapters(main_ep);
     let server = if is_emby {
         Server::Emby
     } else {
@@ -664,6 +665,7 @@ pub async fn parse_received_data_emby(
                 .then_some(selection.sub_inner_idx),
         },
         intro,
+        chapters,
         index: main_ep.index_number,
         item_type: main_ep.item_type.clone().unwrap_or_default(),
         provider_ids: main_ep.provider_ids.clone(),

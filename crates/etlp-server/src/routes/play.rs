@@ -112,6 +112,7 @@ struct LaunchCfg {
     playlist_limit: usize,
     disable_progress_report: bool,
     completion_percent: f64,
+    chapters_priority: etlp_core::ChaptersPriority,
 }
 
 fn read_launch_cfg(state: &SharedState) -> Option<LaunchCfg> {
@@ -141,6 +142,7 @@ fn read_launch_cfg(state: &SharedState) -> Option<LaunchCfg> {
     };
     let disable_progress_report = cfg.dev.disable_progress_report;
     let completion_percent = cfg.dev.completion_percent as f64;
+    let chapters_priority = cfg.dev.chapters_priority;
     Some(LaunchCfg {
         player_exe,
         fullscreen,
@@ -151,6 +153,7 @@ fn read_launch_cfg(state: &SharedState) -> Option<LaunchCfg> {
         playlist_limit,
         disable_progress_report,
         completion_percent,
+        chapters_priority,
     })
 }
 
@@ -304,6 +307,9 @@ fn align_current_episode_entry(
         }
         if merged.total_sec <= 0 {
             merged.total_sec = cur_ep.total_sec;
+        }
+        if merged.chapters.is_empty() && !cur_ep.chapters.is_empty() {
+            merged.chapters = cur_ep.chapters.clone();
         }
     }
     *cur_ep = merged;
@@ -596,6 +602,7 @@ async fn run_player_chain(
 
     let mut mgr = PlayerManager::new(handle, data.clone());
     mgr.disable_progress_report = cfg.disable_progress_report;
+    mgr.chapters_priority = cfg.chapters_priority;
 
     // Playback-latency metric (mpv family): measure how long after the stream
     // URL is handed to mpv (spawn + IPC connected) the media is actually loaded
@@ -791,6 +798,13 @@ async fn run_player_chain(
         // season-list endpoint produced a different title or static URL (e.g.
         // remote `.strm` with `TranscodingUrl`).
         align_current_episode_entry(&mut episode_list, cur_idx, &data);
+        if data.chapters.is_empty()
+            && let Some(cur_ep) = episode_list.get(cur_idx)
+            && !cur_ep.chapters.is_empty()
+        {
+            data.chapters = cur_ep.chapters.clone();
+            mgr.data.chapters = cur_ep.chapters.clone();
+        }
         let win =
             compute_playlist_window(&episode_list, cur_idx, cfg.playlist_limit);
         let new_fmt = h.detect_new_loadfile_format().await;
@@ -1052,6 +1066,9 @@ pub async fn recover_active_sessions(state: SharedState) {
         let mut mgr =
             PlayerManager::new(PlayerHandle::Mpv(handle), session.data.clone());
         mgr.disable_progress_report = session.disable_progress_report;
+        if let Some(cfg) = read_launch_cfg(&state) {
+            mgr.chapters_priority = cfg.chapters_priority;
+        }
         mgr.set_ordered_playlist(session.ordered_episodes.clone());
         for ep in &session.episode_list {
             mgr.register_playlist(ep.media_title.clone(), ep.clone());

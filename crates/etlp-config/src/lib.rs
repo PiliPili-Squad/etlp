@@ -9,6 +9,7 @@ pub mod matching;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub use etlp_core::ChaptersPriority;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -186,6 +187,9 @@ pub struct DevSection {
     pub disable_progress_report: bool,
     /// Playback completion threshold percentage (1–100, default 90).
     pub completion_percent: u32,
+    /// Strategy for injecting Emby/Jellyfin chapter markers into mpv
+    /// (`fallback` / `override` / `off`, default `fallback`).
+    pub chapters_priority: ChaptersPriority,
 }
 
 impl Default for DevSection {
@@ -219,6 +223,7 @@ impl Default for DevSection {
             user_agent: None,
             disable_progress_report: false,
             completion_percent: DEFAULT_COMPLETION_PERCENT,
+            chapters_priority: ChaptersPriority::Fallback,
         }
     }
 }
@@ -1295,5 +1300,41 @@ dst = 'F:\media'
         write_config(dir.path(), "config.toml", "[gui]\ncheck_update = true\n");
         let cfg = Config::load_from_dir(dir.path()).expect("load");
         assert_eq!(cfg.gui.update_channel, None);
+    }
+
+    #[test]
+    fn chapters_priority_defaults_and_parses_all_variants()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        // Legacy config without chapters_priority defaults to Fallback.
+        write_config(dir.path(), "config.toml", "[dev]\npretty_title = true\n");
+        let cfg = Config::load_from_dir(dir.path())?;
+        assert_eq!(cfg.dev.chapters_priority, ChaptersPriority::Fallback);
+
+        write_config(
+            dir.path(),
+            "config.toml",
+            "[dev]\nchapters_priority = \"fallback\"\n",
+        );
+        let cfg = Config::load_from_dir(dir.path())?;
+        assert_eq!(cfg.dev.chapters_priority, ChaptersPriority::Fallback);
+
+        write_config(
+            dir.path(),
+            "config.toml",
+            "[dev]\nchapters_priority = \"override\"\n",
+        );
+        let cfg = Config::load_from_dir(dir.path())?;
+        assert_eq!(cfg.dev.chapters_priority, ChaptersPriority::Override);
+
+        write_config(
+            dir.path(),
+            "config.toml",
+            "[dev]\nchapters_priority = \"off\"\n",
+        );
+        let cfg = Config::load_from_dir(dir.path())?;
+        assert_eq!(cfg.dev.chapters_priority, ChaptersPriority::Off);
+
+        Ok(())
     }
 }

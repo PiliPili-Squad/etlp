@@ -1248,7 +1248,7 @@
                 typeof client.getEpisodes === "function"
             ) {
                 result = await client.getEpisodes(itemId, {
-                    Fields: "MediaSources,Path,ProviderIds",
+                    Fields: "MediaSources,Path,ProviderIds,Chapters",
                     SeasonId: itemId,
                 });
             }

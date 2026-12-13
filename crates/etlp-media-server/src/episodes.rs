@@ -8,10 +8,10 @@
 
 use std::collections::BTreeMap;
 
-use etlp_core::{PlaybackData, Subtitle};
+use etlp_core::{MediaChapter, PlaybackData, Subtitle};
 
 use crate::dto::Item;
-use crate::meta::{emby_title, intro_markers};
+use crate::meta::{emby_title, intro_markers, parse_chapters};
 use crate::parse::apply_title_translate;
 use crate::path_map::translate_path;
 use crate::subtitle::subtitle_checker;
@@ -21,8 +21,8 @@ const TICKS_PER_SEC: i64 = 10_000_000;
 /// Runtime sentinel when the server reports none (24h).
 const RUNTIME_FALLBACK_SEC: i64 = 86_400;
 
-/// Pretty title and intro markers keyed by `"{parent}-{index}"`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Pretty title, intro markers, and normalized chapters keyed by `"{parent}-{index}"`.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TitleIntroMaps {
     /// Episode key → pretty display title.
     pub title: BTreeMap<String, String>,
@@ -30,6 +30,8 @@ pub struct TitleIntroMaps {
     pub start: BTreeMap<String, i64>,
     /// Episode key → intro end second.
     pub end: BTreeMap<String, i64>,
+    /// Episode key → normalized chapter markers.
+    pub chapters: BTreeMap<String, Vec<MediaChapter>>,
 }
 
 /// The episode key `"{ParentIndexNumber}-{IndexNumber}"`, with `None` rendered
@@ -86,7 +88,11 @@ pub fn build_title_intro_maps(
             maps.start.insert(key.clone(), start);
         }
         if let Some(end) = intro.end {
-            maps.end.insert(key, end);
+            maps.end.insert(key.clone(), end);
+        }
+        let chapters = parse_chapters(ep);
+        if !chapters.is_empty() {
+            maps.chapters.insert(key, chapters);
         }
     }
     (maps, fail)
@@ -259,6 +265,18 @@ pub fn parse_episode_item(
         0.0
     };
 
+    let item_chapters = parse_chapters(item);
+    let chapters = if !item_chapters.is_empty() {
+        item_chapters
+    } else {
+        ctx.maps
+            .chapters
+            .get(&unique_key)
+            .or_else(|| ctx.maps.chapters.get(&idx_key))
+            .cloned()
+            .unwrap_or_default()
+    };
+
     Some(PlaybackData {
         basename: base_name,
         media_basename,
@@ -282,6 +300,7 @@ pub fn parse_episode_item(
             start: ctx.maps.start.get(&unique_key).copied(),
             end: ctx.maps.end.get(&unique_key).copied(),
         },
+        chapters,
         sub: Subtitle {
             external: sub_file,
             inner_index: (selection.sub_inner_idx > 0)
@@ -321,12 +340,14 @@ mod tests {
         let mut e1 = season_ep(1, 1, "Pilot");
         e1.chapters = vec![
             Chapter {
+                name: None,
                 marker_type: Some("IntroStart".to_owned()),
-                start_position_ticks: 100_000_001,
+                start_position_ticks: Some(100_000_001),
             },
             Chapter {
+                name: None,
                 marker_type: Some("IntroEnd".to_owned()),
-                start_position_ticks: 900_000_001,
+                start_position_ticks: Some(900_000_001),
             },
         ];
         let e2 = season_ep(1, 2, "Second");
