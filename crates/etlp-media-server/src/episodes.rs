@@ -151,6 +151,38 @@ fn fake_name(path: &str) -> String {
     no_drive.replace(['/', '\\'], "__")
 }
 
+/// Fallback pretty display title derived directly from the fetched episode
+/// item when the userscript-supplied `episodes_info` title map had no entry.
+fn fallback_episode_title(item: &Item, base: &PlaybackData) -> Option<String> {
+    let name = item.name.as_deref().filter(|s| !s.is_empty())?;
+    if item.season_id.is_some()
+        && item.series_name.as_deref().is_some_and(|s| !s.is_empty())
+    {
+        return Some(emby_title(item));
+    }
+    let series = item
+        .series_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            (!base.series_name.is_empty()).then_some(base.series_name.as_str())
+        });
+    let Some(series) = series else {
+        return Some(emby_title(item));
+    };
+    let (Some(parent), Some(index)) =
+        (item.parent_index_number, item.index_number)
+    else {
+        return Some(format!("{series} - {name}"));
+    };
+    match item.index_number_end {
+        Some(end) => {
+            Some(format!("{series} S{parent}:E{index}-{end} - {name}"))
+        }
+        None => Some(format!("{series} S{parent}:E{index} - {name}")),
+    }
+}
+
 /// Parse one season episode into a [`PlaybackData`] playlist entry.
 ///
 /// `base` is the currently-playing context whose connection/identity fields are
@@ -223,11 +255,19 @@ pub fn parse_episode_item(
     // The fallback handles episodes_info items that lacked ParentIndexNumber:
     // build_title_intro_maps stores their titles under just the index number.
     let idx_key = index.to_string();
-    let title = ctx
+    let mapped_title = ctx
         .maps
         .title
         .get(&unique_key)
         .or_else(|| ctx.maps.title.get(&idx_key));
+    let fallback_title = if ctx.pretty_title && mapped_title.is_none() {
+        fallback_episode_title(item, base)
+    } else {
+        None
+    };
+    let title = mapped_title
+        .map(String::as_str)
+        .or(fallback_title.as_deref());
     let raw_title = match title {
         Some(t) if ctx.pretty_title && !t.is_empty() => {
             format!("{t}  |  {base_name}")
@@ -296,9 +336,17 @@ pub fn parse_episode_item(
         index: Some(index),
         order: Some(order),
         is_start_file: false,
-        intro: etlp_core::IntroMarkers {
-            start: ctx.maps.start.get(&unique_key).copied(),
-            end: ctx.maps.end.get(&unique_key).copied(),
+        intro: {
+            let map_start = ctx.maps.start.get(&unique_key).copied();
+            let map_end = ctx.maps.end.get(&unique_key).copied();
+            if map_start.is_some() || map_end.is_some() {
+                etlp_core::IntroMarkers {
+                    start: map_start,
+                    end: map_end,
+                }
+            } else {
+                intro_markers(item)
+            }
         },
         chapters,
         sub: Subtitle {
@@ -658,6 +706,41 @@ mod tests {
             data.stream_url.contains("/emby/videos/200/original.mkv?"),
             "expected .mkv container in static URL, got: {}",
             data.stream_url
+        );
+    }
+
+    #[test]
+    fn parse_item_falls_back_to_item_metadata_when_title_map_empty() {
+        let maps = TitleIntroMaps::default();
+        let context = ctx(&maps);
+        let base = PlaybackData {
+            series_name: "极速车魂".to_owned(),
+            ..PlaybackData::default()
+        };
+        let mut ep = ep_with_source(
+            "200",
+            2,
+            "/m/154526 S01E02 1080p.WEB.Baha.strm",
+            10,
+        );
+        ep.name = Some("Turn02「震撼的MFG新世代」".to_owned());
+        // Even if the fetched item omits season_id/series_name, base.series_name
+        // still supplies the series title for fallback formatting.
+        let data = parse_episode_item(&context, &base, &ep, 1);
+        assert_eq!(
+            data.as_ref().map(|d| d.media_title.as_str()),
+            Some(
+                "极速车魂 S1:E2 - Turn02「震撼的MFG新世代」  |  154526 S01E02 1080p.WEB.Baha.strm"
+            )
+        );
+
+        // When pretty_title is disabled (e.g. shuffle playlist), keep bare filename.
+        let mut plain_ctx = ctx(&maps);
+        plain_ctx.pretty_title = false;
+        let plain = parse_episode_item(&plain_ctx, &base, &ep, 1);
+        assert_eq!(
+            plain.as_ref().map(|d| d.media_title.as_str()),
+            Some("154526 S01E02 1080p.WEB.Baha.strm")
         );
     }
 }

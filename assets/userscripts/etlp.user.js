@@ -1330,9 +1330,13 @@
             return false;
         }
 
-        const episodeResponse = Array.isArray(runtime.episodesCache)
-            ? runtime.episodesCache[1]
-            : null;
+        const cachedEpisodes = runtime.episodesCache;
+        const isCachedResponseTuple =
+            Array.isArray(cachedEpisodes) &&
+            typeof cachedEpisodes[0] === "string" &&
+            cachedEpisodes[1] &&
+            typeof cachedEpisodes[1].json === "function";
+        const episodeResponse = isCachedResponseTuple ? cachedEpisodes[1] : null;
         let itemId = rawId;
         const [playbackData, mainEpInfo, episodesData] = await Promise.all([
             getPlaybackInfo(itemId),
@@ -1343,7 +1347,11 @@
         let episodesInfo =
             episodesData && Array.isArray(episodesData.Items)
                 ? episodesData.Items
-                : null;
+                : !isCachedResponseTuple &&
+                    Array.isArray(cachedEpisodes) &&
+                    cachedEpisodes.length > 0
+                  ? cachedEpisodes
+                  : null;
         runtime.episodesCache = Array.isArray(episodesInfo) ? episodesInfo : [];
 
         const correctId = correctResumeItemId(itemId);

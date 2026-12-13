@@ -290,7 +290,6 @@ fn url_netloc(url: &str) -> String {
 fn pick_source<'a>(
     sources: &'a [MediaSource],
     requested_id: Option<&str>,
-    is_emby: bool,
     version_prefer: &[String],
 ) -> Result<(&'a MediaSource, String), ParseError> {
     if let Some(id) = requested_id
@@ -302,7 +301,7 @@ fn pick_source<'a>(
             .ok_or(ParseError::NoMediaSource)?;
         return Ok((found, id.to_owned()));
     }
-    let index = if sources.len() > 1 && is_emby {
+    let index = if sources.len() > 1 {
         let http_first =
             sources.first().is_some_and(|s| s.path.starts_with("http"));
         let names: Vec<String> = sources
@@ -430,12 +429,8 @@ pub async fn parse_received_data_emby(
         .get("MediaSourceId")
         .map(String::as_str)
         .filter(|v| !v.is_empty());
-    let (source, media_source_id) = pick_source(
-        media_sources,
-        requested_id,
-        is_emby,
-        &config.version_prefer,
-    )?;
+    let (source, media_source_id) =
+        pick_source(media_sources, requested_id, &config.version_prefer)?;
     // Retarget the stream to the chosen version's own item when it differs
     // from the clicked item (multi-version). Keeps the played version in sync
     // with the user's selection.
@@ -1324,5 +1319,58 @@ mod tests {
     fn apply_translate_empty_table_is_identity() {
         let s = "unchanged";
         assert_eq!(apply_title_translate(s, &[]), s);
+    }
+
+    #[test]
+    fn jellyfin_multi_version_honors_version_prefer_when_unspecified()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let payload = r#"{
+            "mountDiskEnable": "false",
+            "playbackUrl": "https://h:8096/Items/468920/PlaybackInfo?UserId=U1",
+            "ApiClient": {"_serverAddress": "https://h:8096", "_serverVersion": "10.9.0"},
+            "request": {"headers": {"X-Emby-Authorization": "MediaBrowser Client=\"web\", DeviceId=\"DEV\", Token=\"KEY\""}},
+            "playbackData": {
+                "PlaySessionId": "ps-1",
+                "MediaSources": [
+                    {"Id": "src-baha", "ItemId": "468920", "Name": "WEB-DL·Baha",
+                     "Path": "Show/Season 1/S01E01 1080p.WEB.Baha.strm", "RunTimeTicks": 12000000000},
+                    {"Id": "src-loli", "ItemId": "468921", "Name": "简繁内封·LoliHouse",
+                     "Path": "Show/Season 1/S01E01 1080p.LoliHouse.strm", "RunTimeTicks": 12000000000}
+                ]
+            },
+            "extraData": {
+                "mainEpInfo": {"Id": "468920", "Name": "Ep1", "Path": "Show/Season 1/S01E01 1080p.WEB.Baha.strm",
+                    "Type": "Episode", "SeasonId": "s1", "IndexNumber": 1,
+                    "ParentIndexNumber": 1},
+                "episodesInfo": [],
+                "playlistInfo": []
+            }
+        }"#;
+        let received: ReceivedData = serde_json::from_str(payload)?;
+        let config = EmbyParseConfig {
+            version_prefer: vec!["LoliHouse".to_owned(), "Baha".to_owned()],
+            pretty_title: true,
+            ..EmbyParseConfig::default()
+        };
+        let http = HttpClient::new()?;
+        let cache = RedirectCache::new();
+        let rt = tokio::runtime::Builder::new_current_thread().build()?;
+        let data = rt.block_on(parse_received_data_emby(
+            &received, &config, &http, &cache,
+        ))?;
+
+        assert_eq!(data.server, Server::Jellyfin);
+        assert_eq!(data.media_source_id, "src-loli");
+        assert_eq!(data.item_id, "468921");
+
+        // Explicit MediaSourceId still overrides version_prefer.
+        let mut explicit = received;
+        explicit.playback_url = "https://h:8096/Items/468920/PlaybackInfo?UserId=U1&MediaSourceId=src-baha".to_owned();
+        let data_explicit = rt.block_on(parse_received_data_emby(
+            &explicit, &config, &http, &cache,
+        ))?;
+        assert_eq!(data_explicit.media_source_id, "src-baha");
+        assert_eq!(data_explicit.item_id, "468920");
+        Ok(())
     }
 }
