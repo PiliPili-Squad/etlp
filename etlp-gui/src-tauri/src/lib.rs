@@ -14,8 +14,14 @@ use tauri_plugin_autostart::MacosLauncher;
 
 use commands::GuiState;
 
+const MAIN_WINDOW_LABEL: &str = "main";
+const WINDOW_TITLE: &str = "Genshin";
 const DEFAULT_WINDOW_WIDTH: f64 = 1120.0;
 const DEFAULT_WINDOW_HEIGHT: f64 = 700.0;
+const MIN_WINDOW_WIDTH: f64 = 900.0;
+const MIN_WINDOW_HEIGHT: f64 = 650.0;
+const WINDOW_DESTROY_DELAY_SECS: u64 = 60;
+const UPDATE_DEFER_POLL_SECS: u64 = 15;
 pub const CUSTOM_APP_ICON_FILE: &str = "custom-app-icon.png";
 pub const TRAY_ICON_ID: &str = "main";
 const WINDOW_STATE_FILE: &str = "window-state.json";
@@ -327,12 +333,70 @@ fn set_dock_visible(app: &tauri::AppHandle, visible: bool) {
 #[cfg(not(target_os = "macos"))]
 fn set_dock_visible(_app: &tauri::AppHandle, _visible: bool) {}
 
-/// Reveal the main window and restore the dock icon together, keeping the dock
-/// state in sync with window visibility. Used by every code path that brings the
-/// window back from the tray.
+/// Create the main WebView window on demand with the same geometry, frame,
+/// icon, and opaque dark material previously declared in `tauri.conf.json`.
+fn create_main_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
+    if let Some(existing) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        return Some(existing);
+    }
+
+    let builder = tauri::WebviewWindowBuilder::new(
+        app,
+        MAIN_WINDOW_LABEL,
+        tauri::WebviewUrl::App(std::path::PathBuf::from("index.html")),
+    )
+    .title(WINDOW_TITLE)
+    .inner_size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+    .min_inner_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
+    .visible(false)
+    .transparent(false);
+
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true);
+
+    let window = match builder.build() {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("[etlp] create main window failed: {e}");
+            return app.get_webview_window(MAIN_WINDOW_LABEL);
+        }
+    };
+
+    restore_window_state(app, &window);
+    // Windows owns the frame in React; macOS keeps native traffic lights and
+    // Linux keeps the native frame.
+    apply_window_frame(&window);
+
+    // Set the high-resolution squircle icon explicitly so Windows taskbar
+    // renders a sharp, matching rounded icon at all DPIs.
+    #[cfg(target_os = "windows")]
+    if let Ok((icon_buf, icon_w, icon_h)) =
+        decode_png_icon(include_bytes!("../icons/icon-windows-rounded.png"))
+    {
+        let icon = tauri::image::Image::new_owned(icon_buf, icon_w, icon_h);
+        let _ = window.set_icon(icon);
+    }
+
+    // Default to the opaque classic dark shell on startup; the frontend syncs
+    // the user's saved `uiStyle` via `set_window_visual_style` once mounted.
+    apply_window_material(&window, "classic");
+
+    Some(window)
+}
+
+/// Reveal the main window (creating it on demand if it was not yet created or
+/// was destroyed while idle) and restore the dock icon together, keeping the
+/// dock state in sync with window visibility.
 fn show_main_window(app: &tauri::AppHandle) {
+    // Invalidate any pending delayed-destroy timer immediately.
+    app.state::<GuiState>().bump_window_hide_epoch();
     set_dock_visible(app, true);
-    if let Some(w) = app.get_webview_window("main") {
+    if let Some(w) = app
+        .get_webview_window(MAIN_WINDOW_LABEL)
+        .or_else(|| create_main_window(app))
+    {
         // Restore from a minimised state first: `show()` only un-hides a
         // hidden window and is a no-op while the window is minimised, so a
         // tray click would otherwise fail to bring a minimised window back.
@@ -342,11 +406,78 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 
+/// Schedule destruction of the hidden main WebView window after
+/// `WINDOW_DESTROY_DELAY_SECS` to release WebView2/WebKit memory while the app
+/// remains resident in the system tray. Reopening the window cancels the timer
+/// via `window_hide_epoch`, and an active in-app update defers destruction
+/// until the update finishes.
+fn schedule_window_destroy(app: &tauri::AppHandle) {
+    let epoch = app.state::<GuiState>().bump_window_hide_epoch();
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(
+            WINDOW_DESTROY_DELAY_SECS,
+        ))
+        .await;
+
+        loop {
+            let state = app_handle.state::<GuiState>();
+            if state.current_window_hide_epoch() != epoch {
+                return;
+            }
+            if state.is_update_in_progress() {
+                tokio::time::sleep(std::time::Duration::from_secs(
+                    UPDATE_DEFER_POLL_SECS,
+                ))
+                .await;
+                continue;
+            }
+            // Serialize the final epoch/visibility checks with
+            // `show_main_window` on the main thread to eliminate any TOCTOU
+            // race where a freshly reopened window could be destroyed.
+            let app_on_main = app_handle.clone();
+            if let Err(e) = app_handle.run_on_main_thread(move || {
+                let state = app_on_main.state::<GuiState>();
+                if state.current_window_hide_epoch() != epoch
+                    || state.is_update_in_progress()
+                {
+                    return;
+                }
+                if let Some(window) =
+                    app_on_main.get_webview_window(MAIN_WINDOW_LABEL)
+                {
+                    if window.is_visible().unwrap_or(false) {
+                        return;
+                    }
+                    if let Err(e) = window.destroy() {
+                        eprintln!(
+                            "[etlp] destroy idle main window failed: {e}"
+                        );
+                    } else {
+                        tracing::info!(
+                            "destroyed idle main window to release WebView memory"
+                        );
+                    }
+                }
+            }) {
+                eprintln!("[etlp] schedule main-thread window destroy failed: {e}");
+            }
+            break;
+        }
+    });
+}
+
 fn show_about_modal(app: &tauri::AppHandle) {
     use tauri::Emitter as _;
 
+    let existed = app.get_webview_window(MAIN_WINDOW_LABEL).is_some();
+    if !existed {
+        app.state::<GuiState>().set_pending_about();
+    }
     show_main_window(app);
-    let _ = app.emit("show-about", ());
+    if existed {
+        let _ = app.emit("show-about", ());
+    }
 }
 
 fn window_state_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
@@ -798,39 +929,13 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            if let Some(window) = app.get_webview_window("main") {
-                restore_window_state(app.handle(), &window);
-                // Windows owns the frame in React; macOS keeps native traffic
-                // lights and Linux keeps the native frame.
-                apply_window_frame(&window);
-                // ── Window icon (Windows) ──────────────────────
-                // Set the high-resolution squircle icon explicitly so Windows
-                // taskbar renders a sharp, matching rounded icon at all DPIs.
-                #[cfg(target_os = "windows")]
-                if let Ok((icon_buf, icon_w, icon_h)) = decode_png_icon(
-                    include_bytes!("../icons/icon-windows-rounded.png"),
-                ) {
-                    let icon = tauri::image::Image::new_owned(
-                        icon_buf, icon_w, icon_h,
-                    );
-                    let _ = window.set_icon(icon);
-                }
-                // ── Window material ───────────────────────────────────────────
-                // Default to the opaque classic dark shell on startup; the
-                // frontend syncs the user's saved `uiStyle` via
-                // `set_window_visual_style` once mounted.
-                apply_window_material(&window, "classic");
-                // Show the main window on launch; tauri.conf.json sets
-                // visible:false so the OS doesn't flash an unstyled frame.
-                // When silent start is enabled the window stays hidden and the
-                // app lives in the tray until the user opens it — so the dock
-                // icon is hidden too, keeping the dock in sync with the window.
-                if silent_start {
-                    set_dock_visible(app.handle(), false);
-                } else {
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
+            // On silent start, keep the app in the tray without creating any
+            // WebView window so WebView2/WebKit processes are never spawned
+            // until the user explicitly opens the UI.
+            if silent_start {
+                set_dock_visible(app.handle(), false);
+            } else {
+                show_main_window(app.handle());
             }
 
             let server_wanted = read_server_state(app.handle());
@@ -909,6 +1014,7 @@ pub fn run() {
             commands::import_bangumi_map,
             commands::import_bangumi_map_url,
             commands::validate_regex,
+            commands::take_pending_about,
             set_window_visual_style,
         ])
         .on_window_event(|window, event| {
@@ -920,23 +1026,34 @@ pub fn run() {
                 }
 
                 WindowEvent::CloseRequested { api, .. } => {
-                    // Closing the window only hides it — the app keeps running
-                    // in the tray. Drop the dock icon too so the dock stays in
-                    // sync with the window; it is restored whenever the window
-                    // is shown again.
+                    // Closing the window hides it immediately for instant
+                    // reopen during the grace period, then destroys the WebView
+                    // after 60s of inactivity so the tray process stays tiny.
                     persist_window_state(window);
                     let _ = window.hide();
                     set_dock_visible(window.app_handle(), false);
                     api.prevent_close();
+                    schedule_window_destroy(window.app_handle());
                 }
 
                 _ => {}
             }
         })
-        .run(tauri::generate_context!());
+        .build(tauri::generate_context!());
 
-    if let Err(e) = result {
-        eprintln!("[etlp] fatal: failed to run application: {e}");
-        std::process::exit(1);
+    match result {
+        Ok(app) => {
+            app.run(|_app_handle, event| {
+                if let tauri::RunEvent::ExitRequested { api, code, .. } = event
+                    && code.is_none()
+                {
+                    api.prevent_exit();
+                }
+            });
+        }
+        Err(e) => {
+            eprintln!("[etlp] fatal: failed to run application: {e}");
+            std::process::exit(1);
+        }
     }
 }

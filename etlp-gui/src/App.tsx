@@ -20,6 +20,8 @@ import Logs from "./pages/Logs";
 
 export type { ThemeMode, LangMode, AccentColor, DisplaySettings } from "./display";
 
+let pendingAboutPromise: Promise<boolean> | null = null;
+
 // ── Icons (clean line-art, no background box) ──────────────────────────────────
 
 function IconOverview() {
@@ -752,13 +754,34 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     }, []);
 
     useEffect(() => {
+        let cancelled = false;
         let unlisten: (() => void) | undefined;
+        // Share the initial one-shot IPC promise across React.StrictMode
+        // double-mounts so a cold-start tray "About" flag is never dropped.
+        if (!pendingAboutPromise) {
+            pendingAboutPromise = invoke<boolean>("take_pending_about").catch(
+                () => false,
+            );
+        }
+        pendingAboutPromise
+            .then((pending) => {
+                if (!cancelled && pending) {
+                    pendingAboutPromise = Promise.resolve(false);
+                    setShowAbout(true);
+                }
+            })
+            .catch(() => {});
         listen("show-about", () => setShowAbout(true))
             .then((fn) => {
-                unlisten = fn;
+                if (cancelled) {
+                    fn();
+                } else {
+                    unlisten = fn;
+                }
             })
             .catch(() => {});
         return () => {
+            cancelled = true;
             unlisten?.();
         };
     }, []);

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 use tauri::State;
 use tower::Layer;
@@ -228,6 +228,13 @@ pub struct GuiState {
     /// Single-flight flag preventing concurrent `download_and_apply_update`
     /// calls from racing on the update staging directory.
     pub update_in_progress: AtomicBool,
+    /// Monotonic generation counter bumped on every hide/show transition so a
+    /// pending delayed-destroy task can tell whether the window was reopened
+    /// before the idle grace period elapsed.
+    pub window_hide_epoch: AtomicU64,
+    /// Set when the user triggers "About" from the tray while the main window
+    /// does not exist yet; consumed once by the frontend on mount.
+    pub pending_about: AtomicBool,
 }
 
 /// RAII guard that resets [`GuiState::update_in_progress`] when dropped.
@@ -260,6 +267,8 @@ impl Default for GuiState {
             log_read_pos: Mutex::new(0),
             log_handle: Mutex::new(None),
             update_in_progress: AtomicBool::new(false),
+            window_hide_epoch: AtomicU64::new(0),
+            pending_about: AtomicBool::new(false),
         }
     }
 }
@@ -285,6 +294,43 @@ impl GuiState {
             .ok()
             .map(|_| UpdateInProgressGuard(&self.update_in_progress))
     }
+
+    /// Return `true` while an in-app update is actively running.
+    #[must_use]
+    pub fn is_update_in_progress(&self) -> bool {
+        self.update_in_progress.load(Ordering::Acquire)
+    }
+
+    /// Advance and return the monotonic window hide/show generation counter.
+    pub fn bump_window_hide_epoch(&self) -> u64 {
+        self.window_hide_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    /// Read the current window hide/show generation counter.
+    #[must_use]
+    pub fn current_window_hide_epoch(&self) -> u64 {
+        self.window_hide_epoch.load(Ordering::Acquire)
+    }
+
+    /// Mark that the About modal should open once the freshly created frontend
+    /// finishes mounting.
+    pub fn set_pending_about(&self) {
+        self.pending_about.store(true, Ordering::Release);
+    }
+
+    /// Atomically consume and clear the pending About modal flag.
+    pub fn take_pending_about_flag(&self) -> bool {
+        self.pending_about.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// Consume whether the tray "About" action was triggered before the frontend
+/// finished mounting.
+#[tauri::command]
+pub fn take_pending_about(state: State<'_, GuiState>) -> bool {
+    state.take_pending_about_flag()
 }
 
 // ── Config DTO ─────────────────────────────────────────────────────────────────
@@ -3999,8 +4045,29 @@ mod tests {
         let state = GuiState::default();
         let guard = state.try_begin_update();
         assert!(guard.is_some());
+        assert!(state.is_update_in_progress());
         assert!(state.try_begin_update().is_none());
         drop(guard);
+        assert!(!state.is_update_in_progress());
         assert!(state.try_begin_update().is_some());
+    }
+
+    #[test]
+    fn window_hide_epoch_is_monotonic() {
+        let state = GuiState::default();
+        assert_eq!(state.current_window_hide_epoch(), 0);
+        assert_eq!(state.bump_window_hide_epoch(), 1);
+        assert_eq!(state.current_window_hide_epoch(), 1);
+        assert_eq!(state.bump_window_hide_epoch(), 2);
+        assert_eq!(state.current_window_hide_epoch(), 2);
+    }
+
+    #[test]
+    fn pending_about_flag_is_consumed_once() {
+        let state = GuiState::default();
+        assert!(!state.take_pending_about_flag());
+        state.set_pending_about();
+        assert!(state.take_pending_about_flag());
+        assert!(!state.take_pending_about_flag());
     }
 }
