@@ -2,7 +2,7 @@
 // @name         etlp
 // @name:zh-CN   etlp
 // @namespace    https://github.com/PiliPili-Team/etlp
-// @version      2026.06.29
+// @version      2026.12.16
 // @description  Send Emby, Jellyfin, and Plex playback to etlp.
 // @author       PiliPili-Team
 // @icon         data:image/png;base64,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
@@ -10,6 +10,9 @@
 // @match        *://*/*/web/index.html*
 // @match        *://*/web/
 // @match        *://*/*/web/
+// @match        *://*/app
+// @match        *://*/app?*
+// @match        *://*/app/*
 // @match        https://app.emby.media/*
 // @match        https://app.plex.tv/*
 // @grant        unsafeWindow
@@ -20,6 +23,7 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
+// @grant        GM_addStyle
 // @run-at       document-start
 // @connect      127.0.0.1
 // @license      MIT
@@ -300,6 +304,10 @@
         firstPlay: true,
         menus: [],
         serverName: null,
+        serverAddress: "",
+        serverVersion: "",
+        noticeStyleInstalled: false,
+        lastCustomSpaPlay: { itemId: "", time: 0 },
         playlistCache: null,
         resumeRawCache: null,
         resumeItemCache: {},
@@ -685,13 +693,11 @@
     }
 
     function installNoticeStyle() {
-        if (document.getElementById(IDS.noticeStyle)) {
+        if (runtime.noticeStyleInstalled || document.getElementById(IDS.noticeStyle)) {
             return;
         }
 
-        const style = document.createElement("style");
-        style.id = IDS.noticeStyle;
-        style.textContent = `
+        const cssText = `
 @keyframes etlpNoticeIn {
     from { opacity: 0; transform: translate3d(24px, 12px, 0) scale(0.98); }
     to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
@@ -766,7 +772,17 @@
     }
 }
 `;
-        document.head.appendChild(style);
+        if (typeof GM_addStyle === "function") {
+            GM_addStyle(cssText);
+            runtime.noticeStyleInstalled = true;
+            return;
+        }
+
+        const style = document.createElement("style");
+        style.id = IDS.noticeStyle;
+        style.textContent = cssText;
+        (document.head || document.documentElement).appendChild(style);
+        runtime.noticeStyleInstalled = true;
     }
 
     function armPlaybackErrorSuppression() {
@@ -1088,7 +1104,10 @@
     function apiClientPayload() {
         const client = getApiClient();
         if (!client) {
-            return {};
+            return {
+                _serverAddress: runtime.serverAddress || hostWindow.location.origin || "",
+                _serverVersion: runtime.serverVersion || "",
+            };
         }
 
         return {
@@ -1433,7 +1452,7 @@
     }
 
     function extractPlaybackItemId(urlText) {
-        const match = String(urlText || "").match(/\/Items\/(\w+)\/PlaybackInfo/);
+        const match = String(urlText || "").match(/\/Items\/([\w-]+)\/PlaybackInfo/);
         return match && match[1] ? match[1] : null;
     }
 
@@ -1791,6 +1810,11 @@
             }
         }
 
+        const systemInfoResponse = await handleSystemInfoFetch(input, options, urlText);
+        if (systemInfoResponse) {
+            return systemInfoResponse;
+        }
+
         const listResponse = await handleListFetch(input, options, urlText);
         if (listResponse) {
             return listResponse;
@@ -1884,7 +1908,9 @@
     }
 
     async function handleEpisodesFetch(input, options, urlText) {
-        const isEpisodes = /\/Episodes\?IsVirtual/.test(urlText);
+        const isEpisodes =
+            /\/Episodes\?IsVirtual/.test(urlText) ||
+            /\/Shows\/[^/]+\/Episodes\?/.test(urlText);
         const isNextUp = /\/NextUp\?Series/.test(urlText);
         const isItems = /\/Items\?ParentId=\w+/.test(urlText);
         const isSeasonItems = isItems && /Filters=IsNotFolder/.test(urlText);
@@ -1976,8 +2002,36 @@
         return firstTwo.concat(recent, older);
     }
 
+    async function handleSystemInfoFetch(input, options, urlText) {
+        if (getApiClient() || !/\/System\/Info(?:\/Public)?(?:\?|$)/i.test(urlText)) {
+            return null;
+        }
+
+        const response = await rawFetch(input, options);
+        const data = await responseJson(response.clone(), null);
+        if (data && typeof data === "object") {
+            let apiOrigin = hostWindow.location.origin;
+            try {
+                apiOrigin = new URL(urlText, hostWindow.location.origin).origin;
+            } catch (_error) {
+                apiOrigin = hostWindow.location.origin;
+            }
+            runtime.serverAddress = apiOrigin || runtime.serverAddress;
+            if (typeof data.Version === "string" && data.Version) {
+                runtime.serverVersion = data.Version;
+            }
+            log("debug", "server", "Cached public server info.", {
+                serverAddress: runtime.serverAddress,
+                serverVersion: runtime.serverVersion,
+            });
+        }
+        return response;
+    }
+
     async function handleItemFetch(input, options, urlText) {
-        const match = urlText.match(/\/Items\/(\w+)\?/);
+        const match =
+            urlText.match(/\/Items\/([\w-]+)\?/) ||
+            urlText.match(/\/Users\/[^/]+\/Items\/([\w-]+)$/);
         if (!match || !match[1]) {
             return null;
         }
@@ -1987,10 +2041,268 @@
         return response;
     }
 
+    function requestMethod(input, options) {
+        if (options && typeof options.method === "string") {
+            return options.method.toUpperCase();
+        }
+        if (input && typeof input.method === "string") {
+            return input.method.toUpperCase();
+        }
+        return "GET";
+    }
+
+    function extractRequestHeaders(input, options) {
+        const merged = {};
+        if (input && input.headers) {
+            Object.assign(merged, normalizeHeaders(input.headers));
+        }
+        if (options && options.headers) {
+            Object.assign(merged, normalizeHeaders(options.headers));
+        }
+        return merged;
+    }
+
+    function ensureJellyfinAuthHeader(headers) {
+        const output = Object.assign({}, headers);
+        let embyAuth = "";
+        let token = "";
+
+        for (const key of Object.keys(output)) {
+            const lower = key.toLowerCase();
+            const val = String(output[key] || "").trim();
+            if (!val) {
+                continue;
+            }
+            if (
+                (lower === "x-emby-authorization" || lower === "authorization") &&
+                /Token=/i.test(val)
+            ) {
+                embyAuth = val;
+            } else if (lower === "x-emby-token" || lower === "x-mediabrowser-token") {
+                token = val;
+            } else if (lower === "authorization" && /^Bearer\s+/i.test(val)) {
+                token = val.replace(/^Bearer\s+/i, "").trim();
+            }
+        }
+
+        if (embyAuth) {
+            output["X-Emby-Authorization"] = embyAuth;
+        } else if (token) {
+            output["X-Emby-Authorization"] =
+                `MediaBrowser Client="etlp", Device="embyToLocalPlayer", ` +
+                `DeviceId="etlp-web", Version="1.0.0", Token="${token}"`;
+        }
+        return output;
+    }
+
+    async function readCachedEpisodes() {
+        if (!Array.isArray(runtime.episodesCache)) {
+            return null;
+        }
+        const maybeResponse = runtime.episodesCache[1];
+        if (maybeResponse && typeof maybeResponse.clone === "function") {
+            const data = await responseJson(maybeResponse.clone(), null);
+            const items = data && Array.isArray(data.Items) ? data.Items : null;
+            if (Array.isArray(items)) {
+                runtime.episodesCache = items;
+                return items;
+            }
+            return null;
+        }
+        return runtime.episodesCache.length > 0 ? runtime.episodesCache : null;
+    }
+
+    function isExplicitNonPlayback(urlText, options) {
+        try {
+            const parsed = new URL(urlText, hostWindow.location.origin);
+            for (const [key, value] of parsed.searchParams.entries()) {
+                if (
+                    key.toLowerCase() === "isplayback" &&
+                    String(value).trim().toLowerCase() === "false"
+                ) {
+                    return true;
+                }
+            }
+        } catch (_error) {
+            if (/[?&]IsPlayback=false(?:&|$)/i.test(urlText)) {
+                return true;
+            }
+        }
+
+        if (options && typeof options.body === "string") {
+            const bodyJson = parseJson(options.body, null);
+            if (bodyJson && typeof bodyJson === "object") {
+                for (const key of Object.keys(bodyJson)) {
+                    if (key.toLowerCase() === "isplayback") {
+                        const val = bodyJson[key];
+                        if (
+                            val === false ||
+                            (typeof val === "string" &&
+                                val.trim().toLowerCase() === "false")
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    async function handleCustomSpaPlayback(input, options, urlText) {
+        const itemId = extractPlaybackItemId(urlText);
+        if (!itemId) {
+            return null;
+        }
+
+        if (isExplicitNonPlayback(urlText, options)) {
+            return null;
+        }
+
+        const isWatchRoute = /^\/app\/watch\//.test(hostWindow.location.pathname || "");
+        const now = Date.now();
+        if (
+            runtime.lastCustomSpaPlay &&
+            runtime.lastCustomSpaPlay.itemId === itemId &&
+            now - runtime.lastCustomSpaPlay.time < 2500
+        ) {
+            if (isWatchRoute) {
+                leaveCustomSpaWatchPage(itemId);
+                return new Promise(() => {});
+            }
+            return new Response(null, { status: 204 });
+        }
+
+        const rawHeaders = extractRequestHeaders(input, options);
+        const headers = ensureJellyfinAuthHeader(rawHeaders);
+        const response = await rawFetch(input, options);
+        const playbackData = await responseJson(response.clone(), null);
+        if (
+            !playbackData ||
+            !Array.isArray(playbackData.MediaSources) ||
+            playbackData.MediaSources.length === 0
+        ) {
+            return response;
+        }
+
+        runtime.lastCustomSpaPlay = { itemId, time: Date.now() };
+
+        let parsedUrl;
+        try {
+            parsedUrl = new URL(urlText, hostWindow.location.origin);
+        } catch (_error) {
+            return response;
+        }
+
+        const userId = parsedUrl.searchParams.get("UserId") || "";
+
+        if (options && typeof options.body === "string") {
+            const bodyJson = parseJson(options.body, {});
+            const forwardKeys = [
+                "MediaSourceId",
+                "StartTimeTicks",
+                "SubtitleStreamIndex",
+                "AudioStreamIndex",
+            ];
+            for (const key of forwardKeys) {
+                if (
+                    bodyJson[key] !== undefined &&
+                    bodyJson[key] !== null &&
+                    !parsedUrl.searchParams.has(key)
+                ) {
+                    parsedUrl.searchParams.set(key, String(bodyJson[key]));
+                }
+            }
+        }
+
+        let mainEpInfo = runtime.allItemCache[itemId] || null;
+        if (!mainEpInfo && userId) {
+            try {
+                const basePrefix = parsedUrl.pathname.replace(
+                    /\/Items\/[^/]+\/PlaybackInfo.*$/i,
+                    ""
+                );
+                const itemUrl =
+                    `${parsedUrl.origin}${basePrefix}/Users/${encodeURIComponent(userId)}` +
+                    `/Items/${encodeURIComponent(itemId)}`;
+                const itemRes = await rawFetch(itemUrl, { headers: rawHeaders });
+                mainEpInfo = await responseJson(itemRes, null);
+                if (mainEpInfo) {
+                    runtime.allItemCache[itemId] = mainEpInfo;
+                }
+            } catch (error) {
+                log("error", "playback", "Failed to fetch custom SPA item info.", {
+                    itemId,
+                    error,
+                });
+            }
+        }
+
+        if (
+            !parsedUrl.searchParams.has("StartTimeTicks") &&
+            mainEpInfo &&
+            mainEpInfo.UserData &&
+            typeof mainEpInfo.UserData.PlaybackPositionTicks === "number" &&
+            mainEpInfo.UserData.PlaybackPositionTicks > 0
+        ) {
+            parsedUrl.searchParams.set(
+                "StartTimeTicks",
+                String(mainEpInfo.UserData.PlaybackPositionTicks)
+            );
+        }
+
+        const episodesInfo = await readCachedEpisodes();
+        const extraData = {
+            mainEpInfo: mainEpInfo || { Id: itemId },
+            episodesInfo,
+            playlistInfo: null,
+            gmInfo: typeof GM_info === "undefined" ? null : GM_info,
+            userAgent: navigator.userAgent,
+        };
+
+        runtime.serverAddress =
+            parsedUrl.origin || hostWindow.location.origin || runtime.serverAddress;
+        await sendEmbyPlayback(
+            parsedUrl.href,
+            { headers },
+            playbackData,
+            extraData
+        );
+        armPlaybackErrorSuppression();
+        if (isWatchRoute) {
+            leaveCustomSpaWatchPage(itemId);
+            return new Promise(() => {});
+        }
+        return new Response(null, { status: 204 });
+    }
+
+    function leaveCustomSpaWatchPage(itemId) {
+        try {
+            if (hostWindow.history && hostWindow.history.length > 1) {
+                hostWindow.history.back();
+            } else {
+                hostWindow.location.replace(`/app/item/${encodeURIComponent(itemId)}`);
+            }
+        } catch (error) {
+            log("debug", "playback", "Failed to leave custom watch route.", { error });
+        }
+    }
+
     async function handlePlaybackFetch(input, options, urlText) {
         try {
+            const webPlayer = readLocal(STORAGE.webPlayerEnabled, "false") === "true";
+
+            if (
+                !getApiClient() &&
+                !webPlayer &&
+                requestMethod(input, options) === "POST" &&
+                /\/Items\/[\w-]+\/PlaybackInfo(?:\?|$)/.test(urlText)
+            ) {
+                return await handleCustomSpaPlayback(input, options, urlText);
+            }
+
             if (urlText.includes("/PlaybackInfo?UserId")) {
-                const webPlayer = readLocal(STORAGE.webPlayerEnabled, "false") === "true";
                 if (urlText.includes("IsPlayback=true") && !webPlayer) {
                     const result = await handlePlaybackInfo(input, urlText, options);
                     if (result && result !== "web-live-tv") {
