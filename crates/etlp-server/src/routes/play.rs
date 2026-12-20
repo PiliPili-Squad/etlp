@@ -1805,33 +1805,42 @@ fn trakt_ids_signature(ids: &etlp_sync::TraktIds) -> String {
     )
 }
 
-/// Queue the season's backfill episodes for one just-watched episode entry.
-///
-/// Marks every earlier episode the media server reports watched that Trakt is
-/// still missing, addressed by the **show's** ids + season/number (the media
-/// server rarely stores reliable per-episode ids). The already-watched set comes
-/// from a single whole-show progress query; the gap is queued in ascending
-/// episode order. Both the media-server and Trakt watch histories are logged.
-///
-/// Independent of the current item's throttle, and skipped (rather than blindly
-/// marking) when the season, the show ids, or the show on Trakt cannot be
-/// resolved — so a transient gap never floods Trakt with duplicates.
+#[derive(Clone, Debug)]
+struct BackfillEntry {
+    primary: etlp_sync::TraktHistoryItem,
+    fallback: Option<etlp_sync::TraktHistoryItem>,
+}
+
 fn build_backfill_episode_items(
     show_ids: &etlp_sync::TraktIds,
     season: u32,
     to_mark_eps: &[&PlayedEpisode],
-) -> Vec<etlp_sync::TraktHistoryItem> {
+) -> Vec<BackfillEntry> {
     let mut items = Vec::with_capacity(to_mark_eps.len());
     for ep in to_mark_eps {
         let Ok(number) = u32::try_from(ep.index) else {
             continue;
         };
-        items.push(etlp_sync::TraktHistoryItem {
+        let show_fallback = etlp_sync::TraktHistoryItem {
             kind: etlp_sync::TraktItemKind::Episode,
             ids: show_ids.clone(),
             episode: Some(etlp_sync::TraktEpisode { season, number }),
             watched_at: None,
-        });
+        };
+        if let Some(ep_item) = trakt_item_from_ids(
+            etlp_sync::TraktItemKind::Episode,
+            &ep.provider_ids,
+        ) {
+            items.push(BackfillEntry {
+                primary: ep_item,
+                fallback: Some(show_fallback),
+            });
+        } else {
+            items.push(BackfillEntry {
+                primary: show_fallback,
+                fallback: None,
+            });
+        }
     }
     items
 }
@@ -1855,33 +1864,52 @@ fn trakt_ids_overlap(
     trakt_match || tvdb_match || tmdb_match || imdb_match
 }
 
-fn collect_not_found_episode_indices(
-    queued: &[(&PlaybackData, etlp_sync::TraktHistoryItem)],
+struct NotFoundEpisodeMatches {
+    indices: Vec<usize>,
+    unmatched_nf_eps: usize,
+}
+
+fn collect_not_found_episode_matches(
+    items: &[etlp_sync::TraktHistoryItem],
     resp: &serde_json::Value,
-) -> Vec<usize> {
+) -> NotFoundEpisodeMatches {
     let Some(nf_eps) = resp
         .get("not_found")
         .and_then(|nf| nf.get("episodes"))
         .and_then(|v| v.as_array())
     else {
-        return Vec::new();
+        return NotFoundEpisodeMatches {
+            indices: Vec::new(),
+            unmatched_nf_eps: 0,
+        };
     };
     let mut matched = Vec::new();
+    let mut unmatched_nf_eps = 0usize;
     for nf_ep in nf_eps {
         let Some(nf_ids) = nf_ep.get("ids") else {
+            unmatched_nf_eps += 1;
             continue;
         };
-        for (idx, (_, item)) in queued.iter().enumerate() {
+        let mut found_any = false;
+        for (idx, item) in items.iter().enumerate() {
             if item.kind == etlp_sync::TraktItemKind::Episode
                 && item.episode.is_none()
                 && trakt_ids_overlap(&item.ids, nf_ids)
-                && !matched.contains(&idx)
             {
-                matched.push(idx);
+                found_any = true;
+                if !matched.contains(&idx) {
+                    matched.push(idx);
+                }
             }
         }
+        if !found_any {
+            unmatched_nf_eps += 1;
+        }
     }
-    matched
+    NotFoundEpisodeMatches {
+        indices: matched,
+        unmatched_nf_eps,
+    }
 }
 
 fn history_added_counts(resp: &serde_json::Value) -> (u64, u64) {
@@ -1965,10 +1993,10 @@ async fn add_history_with_fallback(
         );
     }
 
-    let retry_indices = collect_not_found_episode_indices(queued, &resp);
+    let matches = collect_not_found_episode_matches(&primary_items, &resp);
     let mut fallback_items = Vec::new();
     let mut unresolved_ep_count = 0usize;
-    for idx in &retry_indices {
+    for idx in &matches.indices {
         if let Some((data, _)) = queued.get(*idx) {
             if let Some(fallback) =
                 build_episode_show_fallback(state, data, cache).await
@@ -1984,13 +2012,11 @@ async fn add_history_with_fallback(
         }
     }
 
-    let nf_eps = non_empty_not_found_count(&resp, "episodes");
     let nf_shows = non_empty_not_found_count(&resp, "shows");
     let nf_movies = non_empty_not_found_count(&resp, "movies");
-    let unretried_eps = nf_eps.saturating_sub(fallback_items.len());
     if nf_shows > 0
         || nf_movies > 0
-        || unretried_eps > 0
+        || matches.unmatched_nf_eps > 0
         || unresolved_ep_count > 0
         || (total_added == 0 && fallback_items.is_empty())
     {
@@ -2009,6 +2035,77 @@ async fn add_history_with_fallback(
                 log_history_response("history fallback", n, &retry_resp);
             }
             Err(e) => warn!("trakt history fallback add error: {e}"),
+        }
+    }
+}
+
+async fn add_backfill_history_with_fallback(
+    api: &etlp_sync::TraktApi,
+    entries: &[BackfillEntry],
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let primary_items: Vec<etlp_sync::TraktHistoryItem> =
+        entries.iter().map(|e| e.primary.clone()).collect();
+    let resp = match api.add_to_history(&primary_items).await {
+        Ok(r) => r,
+        Err(e) => {
+            warn!("trakt backfill add error: {e}");
+            return;
+        }
+    };
+
+    let (added_eps, added_movies) = history_added_counts(&resp);
+    let total_added = added_eps + added_movies;
+    if total_added > 0 {
+        info!(
+            total_added,
+            episodes = added_eps,
+            movies = added_movies,
+            "trakt: backfill added watched item(s) to history"
+        );
+    }
+
+    let matches = collect_not_found_episode_matches(&primary_items, &resp);
+    let mut fallback_items = Vec::new();
+    let mut unresolved_ep_count = 0usize;
+    for idx in &matches.indices {
+        if let Some(fallback) =
+            entries.get(*idx).and_then(|e| e.fallback.clone())
+        {
+            debug!(
+                "trakt: retrying not_found backfill episode with show ids + season/number"
+            );
+            fallback_items.push(fallback);
+        } else {
+            unresolved_ep_count += 1;
+        }
+    }
+
+    let nf_shows = non_empty_not_found_count(&resp, "shows");
+    let nf_movies = non_empty_not_found_count(&resp, "movies");
+    if nf_shows > 0
+        || nf_movies > 0
+        || matches.unmatched_nf_eps > 0
+        || unresolved_ep_count > 0
+        || (total_added == 0 && fallback_items.is_empty())
+    {
+        let not_found = resp.get("not_found");
+        warn!(
+            ?not_found,
+            "trakt: backfill had unmatched item(s) (added {total_added}, retrying {})",
+            fallback_items.len()
+        );
+    }
+
+    if !fallback_items.is_empty() {
+        let n = fallback_items.len();
+        match api.add_to_history(&fallback_items).await {
+            Ok(retry_resp) => {
+                log_history_response("backfill fallback", n, &retry_resp);
+            }
+            Err(e) => warn!("trakt backfill fallback add error: {e}"),
         }
     }
 }
@@ -2072,13 +2169,25 @@ async fn scrobble_stop_with_fallback(
     }
 }
 
+/// Queue the season's backfill episodes for one just-watched episode entry.
+///
+/// Marks every earlier episode the media server reports watched that Trakt is
+/// still missing. Each entry prefers the episode's own `provider_ids` and falls
+/// back to the show's ids + season/number when episode ids are missing or
+/// reported `not_found`. The already-watched set comes from a single whole-show
+/// progress query; the gap is queued in ascending episode order. Both the
+/// media-server and Trakt watch histories are logged.
+///
+/// Independent of the current item's throttle, and skipped (rather than blindly
+/// marking) when the season, the show ids, or the show on Trakt cannot be
+/// resolved — so a transient gap never floods Trakt with duplicates.
 async fn backfill_trakt_episodes(
     state: &SharedState,
     api: &etlp_sync::TraktApi,
     data: &PlaybackData,
     seen_seasons: &mut std::collections::HashSet<(String, i64)>,
     cache: &mut ShowIdsCache,
-    out: &mut Vec<etlp_sync::TraktHistoryItem>,
+    out: &mut Vec<BackfillEntry>,
 ) {
     let cur_index = data.index.unwrap_or_default();
     let Some(season_i) = data.season_number else {
@@ -2263,9 +2372,10 @@ async fn sync_trakt(state: &SharedState, entries: &[SyncEntry<'_>]) {
     //   each item once (`Duration::MAX`), while `allow_duplicate = true`
     //   applies the configured throttle window (`0` = no limit).
     // - `backfill_items`: earlier episodes the server already marks played that
-    //   Trakt does not yet have, addressed by the show's ids + season/number.
+    //   Trakt does not yet have; prefers episode provider ids and falls back
+    //   to the show's ids + season/number when missing or `not_found`.
     let mut current_items: Vec<(&PlaybackData, TraktHistoryItem)> = Vec::new();
-    let mut backfill_items: Vec<TraktHistoryItem> = Vec::new();
+    let mut backfill_items: Vec<BackfillEntry> = Vec::new();
     let mut show_ids_cache: ShowIdsCache = ShowIdsCache::new();
     // De-dup backfill across entries: a binged playlist re-queues the same
     // (show signature, season) several times; the first one wins.
@@ -2364,14 +2474,9 @@ async fn sync_trakt(state: &SharedState, entries: &[SyncEntry<'_>]) {
         .await;
 
     // Backfill: each item was already de-duplicated against the Trakt history
-    // above, so add the remaining gap directly.
-    if !backfill_items.is_empty() {
-        let n = backfill_items.len();
-        match api.add_to_history(&backfill_items).await {
-            Ok(resp) => log_history_response("backfill", n, &resp),
-            Err(e) => warn!("trakt backfill add error: {e}"),
-        }
-    }
+    // above. On `not_found.episodes`, retry unmatched episode-ID items once
+    // using their precomputed show_ids + season/number fallback.
+    add_backfill_history_with_fallback(&api, &backfill_items).await;
 }
 
 /// Minimum watched percentage for the current episode to be marked watched on
@@ -3978,65 +4083,53 @@ mod tests {
     }
 
     #[test]
-    fn collect_not_found_episode_indices_filters_and_deduplicates() {
-        let data = PlaybackData::default();
-        let queued = vec![
+    fn collect_not_found_episode_matches_filters_deduplicates_and_tracks_unmatched()
+     {
+        let items = vec![
             // 0: episode-id item (will match tvdb)
-            (
-                &data,
-                etlp_sync::TraktHistoryItem {
-                    kind: etlp_sync::TraktItemKind::Episode,
-                    ids: etlp_sync::TraktIds {
-                        tvdb: Some(12083163),
-                        imdb: Some("tt53127081".into()),
-                        ..Default::default()
-                    },
-                    episode: None,
-                    watched_at: None,
+            etlp_sync::TraktHistoryItem {
+                kind: etlp_sync::TraktItemKind::Episode,
+                ids: etlp_sync::TraktIds {
+                    tvdb: Some(12083163),
+                    imdb: Some("tt53127081".into()),
+                    ..Default::default()
                 },
-            ),
-            // 1: episode-id item (matched on first try, not in not_found)
-            (
-                &data,
-                etlp_sync::TraktHistoryItem {
-                    kind: etlp_sync::TraktItemKind::Episode,
-                    ids: etlp_sync::TraktIds {
-                        tvdb: Some(12071714),
-                        ..Default::default()
-                    },
-                    episode: None,
-                    watched_at: None,
+                episode: None,
+                watched_at: None,
+            },
+            // 1: duplicate episode-id item (also matches tvdb)
+            etlp_sync::TraktHistoryItem {
+                kind: etlp_sync::TraktItemKind::Episode,
+                ids: etlp_sync::TraktIds {
+                    tvdb: Some(12083163),
+                    ..Default::default()
                 },
-            ),
+                episode: None,
+                watched_at: None,
+            },
             // 2: already show+episode (must NOT be retried even if ids overlap)
-            (
-                &data,
-                etlp_sync::TraktHistoryItem {
-                    kind: etlp_sync::TraktItemKind::Episode,
-                    ids: etlp_sync::TraktIds {
-                        tvdb: Some(12083163),
-                        ..Default::default()
-                    },
-                    episode: Some(etlp_sync::TraktEpisode {
-                        season: 1,
-                        number: 25,
-                    }),
-                    watched_at: None,
+            etlp_sync::TraktHistoryItem {
+                kind: etlp_sync::TraktItemKind::Episode,
+                ids: etlp_sync::TraktIds {
+                    tvdb: Some(12083163),
+                    ..Default::default()
                 },
-            ),
+                episode: Some(etlp_sync::TraktEpisode {
+                    season: 1,
+                    number: 25,
+                }),
+                watched_at: None,
+            },
             // 3: movie (must NOT be retried)
-            (
-                &data,
-                etlp_sync::TraktHistoryItem {
-                    kind: etlp_sync::TraktItemKind::Movie,
-                    ids: etlp_sync::TraktIds {
-                        imdb: Some("tt53127081".into()),
-                        ..Default::default()
-                    },
-                    episode: None,
-                    watched_at: None,
+            etlp_sync::TraktHistoryItem {
+                kind: etlp_sync::TraktItemKind::Movie,
+                ids: etlp_sync::TraktIds {
+                    imdb: Some("tt53127081".into()),
+                    ..Default::default()
                 },
-            ),
+                episode: None,
+                watched_at: None,
+            },
         ];
 
         let resp = serde_json::json!({
@@ -4046,28 +4139,27 @@ mod tests {
                 "shows": [],
                 "episodes": [
                     { "ids": { "tvdb": 12083163 } },
-                    { "ids": { "imdb": "tt53127081" } }
+                    { "ids": { "imdb": "tt53127081" } },
+                    { "ids": { "tvdb": 99999999 } }
                 ]
             }
         });
-        assert_eq!(
-            super::collect_not_found_episode_indices(&queued, &resp),
-            vec![0]
-        );
+        let matches = super::collect_not_found_episode_matches(&items, &resp);
+        assert_eq!(matches.indices, vec![0, 1]);
+        // The third not_found entry matched nothing even though 2 queued items matched the first.
+        assert_eq!(matches.unmatched_nf_eps, 1);
 
         // Malformed / empty response must not panic.
-        assert!(
-            super::collect_not_found_episode_indices(
-                &queued,
-                &serde_json::json!({})
-            )
-            .is_empty()
+        let empty = super::collect_not_found_episode_matches(
+            &items,
+            &serde_json::json!({}),
         );
+        assert!(empty.indices.is_empty());
+        assert_eq!(empty.unmatched_nf_eps, 0);
     }
 
     #[test]
-    fn build_backfill_episode_items_always_uses_show_ids_and_skips_invalid_index()
-     {
+    fn build_backfill_episode_items_prefers_episode_ids_with_show_fallback() {
         let show_ids = etlp_sync::TraktIds {
             tvdb: Some(459627),
             ..Default::default()
@@ -4081,21 +4173,41 @@ mod tests {
             provider_ids: ep25_ids,
             premiere_date: None,
         };
+        let ep26_no_ids = super::PlayedEpisode {
+            index: 26,
+            provider_ids: std::collections::BTreeMap::new(),
+            premiere_date: None,
+        };
         let ep_invalid = super::PlayedEpisode {
             index: -1,
             provider_ids: std::collections::BTreeMap::new(),
             premiere_date: None,
         };
-        let refs = vec![&ep25, &ep_invalid];
+        let refs = vec![&ep25, &ep26_no_ids, &ep_invalid];
         let items = super::build_backfill_episode_items(&show_ids, 1, &refs);
 
-        assert_eq!(items.len(), 1);
-        let item = items.first().expect("should contain one item");
-        assert_eq!(item.ids.tvdb, Some(459627));
-        assert!(item.ids.imdb.is_none());
-        let ep = item.episode.expect("should carry season/number");
-        assert_eq!(ep.season, 1);
-        assert_eq!(ep.number, 25);
+        assert_eq!(items.len(), 2);
+
+        let entry25 = items.first().expect("should contain ep25");
+        assert_eq!(entry25.primary.ids.tvdb, Some(12083163));
+        assert_eq!(entry25.primary.ids.imdb.as_deref(), Some("tt53127081"));
+        assert!(entry25.primary.episode.is_none());
+        let fb25 = entry25
+            .fallback
+            .as_ref()
+            .expect("ep25 should carry show+episode fallback");
+        assert_eq!(fb25.ids.tvdb, Some(459627));
+        let fb25_ep = fb25.episode.expect("ep25 fallback should carry episode");
+        assert_eq!((fb25_ep.season, fb25_ep.number), (1, 25));
+
+        let entry26 = items.get(1).expect("should contain ep26");
+        assert_eq!(entry26.primary.ids.tvdb, Some(459627));
+        let ep26_ep = entry26
+            .primary
+            .episode
+            .expect("ep26 should carry show+episode locator");
+        assert_eq!((ep26_ep.season, ep26_ep.number), (1, 26));
+        assert!(entry26.fallback.is_none());
     }
 
     #[test]
@@ -4119,7 +4231,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn add_history_with_fallback_retries_once_on_not_found_episodes() {
+    async fn add_history_with_fallback_retries_once_on_not_found_episodes()
+    -> Result<(), Box<dyn std::error::Error>> {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -4172,8 +4285,7 @@ mod tests {
             &token_path,
             server.uri(),
             etlp_sync::SyncProxy::default(),
-        )
-        .unwrap();
+        )?;
 
         let data = PlaybackData {
             server: Server::Emby,
@@ -4209,10 +4321,85 @@ mod tests {
 
         super::add_history_with_fallback(&state, &api, &queued, &mut cache)
             .await;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn scrobble_stop_with_fallback_retries_on_404_only() {
+    async fn add_backfill_history_with_fallback_retries_once_without_emby_lookup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sync/history"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "episodes": [{ "ids": { "tvdb": 12083163 } }]
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(
+                serde_json::json!({
+                    "added": { "movies": 0, "episodes": 0 },
+                    "not_found": {
+                        "movies": [],
+                        "shows": [],
+                        "episodes": [{ "ids": { "tvdb": 12083163 } }]
+                    }
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/sync/history"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "shows": [{
+                    "ids": { "tvdb": 459627 },
+                    "seasons": [{ "number": 1, "episodes": [{ "number": 25 }] }]
+                }]
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(
+                serde_json::json!({
+                    "added": { "movies": 0, "episodes": 1 },
+                    "not_found": { "movies": [], "shows": [], "episodes": [] }
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (_state, dir) = test_state();
+        let token_path = dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+        let api = etlp_sync::TraktApi::new(
+            "cid",
+            "csec",
+            "user",
+            &token_path,
+            server.uri(),
+            etlp_sync::SyncProxy::default(),
+        )?;
+
+        let show_ids = etlp_sync::TraktIds {
+            tvdb: Some(459627),
+            ..Default::default()
+        };
+        let mut ep25_ids = std::collections::BTreeMap::new();
+        ep25_ids.insert("Tvdb".to_string(), "12083163".to_string());
+        let ep25 = super::PlayedEpisode {
+            index: 25,
+            provider_ids: ep25_ids,
+            premiere_date: None,
+        };
+        let entries =
+            super::build_backfill_episode_items(&show_ids, 1, &[&ep25]);
+
+        super::add_backfill_history_with_fallback(&api, &entries).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scrobble_stop_with_fallback_retries_on_404_only()
+    -> Result<(), Box<dyn std::error::Error>> {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -4263,8 +4450,7 @@ mod tests {
             &token_path,
             server.uri(),
             etlp_sync::SyncProxy::default(),
-        )
-        .unwrap();
+        )?;
 
         let data = PlaybackData {
             server: Server::Emby,
@@ -4312,6 +4498,7 @@ mod tests {
             &state, &api, &data, &ep_422, 7.5, &mut cache,
         )
         .await;
+        Ok(())
     }
 
     #[tokio::test]
