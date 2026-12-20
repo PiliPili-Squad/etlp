@@ -322,7 +322,6 @@ pub struct LaunchArgs {
 pub fn build_args(args: &LaunchArgs, ipc: &IpcPath) -> Vec<String> {
     let exe_lower = args.exe.to_lowercase();
     let is_iina = exe_lower.contains("iina");
-    let is_mpvnet = exe_lower.contains("mpvnet");
     let is_darwin = cfg!(target_os = "macos");
 
     // In playlist mode use --playlist=<file> so that --playlist-start=N
@@ -342,13 +341,10 @@ pub fn build_args(args: &LaunchArgs, ipc: &IpcPath) -> Vec<String> {
     if let Some(idx) = args.sub.inner_index {
         cmd.push(format!("--sid={idx}"));
     }
-    if let Some(sub) = &args.sub.external
-        && !is_iina
-        && !is_mpvnet
-    {
-        cmd.push(format!("--sub-files-toggle={sub}"));
-        // iina + !mount_disk needs save_sub_file; deferred to server layer.
-    }
+    // External subtitles are mounted exclusively via IPC `sub-add` in
+    // `subtitle_injection_loop` after `file-loaded` so tracks carry server
+    // titles/languages without duplicate entries or global `--sub-files`
+    // option pollution.
 
     // In playlist mode titles come from #EXTINF; suppress the static overrides.
     if args.playlist_start.is_none() && (!args.mount_disk_mode || !is_iina) {
@@ -1212,6 +1208,27 @@ mod tests {
         let cmd = build_args(&args, &ipc);
         let flat = cmd.join(" ");
         assert!(flat.contains("--log-file=/tmp/mpv.log"));
+    }
+
+    #[test]
+    fn build_args_omits_sub_files_toggle_for_external_subtitles() {
+        let mut args = default_launch();
+        args.sub = Subtitle {
+            external: Some("https://h/emby/Subtitles/2/0/Stream.ass".into()),
+            externals: vec![etlp_core::ExternalSubtitle {
+                url: "https://h/emby/Subtitles/2/0/Stream.ass".into(),
+                title: Some("[简日]喵萌奶茶屋".into()),
+                language: Some("zh-CN".into()),
+                file_tag: None,
+                selected: true,
+            }],
+            inner_index: Some(1),
+        };
+        let ipc = IpcPath::generate();
+        let cmd = build_args(&args, &ipc);
+        let flat = cmd.join(" ");
+        assert!(flat.contains("--sid=1"));
+        assert!(!flat.contains("--sub-files-toggle"));
     }
 
     // ── MpvHandle commands ────────────────────────────────────────────────────

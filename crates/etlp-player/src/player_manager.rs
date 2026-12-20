@@ -15,7 +15,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use etlp_core::{ChaptersPriority, MediaChapter, PlaybackData};
+use etlp_core::{
+    ChaptersPriority, ExternalSubtitle, MediaChapter, PlaybackData,
+};
 use etlp_net::{
     HttpClient, PlaybackEvent, mark_as_played, realtime_progress,
     update_progress,
@@ -808,25 +810,77 @@ pub async fn chapter_injection_loop(
     }
 }
 
-/// Check whether `track-list` already contains an external subtitle track for
-/// `sub_url`.
-fn track_list_has_external_sub(
-    tracks: &[serde_json::Value],
-    sub_url: &str,
-) -> bool {
-    tracks.iter().any(|track| {
-        track.get("type").and_then(serde_json::Value::as_str) == Some("sub")
-            && track.get("external").and_then(serde_json::Value::as_bool)
-                == Some(true)
-            && track
+/// Collect all external subtitle URLs (`external-filename`) currently present
+/// in mpv's `track-list`.
+fn loaded_external_sub_urls(tracks: &[serde_json::Value]) -> HashSet<String> {
+    tracks
+        .iter()
+        .filter(|track| {
+            track.get("type").and_then(serde_json::Value::as_str) == Some("sub")
+                && track.get("external").and_then(serde_json::Value::as_bool)
+                    == Some(true)
+        })
+        .filter_map(|track| {
+            track
                 .get("external-filename")
                 .and_then(serde_json::Value::as_str)
-                == Some(sub_url)
-    })
+                .map(ToOwned::to_owned)
+        })
+        .collect()
 }
 
-/// Inspect the currently loaded episode in mpv and add its external subtitle
-/// via `sub-add <url> select` if it is not already present in `track-list`.
+/// Normalize the episode's external subtitle list and place `selected == true`
+/// entries first so `auto` tracks never steal selection when mpv has no active
+/// subtitle yet.
+fn collect_external_subtitles(
+    sub: &etlp_core::Subtitle,
+) -> Vec<ExternalSubtitle> {
+    let mut list: Vec<ExternalSubtitle> = sub
+        .externals
+        .iter()
+        .filter(|s| !s.url.is_empty())
+        .cloned()
+        .collect();
+    if let Some(url) = sub.external.as_deref().filter(|s| !s.is_empty())
+        && !list.iter().any(|s| s.url == url)
+    {
+        let has_selected = list.iter().any(|s| s.selected);
+        list.push(ExternalSubtitle {
+            url: url.to_owned(),
+            selected: !has_selected,
+            ..ExternalSubtitle::default()
+        });
+    }
+    list.sort_by_key(|s| !s.selected);
+    list
+}
+
+/// Build mpv `sub-add` IPC arguments following:
+/// `sub-add <url> [<flags> [<title> [<lang>]]]`.
+fn build_sub_add_args(sub: &ExternalSubtitle) -> Vec<serde_json::Value> {
+    use serde_json::json;
+
+    let flag = if sub.selected { "select" } else { "auto" };
+    let title = sub.title.as_deref().filter(|s| !s.is_empty());
+    let lang = sub.language.as_deref().filter(|s| !s.is_empty());
+
+    if let Some(lang) = lang {
+        vec![
+            json!(sub.url),
+            json!(flag),
+            json!(title.unwrap_or("")),
+            json!(lang),
+        ]
+    } else if let Some(title) = title {
+        vec![json!(sub.url), json!(flag), json!(title)]
+    } else {
+        vec![json!(sub.url), json!(flag)]
+    }
+}
+
+/// Inspect the currently loaded episode in mpv and add all missing external
+/// subtitles via `sub-add`, sending `selected` tracks first (`select`) and
+/// fallback tracks second (`auto`).
 ///
 /// Returns `false` only when the IPC connection is closed and the caller loop
 /// should terminate.
@@ -857,25 +911,19 @@ async fn inject_subtitle_for_current_episode(
         PollEpisode::Loading | PollEpisode::Unmatched => return true,
     };
 
-    let Some(sub_url) = ep.sub.external.as_deref().filter(|s| !s.is_empty())
-    else {
+    let subs = collect_external_subtitles(&ep.sub);
+    if subs.is_empty() {
         return true;
-    };
+    }
 
-    match tokio::time::timeout(
+    let mut loaded = match tokio::time::timeout(
         CHAPTER_IPC_TIMEOUT,
         client.command("get_property", &[json!("track-list")]),
     )
     .await
     {
         Ok(Ok(Some(serde_json::Value::Array(tracks)))) => {
-            if track_list_has_external_sub(&tracks, sub_url) {
-                debug!(
-                    episode = %title,
-                    "subtitles: external subtitle already loaded, skipping"
-                );
-                return true;
-            }
+            loaded_external_sub_urls(&tracks)
         }
         Ok(Ok(None)) => {
             debug!(
@@ -906,38 +954,59 @@ async fn inject_subtitle_for_current_episode(
             );
             return true;
         }
-    }
+    };
 
-    match tokio::time::timeout(
-        CHAPTER_IPC_TIMEOUT,
-        client.command("sub-add", &[json!(sub_url), json!("select")]),
-    )
-    .await
-    {
-        Ok(Ok(_)) => {
+    for sub in &subs {
+        if loaded.contains(&sub.url) {
             debug!(
                 episode = %title,
-                sub_url = %sub_url,
-                "subtitles: loaded external subtitle via sub-add"
+                sub_url = %sub.url,
+                "subtitles: external subtitle already loaded, skipping"
             );
+            continue;
         }
-        Ok(Err(ClientError::Disconnected)) => return false,
-        Ok(Err(e)) => {
-            warn!(
-                episode = %title,
-                "subtitles: sub-add failed: {e}"
-            );
-        }
-        Err(_) => {
-            warn!(episode = %title, "subtitles: timed out calling sub-add");
+
+        let args = build_sub_add_args(sub);
+        match tokio::time::timeout(
+            CHAPTER_IPC_TIMEOUT,
+            client.command("sub-add", &args),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {
+                loaded.insert(sub.url.clone());
+                debug!(
+                    episode = %title,
+                    sub_url = %sub.url,
+                    selected = sub.selected,
+                    sub_title = ?sub.title,
+                    sub_lang = ?sub.language,
+                    "subtitles: loaded external subtitle via sub-add"
+                );
+            }
+            Ok(Err(ClientError::Disconnected)) => return false,
+            Ok(Err(e)) => {
+                warn!(
+                    episode = %title,
+                    sub_url = %sub.url,
+                    "subtitles: sub-add failed: {e}"
+                );
+            }
+            Err(_) => {
+                warn!(
+                    episode = %title,
+                    sub_url = %sub.url,
+                    "subtitles: timed out calling sub-add"
+                );
+            }
         }
     }
 
     true
 }
 
-/// Listen for mpv `file-loaded` events and attach each episode's own external
-/// subtitle via IPC `sub-add`, skipping duplicates already in `track-list`.
+/// Listen for mpv `file-loaded` events and attach each episode's external
+/// subtitles via IPC `sub-add`, skipping duplicates already in `track-list`.
 pub async fn subtitle_injection_loop(
     client: MpvClient,
     mut events: broadcast::Receiver<Event>,
@@ -945,14 +1014,8 @@ pub async fn subtitle_injection_loop(
     primary: PlaybackData,
     resolved_urls: Arc<Mutex<HashMap<String, String>>>,
 ) {
-    let has_any_external = primary
-        .sub
-        .external
-        .as_deref()
-        .is_some_and(|s| !s.is_empty())
-        || playlist.values().any(|ep| {
-            ep.sub.external.as_deref().is_some_and(|s| !s.is_empty())
-        });
+    let has_any_external = primary.sub.has_external()
+        || playlist.values().any(|ep| ep.sub.has_external());
     if !has_any_external {
         return;
     }
@@ -3533,5 +3596,213 @@ mod tests {
 
         let added = added_subs.lock().map(|g| g.clone()).unwrap_or_default();
         assert_eq!(added, vec![(sub2.to_owned(), "select".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn subtitle_injection_loop_mounts_multiple_externals_ordered_and_deduped()
+     {
+        use serde_json::json;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (client_io, server_io) = tokio::io::duplex(16384);
+        let (cr, cw) = tokio::io::split(client_io);
+        let client = MpvClient::from_halves(Box::new(cr), Box::new(cw), None);
+        let events = client.subscribe_events();
+
+        let ep1_primary_url =
+            "https://h/emby/videos/1/ms1/Subtitles/2/0/Stream.ass?api_key=K";
+        let ep1_backup_url =
+            "https://h/emby/videos/1/ms1/Subtitles/3/0/Stream.ass?api_key=K";
+        let ep2_loaded_url =
+            "https://h/emby/videos/2/ms2/Subtitles/2/0/Stream.ass?api_key=K";
+        let ep2_missing_url =
+            "https://h/emby/videos/2/ms2/Subtitles/3/0/Stream.ass?api_key=K";
+
+        // Intentionally put the `selected = false` track first to verify
+        // `selected = true` is always sent first.
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub.externals = vec![
+            ExternalSubtitle {
+                url: ep1_backup_url.to_owned(),
+                title: Some("[简日]bilibili手抄".to_owned()),
+                language: Some("zh-CN".to_owned()),
+                file_tag: Some("bili".to_owned()),
+                selected: false,
+            },
+            ExternalSubtitle {
+                url: ep1_primary_url.to_owned(),
+                title: Some("[简日]喵萌奶茶屋".to_owned()),
+                language: Some("zh-CN".to_owned()),
+                file_tag: Some("nekomoe".to_owned()),
+                selected: true,
+            },
+        ];
+
+        // EP2 has one track already present in track-list and one missing
+        // (title only, no language).
+        let mut ep2 = dummy_data("Show S1:E2", 0);
+        ep2.sub.externals = vec![
+            ExternalSubtitle {
+                url: ep2_loaded_url.to_owned(),
+                title: Some("[简日]喵萌奶茶屋".to_owned()),
+                language: Some("zh-CN".to_owned()),
+                file_tag: None,
+                selected: true,
+            },
+            ExternalSubtitle {
+                url: ep2_missing_url.to_owned(),
+                title: Some("Chinese (ASS)".to_owned()),
+                language: None,
+                file_tag: None,
+                selected: false,
+            },
+        ];
+
+        // EP3 has no external subtitles.
+        let ep3 = dummy_data("Show S1:E3", 0);
+
+        let mut playlist = HashMap::new();
+        playlist.insert(ep1.media_title.clone(), ep1.clone());
+        playlist.insert(ep2.media_title.clone(), ep2.clone());
+        playlist.insert(ep3.media_title.clone(), ep3.clone());
+        let resolved_urls = Arc::new(Mutex::new(HashMap::new()));
+
+        let recorded_cmds: Arc<Mutex<Vec<Vec<serde_json::Value>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let recorded_clone = Arc::clone(&recorded_cmds);
+        let stage = Arc::new(AtomicUsize::new(0));
+        let stage_clone = Arc::clone(&stage);
+
+        let server_task = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(server_io);
+            let mut reader = BufReader::new(sr);
+            let mut line = String::new();
+            let mut ep1_added = 0usize;
+            let mut sent_ep2_event = false;
+            let mut sent_ep3_event = false;
+
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let req: serde_json::Value =
+                    serde_json::from_str(line.trim()).unwrap_or_default();
+                line.clear();
+                let id =
+                    req.get("request_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let cmd = req
+                    .get("command")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let prop = cmd.get(1).and_then(|v| v.as_str()).unwrap_or("");
+                let cur_stage = stage_clone.load(Ordering::Relaxed);
+
+                let data = match (verb, prop, cur_stage) {
+                    // Stage 0: EP1 has empty track-list -> expect 2 sub-add calls.
+                    ("get_property", "playlist-pos", 0) => json!(0),
+                    ("get_property", "playlist/0/title", 0) => {
+                        json!("Show S1:E1")
+                    }
+                    ("get_property", "track-list", 0) => json!([]),
+                    ("sub-add", _, 0) => {
+                        if let Ok(mut guard) = recorded_clone.lock() {
+                            guard.push(cmd.clone());
+                        }
+                        ep1_added += 1;
+                        if ep1_added == 2 {
+                            stage_clone.store(1, Ordering::Relaxed);
+                        }
+                        serde_json::Value::Null
+                    }
+                    // Stage 1: EP2 already has ep2_loaded_url in track-list ->
+                    // expect only ep2_missing_url to be added.
+                    ("get_property", "playlist-pos", 1) => json!(1),
+                    ("get_property", "playlist/1/title", 1) => {
+                        json!("Show S1:E2")
+                    }
+                    ("get_property", "track-list", 1) => json!([{
+                        "type": "sub",
+                        "external": true,
+                        "external-filename": ep2_loaded_url,
+                    }]),
+                    ("sub-add", _, 1) => {
+                        if let Ok(mut guard) = recorded_clone.lock() {
+                            guard.push(cmd.clone());
+                        }
+                        stage_clone.store(2, Ordering::Relaxed);
+                        serde_json::Value::Null
+                    }
+                    // Stage 2: EP3 has no external subtitle -> no track-list or sub-add.
+                    ("get_property", "playlist-pos", 2) => json!(2),
+                    ("get_property", "playlist/2/title", 2) => {
+                        stage_clone.store(3, Ordering::Relaxed);
+                        json!("Show S1:E3")
+                    }
+                    _ => serde_json::Value::Null,
+                };
+
+                let resp = format!(
+                    "{}\n",
+                    json!({ "request_id": id, "error": "success", "data": data })
+                );
+                if sw.write_all(resp.as_bytes()).await.is_err() {
+                    break;
+                }
+
+                let next_stage = stage_clone.load(Ordering::Relaxed);
+                if next_stage == 1 && !sent_ep2_event {
+                    sent_ep2_event = true;
+                    if sw
+                        .write_all(b"{\"event\":\"file-loaded\"}\n")
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                } else if next_stage == 2 && !sent_ep3_event {
+                    sent_ep3_event = true;
+                    if sw
+                        .write_all(b"{\"event\":\"file-loaded\"}\n")
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                } else if next_stage == 3 {
+                    break;
+                }
+            }
+        });
+
+        subtitle_injection_loop(client, events, playlist, ep1, resolved_urls)
+            .await;
+        let _ = server_task.await;
+
+        let cmds = recorded_cmds.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(
+            cmds,
+            vec![
+                vec![
+                    json!("sub-add"),
+                    json!(ep1_primary_url),
+                    json!("select"),
+                    json!("[简日]喵萌奶茶屋"),
+                    json!("zh-CN"),
+                ],
+                vec![
+                    json!("sub-add"),
+                    json!(ep1_backup_url),
+                    json!("auto"),
+                    json!("[简日]bilibili手抄"),
+                    json!("zh-CN"),
+                ],
+                vec![
+                    json!("sub-add"),
+                    json!(ep2_missing_url),
+                    json!("auto"),
+                    json!("Chinese (ASS)"),
+                ],
+            ]
+        );
     }
 }

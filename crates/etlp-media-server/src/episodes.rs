@@ -14,7 +14,10 @@ use crate::dto::Item;
 use crate::meta::{emby_title, intro_markers, parse_chapters};
 use crate::parse::apply_title_translate;
 use crate::path_map::translate_path;
-use crate::subtitle::{build_sub_file, subtitle_checker};
+use crate::subtitle::{
+    ExternalSubAnchor, ExternalSubSelectMode, ExternalSubUrlContext,
+    build_external_subtitles, subtitle_checker,
+};
 
 /// Ticks are 100ns; `10^7` per second.
 const TICKS_PER_SEC: i64 = 10_000_000;
@@ -122,6 +125,9 @@ pub struct EpisodeContext<'a> {
     /// else `-3` (the Python `need_check_inner_sub`).
     pub need_check_inner_sub: i64,
     pub subtitle_priority: &'a [String],
+    /// Anchor extracted from the initial episode's selected external subtitle,
+    /// used to follow the same subtitle/fansub across sibling episodes.
+    pub external_sub_anchor: Option<ExternalSubAnchor>,
     pub path_pairs: &'a [(String, String)],
     pub maps: &'a TitleIntroMaps,
     /// Pre-parsed character translation table from `dev.media_title_translate`.
@@ -273,21 +279,50 @@ pub fn parse_episode_item(
         _ => RUNTIME_FALLBACK_SEC,
     };
 
-    let selection = subtitle_checker(
-        &source.media_streams,
-        ctx.need_check_inner_sub,
-        ctx.mount_disk_mode,
-        ctx.subtitle_priority,
-    );
-    let sub_file = build_sub_file(
-        &selection,
-        ctx.scheme,
-        ctx.netloc,
-        &item_id,
-        &media_source_id,
-        ctx.api_key,
-        ctx.extra == "/emby",
-    );
+    let sub = if is_current
+        && (base.sub.has_external() || base.sub.inner_index.is_some())
+    {
+        base.sub.clone()
+    } else {
+        let selection = subtitle_checker(
+            &source.media_streams,
+            ctx.need_check_inner_sub,
+            ctx.mount_disk_mode,
+            ctx.subtitle_priority,
+        );
+        let has_embedded_subs = source
+            .media_streams
+            .iter()
+            .any(|s| s.is_subtitle() && !s.is_external);
+        let sub_externals = build_external_subtitles(
+            &source.media_streams,
+            ctx.mount_disk_mode,
+            &ExternalSubUrlContext {
+                scheme: ctx.scheme,
+                netloc: ctx.netloc,
+                item_id: &item_id,
+                media_source_id: &media_source_id,
+                api_key: ctx.api_key,
+                is_emby: ctx.extra == "/emby",
+                video_file_path: &file_path,
+            },
+            ExternalSubSelectMode::Sibling {
+                priority: ctx.subtitle_priority,
+                anchor: ctx.external_sub_anchor.as_ref(),
+                has_embedded_subs,
+            },
+        );
+        let sub_file = sub_externals
+            .iter()
+            .find(|s| s.selected)
+            .map(|s| s.url.clone());
+        Subtitle {
+            external: sub_file,
+            externals: sub_externals,
+            inner_index: (selection.sub_inner_idx > 0)
+                .then_some(selection.sub_inner_idx),
+        }
+    };
 
     let start_sec = if is_current { base.start_sec } else { 0 };
     let position = if total_sec > 0 {
@@ -340,11 +375,7 @@ pub fn parse_episode_item(
             }
         },
         chapters,
-        sub: Subtitle {
-            external: sub_file,
-            inner_index: (selection.sub_inner_idx > 0)
-                .then_some(selection.sub_inner_idx),
-        },
+        sub,
         item_type: item.item_type.clone().unwrap_or_default(),
         provider_ids: item.provider_ids.clone(),
         series_id: item.series_id.clone().unwrap_or_default(),
@@ -516,6 +547,7 @@ mod tests {
             main_ep_basename: "s01e01.mkv",
             need_check_inner_sub: -3,
             subtitle_priority: &[],
+            external_sub_anchor: None,
             path_pairs: &[],
             maps,
             title_translate: &[],

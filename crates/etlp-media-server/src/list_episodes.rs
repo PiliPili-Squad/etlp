@@ -19,6 +19,7 @@ use crate::episodes::{
     EpisodeContext, build_title_intro_maps, parse_episode_item,
 };
 use crate::parse::EmbyParseConfig;
+use crate::subtitle::ExternalSubAnchor;
 use crate::version::match_version_range;
 use crate::version_filter::{VersionFilterInput, version_filter};
 
@@ -219,6 +220,9 @@ pub(crate) fn finalize_playlist(
         -3
     };
 
+    let external_sub_anchor =
+        ExternalSubAnchor::from_externals(&base.sub.externals);
+
     let ep_ctx = EpisodeContext {
         scheme: &base.scheme,
         netloc: &base.netloc,
@@ -235,6 +239,7 @@ pub(crate) fn finalize_playlist(
         main_ep_basename: &base.basename,
         need_check_inner_sub,
         subtitle_priority: &ctx.config.subtitle_priority,
+        external_sub_anchor,
         path_pairs: &ctx.config.path_pairs,
         maps: &maps,
         title_translate: &ctx.config.title_translate,
@@ -500,6 +505,84 @@ mod tests {
         assert_eq!(
             shuffle.get(1).map(|e| e.media_title.as_str()),
             Some("s01e02.strm")
+        );
+    }
+
+    #[test]
+    fn finalize_playlist_propagates_external_subtitle_anchor_across_episodes() {
+        let mut b = base();
+        b.sub.externals = vec![
+            etlp_core::ExternalSubtitle {
+                url: "https://h:8096/emby/videos/100/src-100/Subtitles/2/0/Stream.ass?api_key=KEY"
+                    .to_owned(),
+                title: Some("[简日]喵萌奶茶屋".to_owned()),
+                language: Some("zh-CN".to_owned()),
+                file_tag: Some("chs.miaomeng".to_owned()),
+                selected: false,
+            },
+            etlp_core::ExternalSubtitle {
+                url: "https://h:8096/emby/videos/100/src-100/Subtitles/3/0/Stream.ass?api_key=KEY"
+                    .to_owned(),
+                title: Some("[简日]bilibili手抄".to_owned()),
+                language: Some("zh-CN".to_owned()),
+                file_tag: Some("chs.bili".to_owned()),
+                selected: true,
+            },
+        ];
+
+        let cfg = config();
+        let ctx = ListContext {
+            base: &b,
+            episodes_info: &[],
+            season_id: "s1",
+            playlist: false,
+            config: &cfg,
+        };
+
+        let make_ep = |id: &str, idx: i64, ep_name: &str| {
+            let mut ep = episode(id, idx, &format!("/m/{ep_name}.mkv"));
+            if let Some(src) = ep.media_sources.first_mut() {
+                src.media_streams = vec![
+                    crate::dto::MediaStream {
+                        stream_type: "Subtitle".to_owned(),
+                        index: Some(2),
+                        is_external: true,
+                        title: Some("[简日]喵萌奶茶屋".to_owned()),
+                        display_title: "Chinese Simplified (ASS)".to_owned(),
+                        language: Some("zh-CN".to_owned()),
+                        codec: Some("ass".to_owned()),
+                        path: Some(format!("/m/{ep_name}.chs.miaomeng.ass")),
+                        ..crate::dto::MediaStream::default()
+                    },
+                    crate::dto::MediaStream {
+                        stream_type: "Subtitle".to_owned(),
+                        index: Some(3),
+                        is_external: true,
+                        title: Some("[简日]bilibili手抄".to_owned()),
+                        display_title: "Chinese Simplified (ASS)".to_owned(),
+                        language: Some("zh-CN".to_owned()),
+                        codec: Some("ass".to_owned()),
+                        path: Some(format!("/m/{ep_name}.chs.bili.ass")),
+                        ..crate::dto::MediaStream::default()
+                    },
+                ];
+            }
+            ep
+        };
+
+        let ep1 = make_ep("100", 1, "s01e01");
+        let ep2 = make_ep("200", 2, "s01e02");
+        let res = finalize_playlist(&ctx, &[ep1, ep2]);
+
+        let second_ep = res.get(1).expect("second episode");
+        assert_eq!(second_ep.sub.externals.len(), 2);
+        assert!(!second_ep.sub.externals.first().is_some_and(|s| s.selected));
+        assert!(second_ep.sub.externals.get(1).is_some_and(|s| s.selected));
+        assert_eq!(
+            second_ep.sub.external.as_deref(),
+            Some(
+                "https://h:8096/emby/videos/200/src-200/Subtitles/3/0/Stream.ass?api_key=KEY"
+            )
         );
     }
 }

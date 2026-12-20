@@ -6,6 +6,7 @@
 //! and/or the external subtitle stream to load.
 
 use etlp_config::matching::match_order;
+use etlp_core::ExternalSubtitle;
 
 use crate::dto::MediaStream;
 
@@ -149,20 +150,154 @@ fn path_extension(path: &str) -> &str {
     }
 }
 
-/// Build the external subtitle URL for the selected stream, or `None`.
+/// Extract the file stem (basename without the final extension).
+fn file_stem(path: &str) -> &str {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    match name.rsplit_once('.') {
+        Some((head, _)) if !head.is_empty() => head,
+        _ => name,
+    }
+}
+
+/// Preferred human-readable subtitle title: non-empty Emby `Title` first
+/// (preserving custom suffixes like `[简日]喵萌奶茶屋`), falling back to
+/// non-empty `DisplayTitle`.
+fn stream_display_title(stream: &MediaStream) -> Option<String> {
+    stream
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let display = stream.display_title.trim();
+            (!display.is_empty()).then_some(display)
+        })
+        .map(ToOwned::to_owned)
+}
+
+/// Non-empty subtitle language code from `MediaStream.language`.
+fn stream_language(stream: &MediaStream) -> Option<String> {
+    stream
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Extract a normalized suffix tag from a subtitle file path relative to its
+/// video file stem (stripping leading `.`/`_`/`-`/spaces and lowercasing),
+/// used to disambiguate identically named external subtitles across episodes.
+pub(crate) fn extract_sub_file_tag(
+    video_file_path: &str,
+    sub_path: &str,
+) -> Option<String> {
+    let sub_stem = file_stem(sub_path);
+    if sub_stem.is_empty() {
+        return None;
+    }
+    let video_stem = file_stem(video_file_path);
+    if !video_stem.is_empty() {
+        let sub_lower = sub_stem.to_lowercase();
+        let video_lower = video_stem.to_lowercase();
+        if let Some(rest) = sub_lower.strip_prefix(&video_lower) {
+            let trimmed = rest.trim_start_matches(['.', '_', '-', ' ']).trim();
+            return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+    }
+    let (_, tail) = sub_stem.rsplit_once('.')?;
+    let trimmed = tail.trim_start_matches(['.', '_', '-', ' ']).trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_lowercase())
+}
+
+/// Fingerprint of the initial episode's selected external subtitle, used to
+/// follow the same subtitle track/fansub across sibling episodes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExternalSubAnchor {
+    pub title: Option<String>,
+    pub language: Option<String>,
+    pub file_tag: Option<String>,
+    pub relative_idx: usize,
+}
+
+impl ExternalSubAnchor {
+    /// Extract an anchor from the `selected == true` entry of `externals`.
+    #[must_use]
+    pub fn from_externals(externals: &[ExternalSubtitle]) -> Option<Self> {
+        externals
+            .iter()
+            .enumerate()
+            .find(|(_, sub)| sub.selected)
+            .map(|(idx, sub)| Self {
+                title: sub.title.clone(),
+                language: sub.language.clone(),
+                file_tag: sub.file_tag.clone(),
+                relative_idx: idx,
+            })
+    }
+}
+
+/// URL and path context needed to materialize [`ExternalSubtitle`] entries.
+pub(crate) struct ExternalSubUrlContext<'a> {
+    pub scheme: &'a str,
+    pub netloc: &'a str,
+    pub item_id: &'a str,
+    pub media_source_id: &'a str,
+    pub api_key: &'a str,
+    pub is_emby: bool,
+    pub video_file_path: &'a str,
+}
+
+/// Strategy for selecting the primary (`selected = true`) external subtitle.
+pub(crate) enum ExternalSubSelectMode<'a> {
+    /// Initial episode: mark the stream matching `selected_stream_index`.
+    Explicit(Option<i64>),
+    /// Sibling episode: when `anchor` is present (initial episode selected an
+    /// external subtitle), prefer matching `anchor` (`file_tag` → `title`)
+    /// before falling back to `priority` → `language` → `relative_idx`.
+    /// When `anchor` is `None` (initial episode used an embedded subtitle),
+    /// keep externals unselected if `has_embedded_subs` is true; otherwise
+    /// fall back to `priority` → index 0.
+    Sibling {
+        priority: &'a [String],
+        anchor: Option<&'a ExternalSubAnchor>,
+        has_embedded_subs: bool,
+    },
+}
+
+/// Pick the best index among matched candidate positions, preferring the exact
+/// `anchor_idx` or the closest position when multiple tracks share a key.
+fn pick_among_matches(matches: &[usize], anchor_idx: usize) -> Option<usize> {
+    if matches.is_empty() {
+        return None;
+    }
+    matches
+        .iter()
+        .copied()
+        .find(|&idx| idx == anchor_idx)
+        .or_else(|| {
+            matches
+                .iter()
+                .copied()
+                .min_by_key(|&idx| idx.abs_diff(anchor_idx))
+        })
+}
+
+/// Build the external subtitle URL for a single stream.
 ///
 /// Mirrors the `sub_delivery_url` logic: a non-`sup` `DeliveryUrl` is used
 /// verbatim, otherwise a `Subtitles/{idx}/0/Stream.{codec}` fallback is built.
-pub(crate) fn build_sub_file(
-    selection: &SubtitleSelection,
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_sub_file_for_stream(
+    stream: &MediaStream,
+    fallback_index: i64,
     scheme: &str,
     netloc: &str,
     item_id: &str,
     media_source_id: &str,
     api_key: &str,
     is_emby: bool,
-) -> Option<String> {
-    let stream = selection.selected.as_ref()?;
+) -> String {
     let extra = if is_emby { "/emby" } else { "" };
     let codec = stream
         .codec
@@ -189,14 +324,191 @@ pub(crate) fn build_sub_file(
             } else {
                 String::new()
             };
-            let idx = stream.index.unwrap_or(selection.sub_index);
+            let idx = stream.index.unwrap_or(fallback_index);
             format!(
                 "{extra}/videos/{jf}{item_id}{emby_part}/Subtitles\
                  /{idx}/0/Stream.{codec}?api_key={api_key}",
             )
         }
     };
-    Some(format!("{scheme}://{netloc}{sub_path}"))
+    format!("{scheme}://{netloc}{sub_path}")
+}
+
+/// Build the external subtitle URL for the selected stream, or `None`.
+pub(crate) fn build_sub_file(
+    selection: &SubtitleSelection,
+    scheme: &str,
+    netloc: &str,
+    item_id: &str,
+    media_source_id: &str,
+    api_key: &str,
+    is_emby: bool,
+) -> Option<String> {
+    let stream = selection.selected.as_ref()?;
+    Some(build_sub_file_for_stream(
+        stream,
+        selection.sub_index,
+        scheme,
+        netloc,
+        item_id,
+        media_source_id,
+        api_key,
+        is_emby,
+    ))
+}
+
+/// Build the full list of external subtitles for an episode and mark at most
+/// one as `selected = true`.
+///
+/// Returns an empty list in `mount_disk_mode` (local disk playback relies on
+/// the player scanning adjacent subtitle files).
+pub(crate) fn build_external_subtitles(
+    streams: &[MediaStream],
+    mount_disk_mode: bool,
+    url_ctx: &ExternalSubUrlContext<'_>,
+    mode: ExternalSubSelectMode<'_>,
+) -> Vec<ExternalSubtitle> {
+    if mount_disk_mode {
+        return Vec::new();
+    }
+
+    let external_streams: Vec<(usize, &MediaStream)> = streams
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.is_subtitle() && s.is_external)
+        .collect();
+    if external_streams.is_empty() {
+        return Vec::new();
+    }
+
+    let mut externals: Vec<ExternalSubtitle> = external_streams
+        .iter()
+        .map(|(global_idx, stream)| {
+            let fallback_idx = i64::try_from(*global_idx).unwrap_or(0);
+            let url = build_sub_file_for_stream(
+                stream,
+                fallback_idx,
+                url_ctx.scheme,
+                url_ctx.netloc,
+                url_ctx.item_id,
+                url_ctx.media_source_id,
+                url_ctx.api_key,
+                url_ctx.is_emby,
+            );
+            let title = stream_display_title(stream);
+            let language = stream_language(stream);
+            let file_tag = stream
+                .path
+                .as_deref()
+                .and_then(|p| extract_sub_file_tag(url_ctx.video_file_path, p));
+            ExternalSubtitle {
+                url,
+                title,
+                language,
+                file_tag,
+                selected: false,
+            }
+        })
+        .collect();
+
+    let selected_pos = match mode {
+        ExternalSubSelectMode::Explicit(target_idx) => {
+            target_idx.and_then(|target| {
+                external_streams.iter().position(|(global_idx, stream)| {
+                    let fallback = i64::try_from(*global_idx).unwrap_or(-1);
+                    stream.index.unwrap_or(fallback) == target
+                })
+            })
+        }
+        ExternalSubSelectMode::Sibling {
+            priority,
+            anchor,
+            has_embedded_subs,
+        } => {
+            let by_priority = || {
+                best_by_priority(&external_streams, priority).and_then(
+                    |global_idx| {
+                        external_streams
+                            .iter()
+                            .position(|(gi, _)| *gi == global_idx)
+                    },
+                )
+            };
+            if let Some(anchor) = anchor {
+                let by_tag = anchor
+                    .file_tag
+                    .as_deref()
+                    .filter(|t| !t.is_empty())
+                    .and_then(|tag| {
+                        let matches: Vec<usize> = externals
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, s)| s.file_tag.as_deref() == Some(tag))
+                            .map(|(i, _)| i)
+                            .collect();
+                        pick_among_matches(&matches, anchor.relative_idx)
+                    });
+                let by_title = || {
+                    anchor.title.as_deref().filter(|t| !t.is_empty()).and_then(
+                        |title| {
+                            let matches: Vec<usize> = externals
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, s)| {
+                                    s.title.as_deref() == Some(title)
+                                })
+                                .map(|(i, _)| i)
+                                .collect();
+                            pick_among_matches(&matches, anchor.relative_idx)
+                        },
+                    )
+                };
+                let by_lang = || {
+                    anchor
+                        .language
+                        .as_deref()
+                        .filter(|l| !l.is_empty())
+                        .and_then(|lang| {
+                            let matches: Vec<usize> = externals
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, s)| {
+                                    s.language.as_deref().is_some_and(|l| {
+                                        l.eq_ignore_ascii_case(lang)
+                                    })
+                                })
+                                .map(|(i, _)| i)
+                                .collect();
+                            pick_among_matches(&matches, anchor.relative_idx)
+                        })
+                };
+                let by_idx = || {
+                    if anchor.relative_idx < externals.len() {
+                        Some(anchor.relative_idx)
+                    } else {
+                        Some(0)
+                    }
+                };
+                by_tag
+                    .or_else(by_title)
+                    .or_else(by_priority)
+                    .or_else(by_lang)
+                    .or_else(by_idx)
+            } else if !has_embedded_subs {
+                by_priority().or(Some(0))
+            } else {
+                None
+            }
+        }
+    };
+
+    if let Some(pos) = selected_pos
+        && let Some(entry) = externals.get_mut(pos)
+    {
+        entry.selected = true;
+    }
+
+    externals
 }
 
 #[cfg(test)]
@@ -357,5 +669,315 @@ mod tests {
                 "https://jf.example/videos/01234567-89ab-cdef-0123-456789abcdef/0123456789abcdef0123456789abcdef/Subtitles/2/0/Stream.ass?api_key=TOK"
             )
         );
+    }
+
+    fn url_ctx(video_file_path: &str) -> ExternalSubUrlContext<'_> {
+        ExternalSubUrlContext {
+            scheme: "https",
+            netloc: "h:8096",
+            item_id: "100",
+            media_source_id: "ms_100",
+            api_key: "TOK",
+            is_emby: true,
+            video_file_path,
+        }
+    }
+
+    #[test]
+    fn external_sub_prefers_emby_title_over_display_title_and_falls_back() {
+        let mut s1 =
+            sub(2, true, "[简日]喵萌奶茶屋", "Chinese Simplified (ASS)");
+        s1.language = Some("zh-CN".to_owned());
+        s1.codec = Some("ass".to_owned());
+
+        let mut s2 =
+            sub(3, true, "[简日]bilibili手抄", "Chinese Simplified (ASS)");
+        s2.language = Some("zh-CN".to_owned());
+        s2.codec = Some("ass".to_owned());
+
+        let mut s3 = sub(4, true, "   ", "Chinese (ASS)");
+        s3.language = Some("zh-TW".to_owned());
+        s3.codec = Some("ass".to_owned());
+
+        let mut s4 = sub(5, true, "", "English (SRT)");
+        s4.title = None;
+        s4.codec = Some("srt".to_owned());
+
+        let streams = vec![video(), s1, s2, s3, s4];
+        let externals = build_external_subtitles(
+            &streams,
+            false,
+            &url_ctx("/anime/ep04.mkv"),
+            ExternalSubSelectMode::Explicit(Some(3)),
+        );
+
+        assert_eq!(externals.len(), 4);
+        assert_eq!(
+            externals.first().and_then(|s| s.title.as_deref()),
+            Some("[简日]喵萌奶茶屋")
+        );
+        assert_eq!(
+            externals.first().and_then(|s| s.language.as_deref()),
+            Some("zh-CN")
+        );
+        assert!(!externals.first().is_some_and(|s| s.selected));
+
+        assert_eq!(
+            externals.get(1).and_then(|s| s.title.as_deref()),
+            Some("[简日]bilibili手抄")
+        );
+        assert!(externals.get(1).is_some_and(|s| s.selected));
+
+        assert_eq!(
+            externals.get(2).and_then(|s| s.title.as_deref()),
+            Some("Chinese (ASS)")
+        );
+        assert_eq!(
+            externals.get(3).and_then(|s| s.title.as_deref()),
+            Some("English (SRT)")
+        );
+    }
+
+    #[test]
+    fn extract_sub_file_tag_handles_prefixes_and_fallbacks() {
+        assert_eq!(
+            extract_sub_file_tag(
+                "/anime/重启咲良田 S01E04.mkv",
+                "/anime/重启咲良田 S01E04.chs.喵萌.ass"
+            )
+            .as_deref(),
+            Some("chs.喵萌")
+        );
+        assert_eq!(
+            extract_sub_file_tag(
+                r"D:\Anime\Show S01E04.mkv",
+                r"D:\Anime\Show S01E04 - [简日]Bili.ass"
+            )
+            .as_deref(),
+            Some("[简日]bili")
+        );
+        assert_eq!(
+            extract_sub_file_tag("/anime/ep04.mkv", "/anime/ep04.ass"),
+            None
+        );
+        assert_eq!(
+            extract_sub_file_tag("/anime/ep04.mkv", "/anime/other.cht.ass")
+                .as_deref(),
+            Some("cht")
+        );
+        assert_eq!(
+            extract_sub_file_tag("/anime/ep04.mkv", "/anime/plain.ass"),
+            None
+        );
+    }
+
+    #[test]
+    fn sibling_follows_second_external_subtitle_by_title() {
+        let mut s1 = sub(2, true, "", "Chinese Simplified (ASS)");
+        s1.title = None;
+        s1.codec = Some("ass".to_owned());
+        let mut s2 = sub(3, true, "", "Chinese (ASS)");
+        s2.title = None;
+        s2.codec = Some("ass".to_owned());
+
+        let ep4 = build_external_subtitles(
+            &[video(), s1.clone(), s2.clone()],
+            false,
+            &url_ctx("/anime/ep04.mkv"),
+            ExternalSubSelectMode::Explicit(Some(3)),
+        );
+        let anchor = ExternalSubAnchor::from_externals(&ep4);
+        assert!(anchor.is_some());
+
+        let ep5 = build_external_subtitles(
+            &[video(), s1, s2],
+            false,
+            &url_ctx("/anime/ep05.mkv"),
+            ExternalSubSelectMode::Sibling {
+                priority: &[],
+                anchor: anchor.as_ref(),
+                has_embedded_subs: false,
+            },
+        );
+        assert_eq!(ep5.len(), 2);
+        assert!(!ep5.first().is_some_and(|s| s.selected));
+        assert!(ep5.get(1).is_some_and(|s| s.selected));
+        assert_eq!(
+            ep5.get(1).and_then(|s| s.title.as_deref()),
+            Some("Chinese (ASS)")
+        );
+    }
+
+    #[test]
+    fn sibling_disambiguates_identical_titles_by_file_tag_even_when_reordered()
+    {
+        let mut ep4_s1 = sub(2, true, "", "Chinese (ASS)");
+        ep4_s1.title = None;
+        ep4_s1.codec = Some("ass".to_owned());
+        ep4_s1.path = Some("/anime/Show S01E04.chs.miaomeng.ass".to_owned());
+
+        let mut ep4_s2 = sub(3, true, "", "Chinese (ASS)");
+        ep4_s2.title = None;
+        ep4_s2.codec = Some("ass".to_owned());
+        ep4_s2.path = Some("/anime/Show S01E04.chs.bili.ass".to_owned());
+
+        let ep4 = build_external_subtitles(
+            &[video(), ep4_s1, ep4_s2],
+            false,
+            &url_ctx("/anime/Show S01E04.mkv"),
+            ExternalSubSelectMode::Explicit(Some(3)),
+        );
+        let anchor = ExternalSubAnchor::from_externals(&ep4);
+
+        // Reverse order in episode 5: `bili` is now first, `miaomeng` second.
+        let mut ep5_s1 = sub(2, true, "", "Chinese (ASS)");
+        ep5_s1.title = None;
+        ep5_s1.codec = Some("ass".to_owned());
+        ep5_s1.path = Some("/anime/Show S01E05.chs.bili.ass".to_owned());
+
+        let mut ep5_s2 = sub(3, true, "", "Chinese (ASS)");
+        ep5_s2.title = None;
+        ep5_s2.codec = Some("ass".to_owned());
+        ep5_s2.path = Some("/anime/Show S01E05.chs.miaomeng.ass".to_owned());
+
+        let ep5 = build_external_subtitles(
+            &[video(), ep5_s1, ep5_s2],
+            false,
+            &url_ctx("/anime/Show S01E05.mkv"),
+            ExternalSubSelectMode::Sibling {
+                priority: &[],
+                anchor: anchor.as_ref(),
+                has_embedded_subs: false,
+            },
+        );
+        assert!(ep5.first().is_some_and(|s| s.selected));
+        assert_eq!(
+            ep5.first().and_then(|s| s.file_tag.as_deref()),
+            Some("chs.bili")
+        );
+        assert!(!ep5.get(1).is_some_and(|s| s.selected));
+    }
+
+    #[test]
+    fn sibling_disambiguates_identical_titles_by_relative_idx_without_tags() {
+        let mut s1 = sub(2, true, "", "Chinese (ASS)");
+        s1.title = None;
+        s1.codec = Some("ass".to_owned());
+
+        let mut s2 = sub(3, true, "", "Chinese (ASS)");
+        s2.title = None;
+        s2.codec = Some("ass".to_owned());
+
+        let ep4 = build_external_subtitles(
+            &[video(), s1.clone(), s2.clone()],
+            false,
+            &url_ctx("/anime/ep04.mkv"),
+            ExternalSubSelectMode::Explicit(Some(3)),
+        );
+        let anchor = ExternalSubAnchor::from_externals(&ep4);
+
+        let ep5 = build_external_subtitles(
+            &[video(), s1, s2],
+            false,
+            &url_ctx("/anime/ep05.mkv"),
+            ExternalSubSelectMode::Sibling {
+                priority: &[],
+                anchor: anchor.as_ref(),
+                has_embedded_subs: false,
+            },
+        );
+        assert!(!ep5.first().is_some_and(|s| s.selected));
+        assert!(ep5.get(1).is_some_and(|s| s.selected));
+    }
+
+    #[test]
+    fn anchor_takes_precedence_over_priority_and_falls_back_when_missing() {
+        let mut s1 =
+            sub(2, true, "[简日]喵萌奶茶屋", "Chinese Simplified (ASS)");
+        s1.codec = Some("ass".to_owned());
+        let mut s2 =
+            sub(3, true, "[简日]bilibili手抄", "Chinese Simplified (ASS)");
+        s2.codec = Some("ass".to_owned());
+        let mut s3 =
+            sub(4, true, "[简日]其他字幕组", "Chinese Simplified (ASS)");
+        s3.codec = Some("ass".to_owned());
+
+        let anchor = ExternalSubAnchor {
+            title: Some("[简日]bilibili手抄".to_owned()),
+            language: None,
+            file_tag: None,
+            relative_idx: 1,
+        };
+        let prio = vec!["喵萌".to_owned()];
+
+        // Episode 5 has the anchored fansub: keep `[简日]bilibili手抄` despite `喵萌` priority.
+        let ep5 = build_external_subtitles(
+            &[video(), s1.clone(), s2],
+            false,
+            &url_ctx("/anime/ep05.mkv"),
+            ExternalSubSelectMode::Sibling {
+                priority: &prio,
+                anchor: Some(&anchor),
+                has_embedded_subs: false,
+            },
+        );
+        assert_eq!(ep5.len(), 2);
+        assert!(!ep5.first().is_some_and(|s| s.selected));
+        assert!(ep5.get(1).is_some_and(|s| s.selected));
+
+        // Episode 6 lacks `[简日]bilibili手抄`: fall back to `subtitle_priority` (`喵萌`).
+        let ep6 = build_external_subtitles(
+            &[video(), s3, s1],
+            false,
+            &url_ctx("/anime/ep06.mkv"),
+            ExternalSubSelectMode::Sibling {
+                priority: &prio,
+                anchor: Some(&anchor),
+                has_embedded_subs: false,
+            },
+        );
+        assert_eq!(ep6.len(), 2);
+        assert!(!ep6.first().is_some_and(|s| s.selected));
+        assert!(ep6.get(1).is_some_and(|s| s.selected));
+        assert_eq!(
+            ep6.get(1).and_then(|s| s.title.as_deref()),
+            Some("[简日]喵萌奶茶屋")
+        );
+    }
+
+    #[test]
+    fn mount_disk_mode_returns_empty_externals() {
+        let mut s1 =
+            sub(2, true, "[简日]喵萌奶茶屋", "Chinese Simplified (ASS)");
+        s1.codec = Some("ass".to_owned());
+        let externals = build_external_subtitles(
+            &[video(), s1],
+            true,
+            &url_ctx("/anime/ep04.mkv"),
+            ExternalSubSelectMode::Explicit(Some(2)),
+        );
+        assert!(externals.is_empty());
+    }
+
+    #[test]
+    fn sibling_with_embedded_subs_and_no_anchor_keeps_externals_unselected() {
+        let embedded = sub(1, false, "", "Embedded CHS");
+        let mut ext =
+            sub(2, true, "[简日]喵萌奶茶屋", "Chinese Simplified (ASS)");
+        ext.codec = Some("ass".to_owned());
+        let prio = vec!["喵萌".to_owned(), "ass".to_owned()];
+
+        let externals = build_external_subtitles(
+            &[video(), embedded, ext],
+            false,
+            &url_ctx("/anime/ep05.mkv"),
+            ExternalSubSelectMode::Sibling {
+                priority: &prio,
+                anchor: None,
+                has_embedded_subs: true,
+            },
+        );
+        assert_eq!(externals.len(), 1);
+        assert!(!externals.first().is_some_and(|s| s.selected));
     }
 }

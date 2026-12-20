@@ -52,6 +52,8 @@ pub struct MediaStream {
     pub title: Option<String>,
     #[serde(rename = "DisplayTitle", default)]
     pub display_title: String,
+    #[serde(rename = "Language", default)]
+    pub language: Option<String>,
     #[serde(rename = "Codec", default)]
     pub codec: Option<String>,
     #[serde(rename = "DeliveryUrl", default)]

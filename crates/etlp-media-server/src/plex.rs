@@ -324,6 +324,7 @@ pub fn parse_received_data_plex(
             sub: Subtitle {
                 external: sub_file,
                 inner_index: None,
+                ..Subtitle::default()
             },
             item_type: meta.item_type.clone(),
             provider_ids,

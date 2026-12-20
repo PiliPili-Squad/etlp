@@ -26,7 +26,10 @@ use crate::resolve::{ResolveInput, classify_source, resolve_stream};
 use crate::stream_url::{
     StreamUrlInput, build_stream_url, external_direct_stream_url,
 };
-use crate::subtitle::subtitle_checker;
+use crate::subtitle::{
+    ExternalSubSelectMode, ExternalSubUrlContext, build_external_subtitles,
+    subtitle_checker,
+};
 use crate::version::select_version_index;
 
 /// Ticks are 100ns; `10^7` per second.
@@ -520,15 +523,44 @@ pub async fn parse_received_data_emby(
         mount_disk_mode,
         &config.subtitle_priority,
     );
-    let mut sub_file = build_sub_file(
-        &selection,
-        scheme,
-        netloc,
-        &item_id,
-        &media_source_id,
-        &api_key,
-        is_emby,
+    let selected_stream_index = selection.selected.as_ref().and_then(|sel| {
+        sel.index.or_else(|| {
+            source
+                .media_streams
+                .iter()
+                .position(|s| s == sel)
+                .and_then(|pos| i64::try_from(pos).ok())
+        })
+    });
+    let mut sub_externals = build_external_subtitles(
+        &source.media_streams,
+        mount_disk_mode,
+        &ExternalSubUrlContext {
+            scheme,
+            netloc,
+            item_id: &item_id,
+            media_source_id: &media_source_id,
+            api_key: &api_key,
+            is_emby,
+            video_file_path: &file_path,
+        },
+        ExternalSubSelectMode::Explicit(selected_stream_index),
     );
+    let mut sub_file = sub_externals
+        .iter()
+        .find(|s| s.selected)
+        .map(|s| s.url.clone())
+        .or_else(|| {
+            build_sub_file(
+                &selection,
+                scheme,
+                netloc,
+                &item_id,
+                &media_source_id,
+                &api_key,
+                is_emby,
+            )
+        });
 
     // When no subtitle was found in the selected source and
     // `sub_extract_priority` is configured, scan the other media versions
@@ -553,7 +585,20 @@ pub async fn parse_received_data_emby(
                 "{extra}/videos/{jf}{item_id}{emby_part}\
                  /Subtitles/{other_idx}/0/Stream.{other_codec}?api_key={api_key}"
             );
-            sub_file = Some(format!("{scheme}://{netloc}{path}"));
+            let extracted_url = format!("{scheme}://{netloc}{path}");
+            if !mount_disk_mode
+                && !sub_externals.iter().any(|s| s.url == extracted_url)
+            {
+                for s in &mut sub_externals {
+                    s.selected = false;
+                }
+                sub_externals.push(etlp_core::ExternalSubtitle {
+                    url: extracted_url.clone(),
+                    selected: true,
+                    ..etlp_core::ExternalSubtitle::default()
+                });
+            }
+            sub_file = Some(extracted_url);
         }
     }
 
@@ -642,6 +687,7 @@ pub async fn parse_received_data_emby(
         is_http_direct_strm: resolution.is_http_direct_strm,
         sub: Subtitle {
             external: sub_file,
+            externals: sub_externals,
             inner_index: (selection.sub_inner_idx > 0)
                 .then_some(selection.sub_inner_idx),
         },
