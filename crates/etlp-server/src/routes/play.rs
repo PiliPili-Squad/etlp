@@ -1936,15 +1936,11 @@ fn non_empty_not_found_count(resp: &serde_json::Value, key: &str) -> usize {
 fn has_any_not_found(resp: &serde_json::Value) -> bool {
     non_empty_not_found_count(resp, "episodes") > 0
         || non_empty_not_found_count(resp, "shows") > 0
+        || non_empty_not_found_count(resp, "seasons") > 0
         || non_empty_not_found_count(resp, "movies") > 0
 }
 
-fn log_history_response(
-    label: &str,
-    requested: usize,
-    resp: &serde_json::Value,
-) {
-    let (added_eps, added_movies) = history_added_counts(resp);
+fn log_history_added(label: &str, added_eps: u64, added_movies: u64) {
     let total_added = added_eps + added_movies;
     if total_added > 0 {
         info!(
@@ -1954,12 +1950,80 @@ fn log_history_response(
             "trakt: {label} added watched item(s) to history"
         );
     }
+}
+
+fn log_history_response(
+    label: &str,
+    requested: usize,
+    resp: &serde_json::Value,
+) {
+    let (added_eps, added_movies) = history_added_counts(resp);
+    let total_added = added_eps + added_movies;
+    log_history_added(label, added_eps, added_movies);
     if has_any_not_found(resp) || total_added == 0 {
         let not_found = resp.get("not_found");
         warn!(
             ?not_found,
             "trakt: {label} reported {total_added} items added (requested {requested})"
         );
+    }
+}
+
+async fn send_primary_history(
+    api: &etlp_sync::TraktApi,
+    label: &str,
+    primary_items: &[etlp_sync::TraktHistoryItem],
+) -> Option<(serde_json::Value, u64)> {
+    let resp = match api.add_to_history(primary_items).await {
+        Ok(r) => r,
+        Err(e) => {
+            warn!("trakt {label} add error: {e}");
+            return None;
+        }
+    };
+    let (added_eps, added_movies) = history_added_counts(&resp);
+    let total_added = added_eps + added_movies;
+    log_history_added(label, added_eps, added_movies);
+    Some((resp, total_added))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_history_with_fallback(
+    api: &etlp_sync::TraktApi,
+    label: &str,
+    retry_label: &str,
+    resp: &serde_json::Value,
+    total_added: u64,
+    unmatched_nf_eps: usize,
+    unresolved_ep_count: usize,
+    fallback_items: &[etlp_sync::TraktHistoryItem],
+) {
+    let nf_shows = non_empty_not_found_count(resp, "shows");
+    let nf_seasons = non_empty_not_found_count(resp, "seasons");
+    let nf_movies = non_empty_not_found_count(resp, "movies");
+    if nf_shows > 0
+        || nf_seasons > 0
+        || nf_movies > 0
+        || unmatched_nf_eps > 0
+        || unresolved_ep_count > 0
+        || (total_added == 0 && fallback_items.is_empty())
+    {
+        let not_found = resp.get("not_found");
+        warn!(
+            ?not_found,
+            "trakt: {label} had unmatched item(s) (added {total_added}, retrying {})",
+            fallback_items.len()
+        );
+    }
+
+    if !fallback_items.is_empty() {
+        let n = fallback_items.len();
+        match api.add_to_history(fallback_items).await {
+            Ok(retry_resp) => {
+                log_history_response(retry_label, n, &retry_resp);
+            }
+            Err(e) => warn!("trakt {retry_label} add error: {e}"),
+        }
     }
 }
 
@@ -1974,24 +2038,11 @@ async fn add_history_with_fallback(
     }
     let primary_items: Vec<etlp_sync::TraktHistoryItem> =
         queued.iter().map(|(_, item)| item.clone()).collect();
-    let resp = match api.add_to_history(&primary_items).await {
-        Ok(r) => r,
-        Err(e) => {
-            warn!("trakt history add error: {e}");
-            return;
-        }
+    let Some((resp, total_added)) =
+        send_primary_history(api, "history", &primary_items).await
+    else {
+        return;
     };
-
-    let (added_eps, added_movies) = history_added_counts(&resp);
-    let total_added = added_eps + added_movies;
-    if total_added > 0 {
-        info!(
-            total_added,
-            episodes = added_eps,
-            movies = added_movies,
-            "trakt: added watched item(s) to history"
-        );
-    }
 
     let matches = collect_not_found_episode_matches(&primary_items, &resp);
     let mut fallback_items = Vec::new();
@@ -2012,31 +2063,17 @@ async fn add_history_with_fallback(
         }
     }
 
-    let nf_shows = non_empty_not_found_count(&resp, "shows");
-    let nf_movies = non_empty_not_found_count(&resp, "movies");
-    if nf_shows > 0
-        || nf_movies > 0
-        || matches.unmatched_nf_eps > 0
-        || unresolved_ep_count > 0
-        || (total_added == 0 && fallback_items.is_empty())
-    {
-        let not_found = resp.get("not_found");
-        warn!(
-            ?not_found,
-            "trakt: add to history had unmatched item(s) (added {total_added}, retrying {})",
-            fallback_items.len()
-        );
-    }
-
-    if !fallback_items.is_empty() {
-        let n = fallback_items.len();
-        match api.add_to_history(&fallback_items).await {
-            Ok(retry_resp) => {
-                log_history_response("history fallback", n, &retry_resp);
-            }
-            Err(e) => warn!("trakt history fallback add error: {e}"),
-        }
-    }
+    finish_history_with_fallback(
+        api,
+        "add to history",
+        "history fallback",
+        &resp,
+        total_added,
+        matches.unmatched_nf_eps,
+        unresolved_ep_count,
+        &fallback_items,
+    )
+    .await;
 }
 
 async fn add_backfill_history_with_fallback(
@@ -2048,24 +2085,11 @@ async fn add_backfill_history_with_fallback(
     }
     let primary_items: Vec<etlp_sync::TraktHistoryItem> =
         entries.iter().map(|e| e.primary.clone()).collect();
-    let resp = match api.add_to_history(&primary_items).await {
-        Ok(r) => r,
-        Err(e) => {
-            warn!("trakt backfill add error: {e}");
-            return;
-        }
+    let Some((resp, total_added)) =
+        send_primary_history(api, "backfill", &primary_items).await
+    else {
+        return;
     };
-
-    let (added_eps, added_movies) = history_added_counts(&resp);
-    let total_added = added_eps + added_movies;
-    if total_added > 0 {
-        info!(
-            total_added,
-            episodes = added_eps,
-            movies = added_movies,
-            "trakt: backfill added watched item(s) to history"
-        );
-    }
 
     let matches = collect_not_found_episode_matches(&primary_items, &resp);
     let mut fallback_items = Vec::new();
@@ -2083,31 +2107,17 @@ async fn add_backfill_history_with_fallback(
         }
     }
 
-    let nf_shows = non_empty_not_found_count(&resp, "shows");
-    let nf_movies = non_empty_not_found_count(&resp, "movies");
-    if nf_shows > 0
-        || nf_movies > 0
-        || matches.unmatched_nf_eps > 0
-        || unresolved_ep_count > 0
-        || (total_added == 0 && fallback_items.is_empty())
-    {
-        let not_found = resp.get("not_found");
-        warn!(
-            ?not_found,
-            "trakt: backfill had unmatched item(s) (added {total_added}, retrying {})",
-            fallback_items.len()
-        );
-    }
-
-    if !fallback_items.is_empty() {
-        let n = fallback_items.len();
-        match api.add_to_history(&fallback_items).await {
-            Ok(retry_resp) => {
-                log_history_response("backfill fallback", n, &retry_resp);
-            }
-            Err(e) => warn!("trakt backfill fallback add error: {e}"),
-        }
-    }
+    finish_history_with_fallback(
+        api,
+        "backfill",
+        "backfill fallback",
+        &resp,
+        total_added,
+        matches.unmatched_nf_eps,
+        unresolved_ep_count,
+        &fallback_items,
+    )
+    .await;
 }
 
 async fn scrobble_stop_with_fallback(
@@ -2240,8 +2250,11 @@ async fn backfill_trakt_episodes(
     let mut to_mark_eps: Vec<&PlayedEpisode> = Vec::new();
 
     for ep in earlier_episodes {
-        let ep_num = u32::try_from(ep.index).ok();
-        if show_history.is_watched(&ep.provider_ids, Some(season), ep_num) {
+        let Ok(ep_num) = u32::try_from(ep.index) else {
+            continue;
+        };
+        if show_history.is_watched(&ep.provider_ids, Some(season), Some(ep_num))
+        {
             already_watched.push(ep.index);
         } else {
             to_mark_eps.push(ep);
@@ -4225,9 +4238,25 @@ mod tests {
 
         let clean = serde_json::json!({
             "added": { "movies": 0, "episodes": 1 },
-            "not_found": { "movies": [], "shows": [], "episodes": [] }
+            "not_found": {
+                "movies": [],
+                "shows": [],
+                "seasons": [],
+                "episodes": []
+            }
         });
         assert!(!super::has_any_not_found(&clean));
+
+        let seasons_nf = serde_json::json!({
+            "added": { "movies": 0, "episodes": 1 },
+            "not_found": {
+                "movies": [],
+                "shows": [],
+                "seasons": [{ "ids": { "tvdb": 999 } }],
+                "episodes": []
+            }
+        });
+        assert!(super::has_any_not_found(&seasons_nf));
     }
 
     #[tokio::test]
@@ -4392,6 +4421,97 @@ mod tests {
         };
         let entries =
             super::build_backfill_episode_items(&show_ids, 1, &[&ep25]);
+
+        super::add_backfill_history_with_fallback(&api, &entries).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn add_backfill_history_partial_not_found_retries_only_unmatched_episode()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sync/history"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "episodes": [
+                    { "ids": { "tvdb": 12071714 } },
+                    { "ids": { "tvdb": 12083163 } }
+                ]
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(
+                serde_json::json!({
+                    "added": { "movies": 0, "episodes": 1 },
+                    "not_found": {
+                        "movies": [],
+                        "shows": [],
+                        "seasons": [],
+                        "episodes": [{ "ids": { "tvdb": 12083163 } }]
+                    }
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/sync/history"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "movies": [],
+                "episodes": [],
+                "shows": [{
+                    "ids": { "tvdb": 459627 },
+                    "seasons": [{ "number": 1, "episodes": [{ "number": 25 }] }]
+                }]
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(
+                serde_json::json!({
+                    "added": { "movies": 0, "episodes": 1 },
+                    "not_found": {
+                        "movies": [],
+                        "shows": [],
+                        "seasons": [],
+                        "episodes": []
+                    }
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (_state, dir) = test_state();
+        let token_path = dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+        let api = etlp_sync::TraktApi::new(
+            "cid",
+            "csec",
+            "user",
+            &token_path,
+            server.uri(),
+            etlp_sync::SyncProxy::default(),
+        )?;
+
+        let show_ids = etlp_sync::TraktIds {
+            tvdb: Some(459627),
+            ..Default::default()
+        };
+        let mut ep24_ids = std::collections::BTreeMap::new();
+        ep24_ids.insert("Tvdb".to_string(), "12071714".to_string());
+        let ep24 = super::PlayedEpisode {
+            index: 24,
+            provider_ids: ep24_ids,
+            premiere_date: None,
+        };
+        let mut ep25_ids = std::collections::BTreeMap::new();
+        ep25_ids.insert("Tvdb".to_string(), "12083163".to_string());
+        let ep25 = super::PlayedEpisode {
+            index: 25,
+            provider_ids: ep25_ids,
+            premiere_date: None,
+        };
+        let entries =
+            super::build_backfill_episode_items(&show_ids, 1, &[&ep24, &ep25]);
 
         super::add_backfill_history_with_fallback(&api, &entries).await;
         Ok(())
