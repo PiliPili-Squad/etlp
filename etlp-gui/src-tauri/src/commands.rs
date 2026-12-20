@@ -2372,7 +2372,9 @@ fn resolve_stable_update(
         .html_url
         .unwrap_or_else(|| latest_release_page_url_for(GITHUB_REPO));
     let latest = release.tag_name.trim_start_matches(['v', 'V']).to_owned();
-    let has_update = !latest.is_empty() && version_gt(&latest, pkg_ver);
+    let is_running_nightly = build_channel.eq_ignore_ascii_case("nightly");
+    let has_update = !latest.is_empty()
+        && (is_running_nightly || version_gt(&latest, pkg_ver));
     UpdateInfo {
         current,
         latest,
@@ -3911,8 +3913,9 @@ mod tests {
         assert_eq!(info.channel, "stable");
         assert_eq!(info.latest, "0.1.8");
 
-        // Nightly build on Stable channel does not offer a same-version stable
-        // downgrade, and only updates when a strictly newer stable is released.
+        // Nightly build switched to Stable channel offers the latest stable
+        // release even when the numeric version matches (so users can switch
+        // back to Stable at any time).
         let stable_same_version = GithubRelease {
             tag_name: "v0.1.7".to_owned(),
             name: None,
@@ -3925,6 +3928,24 @@ mod tests {
             "nightly",
             "abcdef1",
             stable_same_version,
+        );
+        assert!(info.has_update);
+        assert_eq!(info.channel, "stable");
+        assert_eq!(info.latest, "0.1.7");
+
+        // Stable build on Stable channel with the same version is up to date.
+        let stable_already_current = GithubRelease {
+            tag_name: "v0.1.7".to_owned(),
+            name: None,
+            target_commitish: None,
+            html_url: None,
+            assets: vec![],
+        };
+        let info = resolve_stable_update(
+            "0.1.7",
+            "stable",
+            "abcdef1",
+            stable_already_current,
         );
         assert!(!info.has_update);
         assert_eq!(info.channel, "stable");
