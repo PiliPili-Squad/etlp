@@ -101,6 +101,41 @@ pub fn match_order(input: &str, ini_list: &[String]) -> usize {
     first_match(input, ini_list).map_or(0, |(i, _)| i + 1)
 }
 
+/// 1-based orders of every non-empty token in `ini_list` contained in `input`,
+/// in list order (strictly ascending). Empty when nothing matches.
+#[must_use]
+pub fn match_orders(input: &str, ini_list: &[String]) -> Vec<usize> {
+    ini_list
+        .iter()
+        .enumerate()
+        .filter_map(|(i, tok)| {
+            (!tok.is_empty() && input.contains(tok.as_str())).then_some(i + 1)
+        })
+        .collect()
+}
+
+/// Compare two ascending priority-match sequences (`Ordering::Less` means better).
+///
+/// Compares element-by-element: a smaller 1-based order wins; if two sequences
+/// share the same prefix, the one that continues matching additional lower-priority
+/// rules wins over the shorter one (missing elements behave as `usize::MAX`).
+#[must_use]
+pub fn cmp_priority_orders(a: &[usize], b: &[usize]) -> std::cmp::Ordering {
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let ord = match (a.get(i), b.get(i)) {
+            (Some(x), Some(y)) => x.cmp(y),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
 /// The token immediately after the matched one, but only when the match sits
 /// at an even index (the `get_next=True` path).
 #[must_use]
@@ -206,6 +241,29 @@ mod tests {
         let l = list(&["xx", "yy", "zz"]);
         assert_eq!(match_order("has zz inside", &l), 3);
         assert_eq!(match_order("nothing", &l), 0);
+    }
+
+    #[test]
+    fn match_orders_collects_all_non_empty_hits() {
+        let l = list(&["喵萌", "", "简日", "繁日", "简"]);
+        assert_eq!(match_orders("[繁日]喵萌奶茶屋", &l), vec![1, 4]);
+        assert_eq!(match_orders("[简日]喵萌奶茶屋", &l), vec![1, 3, 5]);
+        assert!(match_orders("other", &l).is_empty());
+    }
+
+    #[test]
+    fn cmp_priority_orders_breaks_ties_and_prefers_additional_hits() {
+        use std::cmp::Ordering;
+
+        // Primary match still dominates.
+        assert_eq!(cmp_priority_orders(&[1], &[2, 3]), Ordering::Less);
+        // Tie on first match -> lower second match wins.
+        assert_eq!(cmp_priority_orders(&[1, 2], &[1, 3]), Ordering::Less);
+        // Tie on first match -> having a secondary match beats none.
+        assert_eq!(cmp_priority_orders(&[1, 2], &[1]), Ordering::Less);
+        assert_eq!(cmp_priority_orders(&[1], &[1, 2]), Ordering::Greater);
+        // Identical match sequences tie equally.
+        assert_eq!(cmp_priority_orders(&[1, 2], &[1, 2]), Ordering::Equal);
     }
 
     #[test]

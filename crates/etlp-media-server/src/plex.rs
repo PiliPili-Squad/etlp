@@ -8,13 +8,14 @@
 
 use std::collections::BTreeMap;
 
-use etlp_config::matching::match_order;
+use etlp_config::matching::cmp_priority_orders;
 use etlp_core::{PlaybackData, Server, Subtitle};
 use serde::Deserialize;
 use thiserror::Error;
 use url::Url;
 
 use crate::parse::ParseError;
+use crate::subtitle::priority_orders_for_key;
 
 /// Plex subtitle stream type.
 const SUBTITLE_STREAM_TYPE: i64 = 3;
@@ -164,14 +165,14 @@ fn pick_subtitle_key(
         .filter_map(|s| {
             let title = s.title.as_deref().unwrap_or("");
             let key = format!("{title},{}", s.display_title).to_lowercase();
-            let order = match_order(&key, priority);
-            if order == 0 {
+            let orders = priority_orders_for_key(&key, priority);
+            if orders.is_empty() {
                 None
             } else {
-                Some((order, s.key.clone()))
+                Some((orders, s.key.clone()))
             }
         })
-        .min_by_key(|(order, _)| *order)
+        .min_by(|(a, _), (b, _)| cmp_priority_orders(a, b))
         .and_then(|(_, key)| key)
 }
 
@@ -430,5 +431,31 @@ mod tests {
         assert_eq!(data.media_path, "D:/Show/S01E01.mkv");
         // Disk mode -> no external subtitle URL.
         assert!(data.sub.external.is_none());
+    }
+
+    #[test]
+    fn pick_subtitle_key_breaks_ties_with_secondary_priority_and_case_insensitively()
+     {
+        let streams = vec![
+            PlexStream {
+                stream_type: SUBTITLE_STREAM_TYPE,
+                selected: false,
+                key: Some("/library/streams/10".to_owned()),
+                title: Some("[繁日]SweetSub".to_owned()),
+                display_title: "Chinese Traditional".to_owned(),
+            },
+            PlexStream {
+                stream_type: SUBTITLE_STREAM_TYPE,
+                selected: false,
+                key: Some("/library/streams/11".to_owned()),
+                title: Some("[简日]SweetSub".to_owned()),
+                display_title: "Chinese Simplified".to_owned(),
+            },
+        ];
+        let prio = vec!["SweetSub".to_owned(), "简".to_owned()];
+        assert_eq!(
+            pick_subtitle_key(&streams, false, &prio).as_deref(),
+            Some("/library/streams/11")
+        );
     }
 }

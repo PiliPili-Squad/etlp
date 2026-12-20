@@ -5,7 +5,7 @@
 //! decide the embedded subtitle index to force (`sub_inner_idx`, mpv `--sid`)
 //! and/or the external subtitle stream to load.
 
-use etlp_config::matching::match_order;
+use etlp_config::matching::cmp_priority_orders;
 use etlp_core::ExternalSubtitle;
 
 use crate::dto::MediaStream;
@@ -21,13 +21,37 @@ pub struct SubtitleSelection {
     pub selected: Option<MediaStream>,
 }
 
-/// Priority order (1-based, 0 = no match) of a subtitle by config rules.
-fn order_of(stream: &MediaStream, priority: &[String]) -> usize {
-    match_order(&stream.priority_key(), priority)
+/// Collect 1-based indices of every non-empty rule in `priority` matching
+/// `lower_key` (case-insensitive against the already-lowercased key).
+pub(crate) fn priority_orders_for_key(
+    lower_key: &str,
+    priority: &[String],
+) -> Vec<usize> {
+    priority
+        .iter()
+        .enumerate()
+        .filter_map(|(i, tok)| {
+            if tok.is_empty() {
+                return None;
+            }
+            let lower_tok = tok.to_lowercase();
+            lower_key.contains(lower_tok.as_str()).then_some(i + 1)
+        })
+        .collect()
+}
+
+/// Priority match sequence (1-based ascending, empty = no match) of a subtitle
+/// by config rules.
+fn orders_of(stream: &MediaStream, priority: &[String]) -> Vec<usize> {
+    priority_orders_for_key(&stream.priority_key(), priority)
 }
 
 /// Pick the global index of the highest-priority stream among `candidates`
 /// (each is `(global_index, stream)`), or `None` if none match a rule.
+///
+/// Ties on the highest-priority matched keyword are broken by comparing
+/// subsequent matched keywords in `priority` order; a track with additional
+/// matches beats one without, and exact ties preserve original stream order.
 fn best_by_priority(
     candidates: &[(usize, &MediaStream)],
     priority: &[String],
@@ -35,10 +59,14 @@ fn best_by_priority(
     candidates
         .iter()
         .filter_map(|(gi, s)| {
-            let order = order_of(s, priority);
-            if order == 0 { None } else { Some((order, *gi)) }
+            let orders = orders_of(s, priority);
+            if orders.is_empty() {
+                None
+            } else {
+                Some((orders, *gi))
+            }
         })
-        .min_by_key(|(order, _)| *order)
+        .min_by(|(a, _), (b, _)| cmp_priority_orders(a, b))
         .map(|(_, gi)| gi)
 }
 
@@ -979,5 +1007,80 @@ mod tests {
         );
         assert_eq!(externals.len(), 1);
         assert!(!externals.first().is_some_and(|s| s.selected));
+    }
+
+    #[test]
+    fn tie_on_fansub_breaks_by_secondary_keyword_order() {
+        let streams = vec![
+            video(),
+            sub(2, true, "[繁日]喵萌奶茶屋", "Chinese Traditional (ASS)"),
+            sub(3, true, "[简日]喵萌奶茶屋", "Chinese Simplified (ASS)"),
+        ];
+        let prio: Vec<String> = ["喵萌", "简日", "繁日", "简"]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        let sel = subtitle_checker(&streams, -1, false, &prio);
+        assert_eq!(sel.sub_index, 3);
+        assert_eq!(
+            sel.selected.as_ref().and_then(|s| s.title.as_deref()),
+            Some("[简日]喵萌奶茶屋")
+        );
+    }
+
+    #[test]
+    fn tie_on_fansub_prefers_track_with_secondary_hit_over_none() {
+        let streams = vec![
+            video(),
+            sub(2, true, "[繁日]喵萌奶茶屋", "Chinese Traditional (ASS)"),
+            sub(3, true, "[简日]喵萌奶茶屋", "Chinese Simplified (ASS)"),
+        ];
+        let prio: Vec<String> =
+            ["喵萌", "简"].into_iter().map(ToOwned::to_owned).collect();
+        let sel = subtitle_checker(&streams, -1, false, &prio);
+        assert_eq!(sel.sub_index, 3);
+    }
+
+    #[test]
+    fn higher_primary_priority_still_beats_secondary_tiebreaker() {
+        let streams = vec![
+            video(),
+            sub(2, true, "[简日]喵萌奶茶屋", "Chinese Simplified (ASS)"),
+            sub(3, true, "[繁日]千夏字幕组", "Chinese Traditional (ASS)"),
+        ];
+        let prio: Vec<String> = ["千夏", "喵萌", "简"]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        let sel = subtitle_checker(&streams, -1, false, &prio);
+        assert_eq!(sel.sub_index, 3);
+    }
+
+    #[test]
+    fn exact_tie_preserves_original_stream_order() {
+        let streams = vec![
+            video(),
+            sub(2, true, "[简日]喵萌奶茶屋 v1", "Chinese Simplified (ASS)"),
+            sub(3, true, "[简日]喵萌奶茶屋 v2", "Chinese Simplified (ASS)"),
+        ];
+        let prio: Vec<String> =
+            ["喵萌", "简"].into_iter().map(ToOwned::to_owned).collect();
+        let sel = subtitle_checker(&streams, -1, false, &prio);
+        assert_eq!(sel.sub_index, 2);
+    }
+
+    #[test]
+    fn priority_matching_is_case_insensitive() {
+        let streams = vec![
+            video(),
+            sub(2, true, "SweetSub [zh-Hant]", "Chinese Traditional (ASS)"),
+            sub(3, true, "SweetSub [zh-Hans]", "Chinese Simplified (ASS)"),
+        ];
+        let prio: Vec<String> = ["SweetSub", "zh-Hans"]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        let sel = subtitle_checker(&streams, -1, false, &prio);
+        assert_eq!(sel.sub_index, 3);
     }
 }

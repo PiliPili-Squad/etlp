@@ -174,7 +174,9 @@ fn sub_via_other_media_version(
     current_source_id: &str,
     priority: &[String],
 ) -> Option<(String, i64, String)> {
-    use etlp_config::matching::match_order;
+    use etlp_config::matching::cmp_priority_orders;
+
+    use crate::subtitle::priority_orders_for_key;
 
     if media_sources.len() <= 1 || priority.is_empty() {
         return None;
@@ -190,10 +192,15 @@ fn sub_via_other_media_version(
                 .iter()
                 .filter(|s| s.is_subtitle())
                 .filter_map(|s| {
-                    let order = match_order(&s.priority_key(), priority);
-                    if order == 0 { None } else { Some((order, s)) }
+                    let orders =
+                        priority_orders_for_key(&s.priority_key(), priority);
+                    if orders.is_empty() {
+                        None
+                    } else {
+                        Some((orders, s))
+                    }
                 })
-                .min_by_key(|(order, _)| *order)?;
+                .min_by(|(a, _), (b, _)| cmp_priority_orders(a, b))?;
             let idx = stream.index?;
             let codec =
                 stream.codec.clone().unwrap_or_else(|| "srt".to_owned());
@@ -1364,5 +1371,43 @@ mod tests {
         assert_eq!(data_explicit.media_source_id, "src-baha");
         assert_eq!(data_explicit.item_id, "468920");
         Ok(())
+    }
+
+    #[test]
+    fn sub_via_other_media_version_breaks_ties_with_secondary_priority() {
+        let sources = vec![
+            crate::dto::MediaSource {
+                id: "cur".to_owned(),
+                media_streams: vec![],
+                ..crate::dto::MediaSource::default()
+            },
+            crate::dto::MediaSource {
+                id: "other".to_owned(),
+                media_streams: vec![
+                    crate::dto::MediaStream {
+                        stream_type: "Subtitle".to_owned(),
+                        index: Some(2),
+                        is_external: true,
+                        title: Some("[繁日]喵萌奶茶屋".to_owned()),
+                        display_title: "Chinese Traditional (ASS)".to_owned(),
+                        codec: Some("ass".to_owned()),
+                        ..crate::dto::MediaStream::default()
+                    },
+                    crate::dto::MediaStream {
+                        stream_type: "Subtitle".to_owned(),
+                        index: Some(3),
+                        is_external: true,
+                        title: Some("[简日]喵萌奶茶屋".to_owned()),
+                        display_title: "Chinese Simplified (ASS)".to_owned(),
+                        codec: Some("ass".to_owned()),
+                        ..crate::dto::MediaStream::default()
+                    },
+                ],
+                ..crate::dto::MediaSource::default()
+            },
+        ];
+        let prio = vec!["喵萌".to_owned(), "简".to_owned()];
+        let picked = sub_via_other_media_version(&sources, "cur", &prio);
+        assert_eq!(picked, Some(("other".to_owned(), 3, "ass".to_owned())));
     }
 }
