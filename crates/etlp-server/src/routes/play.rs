@@ -369,6 +369,47 @@ async fn inject_mpv_m3u8(
     }
 }
 
+/// Wait until mpv has started loading the initial playlist entry
+/// (`playlist-playing-pos >= 0`, falling back to `playlist-pos` on older mpv)
+/// before inserting preceding entries at index 0.
+///
+/// Without this wait, `loadlist <before.m3u8> insert-at 0` can land before mpv
+/// consumes `--playlist-start=0`, shifting the clicked episode to index `N`
+/// while mpv starts playing the newly inserted episode 1 at index `0`.
+async fn wait_mpv_initial_entry_started(
+    client: &etlp_player::MpvClient,
+    timeout: std::time::Duration,
+    poll_interval: std::time::Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut use_playlist_pos_fallback = false;
+    loop {
+        let prop = if use_playlist_pos_fallback {
+            "playlist-pos"
+        } else {
+            "playlist-playing-pos"
+        };
+        match client.command("get_property", &[json!(prop)]).await {
+            Ok(Some(v)) if v.as_i64().is_some_and(|pos| pos >= 0) => {
+                return true;
+            }
+            Ok(_) => {}
+            Err(etlp_player::ClientError::Mpv(_))
+                if !use_playlist_pos_fallback =>
+            {
+                use_playlist_pos_fallback = true;
+                continue;
+            }
+            Err(etlp_player::ClientError::Mpv(_)) => {}
+            Err(_) => return false,
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(poll_interval).await;
+    }
+}
+
 async fn clear_mpv_start_props(
     client: &etlp_player::MpvClient,
     clear_osd_msg: bool,
@@ -378,6 +419,12 @@ async fn clear_mpv_start_props(
         .await;
     let _ = client
         .command("set_property", &[json!("start"), json!("none")])
+        .await;
+    let _ = client
+        .command("set_property", &[json!("options/sub-files"), json!([])])
+        .await;
+    let _ = client
+        .command("set_property", &[json!("sub-files"), json!([])])
         .await;
     if clear_osd_msg {
         let _ = client
@@ -846,19 +893,35 @@ async fn run_player_chain(
         let before_inserted = if win.before.is_empty() {
             true
         } else if new_fmt {
-            let before_path = std::env::temp_dir()
-                .join(format!("etlp_playlist_{session_id}_before.m3u8"));
-            let ok = inject_mpv_m3u8(
+            if wait_mpv_initial_entry_started(
                 &h.client,
-                &before_path,
-                win.before,
-                &[json!("insert-at"), json!(0)],
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_millis(20),
             )
-            .await;
-            if ok {
-                temp_m3u8_paths.push(before_path);
+            .await
+            {
+                let before_path = std::env::temp_dir()
+                    .join(format!("etlp_playlist_{session_id}_before.m3u8"));
+                let ok = inject_mpv_m3u8(
+                    &h.client,
+                    &before_path,
+                    win.before,
+                    &[json!("insert-at"), json!(0)],
+                )
+                .await;
+                if ok {
+                    temp_m3u8_paths.push(before_path);
+                }
+                ok
+            } else {
+                warn!(
+                    session_id,
+                    before_count = win.before.len(),
+                    "mpv initial entry not started before timeout/disconnect; \
+                     skipping preceding playlist insert-at 0"
+                );
+                false
             }
-            ok
         } else {
             debug!(
                 before_count = win.before.len(),
@@ -4012,5 +4075,168 @@ mod tests {
             "http://emby/videos/2/original.mkv",
             false
         ));
+    }
+
+    fn spawn_mock_mpv_client(
+        mut handler: impl FnMut(&[serde_json::Value]) -> serde_json::Value
+        + Send
+        + 'static,
+    ) -> etlp_player::MpvClient {
+        use serde_json::Value;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (r, w) = tokio::io::split(client_io);
+        let client =
+            etlp_player::MpvClient::from_halves(Box::new(r), Box::new(w), None);
+
+        tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(server_io);
+            let mut lines = BufReader::new(sr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                    break;
+                };
+                let id =
+                    req.get("request_id").and_then(Value::as_u64).unwrap_or(0);
+                let cmd = req
+                    .get("command")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let mut reply = handler(cmd);
+                if let Some(obj) = reply.as_object_mut() {
+                    obj.insert("request_id".into(), serde_json::json!(id));
+                }
+                let Ok(mut text) = serde_json::to_string(&reply) else {
+                    break;
+                };
+                text.push('\n');
+                if sw.write_all(text.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        client
+    }
+
+    #[tokio::test]
+    async fn wait_mpv_initial_entry_started_succeeds_after_delayed_start() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let polls_c = Arc::clone(&polls);
+        let client = spawn_mock_mpv_client(move |cmd| {
+            let prop =
+                cmd.get(1).and_then(serde_json::Value::as_str).unwrap_or("");
+            assert_eq!(prop, "playlist-playing-pos");
+            let n = polls_c.fetch_add(1, Ordering::SeqCst);
+            if n < 2 {
+                serde_json::json!({"error": "success", "data": -1})
+            } else {
+                serde_json::json!({"error": "success", "data": 0})
+            }
+        });
+
+        let ready = super::wait_mpv_initial_entry_started(
+            &client,
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_millis(5),
+        )
+        .await;
+        assert!(ready);
+        assert_eq!(polls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn wait_mpv_initial_entry_started_falls_back_to_playlist_pos() {
+        let client = spawn_mock_mpv_client(move |cmd| {
+            let prop =
+                cmd.get(1).and_then(serde_json::Value::as_str).unwrap_or("");
+            if prop == "playlist-playing-pos" {
+                serde_json::json!({"error": "property not found"})
+            } else {
+                assert_eq!(prop, "playlist-pos");
+                serde_json::json!({"error": "success", "data": 0})
+            }
+        });
+
+        let ready = super::wait_mpv_initial_entry_started(
+            &client,
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_millis(5),
+        )
+        .await;
+        assert!(ready);
+    }
+
+    #[tokio::test]
+    async fn wait_mpv_initial_entry_started_returns_false_on_timeout() {
+        let client = spawn_mock_mpv_client(
+            move |_| serde_json::json!({"error": "success", "data": -1}),
+        );
+
+        let ready = super::wait_mpv_initial_entry_started(
+            &client,
+            std::time::Duration::from_millis(30),
+            std::time::Duration::from_millis(5),
+        )
+        .await;
+        assert!(!ready);
+    }
+
+    #[tokio::test]
+    async fn wait_mpv_initial_entry_started_returns_false_on_disconnect() {
+        let (client_io, server_io) = tokio::io::duplex(64);
+        drop(server_io);
+        let (r, w) = tokio::io::split(client_io);
+        let client =
+            etlp_player::MpvClient::from_halves(Box::new(r), Box::new(w), None);
+
+        let ready = super::wait_mpv_initial_entry_started(
+            &client,
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_millis(5),
+        )
+        .await;
+        assert!(!ready);
+    }
+
+    #[tokio::test]
+    async fn clear_mpv_start_props_clears_sub_files_and_start() {
+        use std::sync::Arc;
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(
+            String,
+            serde_json::Value,
+        )>::new()));
+        let seen_c = Arc::clone(&seen);
+        let client = spawn_mock_mpv_client(move |cmd| {
+            if cmd.first().and_then(serde_json::Value::as_str)
+                == Some("set_property")
+                && let (Some(prop), Some(val)) =
+                    (cmd.get(1).and_then(serde_json::Value::as_str), cmd.get(2))
+                && let Ok(mut guard) = seen_c.lock()
+            {
+                guard.push((prop.to_owned(), val.clone()));
+            }
+            serde_json::json!({"error": "success", "data": null})
+        });
+
+        super::clear_mpv_start_props(&client, false).await;
+
+        let props = seen.lock().map(|g| g.clone()).unwrap_or_default();
+        assert!(
+            props
+                .contains(&("options/start".into(), serde_json::json!("none")))
+        );
+        assert!(props.contains(&("start".into(), serde_json::json!("none"))));
+        assert!(
+            props
+                .contains(&("options/sub-files".into(), serde_json::json!([])))
+        );
+        assert!(props.contains(&("sub-files".into(), serde_json::json!([]))));
     }
 }

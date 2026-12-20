@@ -14,7 +14,7 @@ use crate::dto::Item;
 use crate::meta::{emby_title, intro_markers, parse_chapters};
 use crate::parse::apply_title_translate;
 use crate::path_map::translate_path;
-use crate::subtitle::subtitle_checker;
+use crate::subtitle::{build_sub_file, subtitle_checker};
 
 /// Ticks are 100ns; `10^7` per second.
 const TICKS_PER_SEC: i64 = 10_000_000;
@@ -126,15 +126,6 @@ pub struct EpisodeContext<'a> {
     pub maps: &'a TitleIntroMaps,
     /// Pre-parsed character translation table from `dev.media_title_translate`.
     pub title_translate: &'a [(char, char)],
-}
-
-/// The file extension (with dot) of a path, or empty when none.
-fn extension_with_dot(path: &str) -> String {
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    match name.rsplit_once('.') {
-        Some((head, ext)) if !head.is_empty() => format!(".{ext}"),
-        _ => String::new(),
-    }
 }
 
 /// The basename of a path.
@@ -288,15 +279,15 @@ pub fn parse_episode_item(
         ctx.mount_disk_mode,
         ctx.subtitle_priority,
     );
-    let sub_file = selection.selected.as_ref().map(|stream| {
-        let ext = extension_with_dot(stream.path.as_deref().unwrap_or(""));
-        format!(
-            "{}://{}/Videos/{item_id}/{media_source_id}/Subtitles/{}/Stream{ext}",
-            ctx.scheme,
-            ctx.netloc,
-            stream.index.unwrap_or(0),
-        )
-    });
+    let sub_file = build_sub_file(
+        &selection,
+        ctx.scheme,
+        ctx.netloc,
+        &item_id,
+        &media_source_id,
+        ctx.api_key,
+        ctx.extra == "/emby",
+    );
 
     let start_sec = if is_current { base.start_sec } else { 0 };
     let position = if total_sec > 0 {
@@ -647,7 +638,36 @@ mod tests {
             parse_episode_item(&context, &base, &item, 0).expect("entry");
         assert_eq!(
             data.sub.external.as_deref(),
-            Some("https://h:8096/Videos/100/src-100/Subtitles/3/Stream.ass")
+            Some(
+                "https://h:8096/emby/videos/100/src-100/Subtitles/3/0/Stream.ass?api_key=KEY"
+            )
+        );
+    }
+
+    #[test]
+    fn sibling_episode_without_priority_falls_back_to_external_subtitle() {
+        let maps = TitleIntroMaps::default();
+        let context = ctx(&maps);
+        let base = PlaybackData::default();
+        let mut item =
+            ep_with_source("200", 2, "/m/s01e02.mkv", 12_000_000_000);
+        if let Some(source) = item.media_sources.first_mut() {
+            source.media_streams = vec![MediaStream {
+                stream_type: "Subtitle".to_owned(),
+                index: Some(2),
+                is_external: true,
+                codec: Some("ass".to_owned()),
+                display_title: "Chinese (Simplified)".to_owned(),
+                ..MediaStream::default()
+            }];
+        }
+        let data =
+            parse_episode_item(&context, &base, &item, 1).expect("entry");
+        assert_eq!(
+            data.sub.external.as_deref(),
+            Some(
+                "https://h:8096/emby/videos/200/src-200/Subtitles/2/0/Stream.ass?api_key=KEY"
+            )
         );
     }
 

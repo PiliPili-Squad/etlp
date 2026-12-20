@@ -252,21 +252,7 @@ fn fake_name(file_path: &str) -> String {
     no_drive.replace(['/', '\\'], "__")
 }
 
-/// The Jellyfin subtitle path infix (`{uuid}/`) or empty for Emby.
-fn jellyfin_sub_prefix(item_id: &str, is_emby: bool) -> String {
-    if is_emby {
-        return String::new();
-    }
-    let g = |r| item_id.get(r).unwrap_or("");
-    format!(
-        "{}-{}-{}-{}-{}/",
-        g(0..8),
-        g(8..12),
-        g(12..16),
-        g(16..20),
-        item_id.get(20..).unwrap_or(""),
-    )
-}
+use crate::subtitle::{build_sub_file, jellyfin_sub_prefix};
 
 /// The `host[:port]` of a URL, or an empty string when unparseable.
 fn url_netloc(url: &str) -> String {
@@ -673,46 +659,6 @@ pub async fn parse_received_data_emby(
         genres: main_ep.genres.clone(),
         ..PlaybackData::default()
     })
-}
-
-/// Build the external subtitle URL for the selected stream, or `None`.
-///
-/// Mirrors the `sub_delivery_url` logic: a non-`sup` `DeliveryUrl` is used
-/// verbatim, otherwise a `Subtitles/{idx}/0/Stream.{codec}` fallback is built.
-/// When no subtitle is found here, the caller tries `sub_via_other_media_version`.
-fn build_sub_file(
-    selection: &crate::subtitle::SubtitleSelection,
-    scheme: &str,
-    netloc: &str,
-    item_id: &str,
-    media_source_id: &str,
-    api_key: &str,
-    is_emby: bool,
-) -> Option<String> {
-    let stream = selection.selected.as_ref()?;
-    let extra = if is_emby { "/emby" } else { "" };
-    let codec = stream.codec.as_deref().unwrap_or("");
-    let delivery = stream
-        .delivery_url
-        .as_deref()
-        .filter(|url| codec != "sup" && !url.is_empty());
-    let sub_path = match delivery {
-        Some(url) => url.to_owned(),
-        None => {
-            let jf = jellyfin_sub_prefix(item_id, is_emby);
-            let emby_part = if is_emby {
-                format!("/{media_source_id}")
-            } else {
-                String::new()
-            };
-            format!(
-                "{extra}/videos/{jf}{item_id}{emby_part}/Subtitles\
-                 /{}/0/Stream.{codec}?api_key={api_key}",
-                selection.sub_index,
-            )
-        }
-    };
-    Some(format!("{scheme}://{netloc}{sub_path}"))
 }
 
 #[cfg(test)]

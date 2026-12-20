@@ -99,8 +99,18 @@ pub fn subtitle_checker(
     }
 
     // -1 / -3 without disk mode: pick an external subtitle by priority.
+    // For sibling-episode playlist probing (-3) on videos without embedded
+    // subtitles, fall back to the first external subtitle when no priority
+    // rule matches (e.g. default empty `subtitle_priority`).
     if (sub_index == -1 || sub_index == -3) && !mount_disk_mode {
-        if let Some(global) = best_by_priority(&external, priority) {
+        let picked = best_by_priority(&external, priority).or_else(|| {
+            if sub_index == -3 && inner.is_empty() {
+                external.first().map(|(gi, _)| *gi)
+            } else {
+                None
+            }
+        });
+        if let Some(global) = picked {
             if let Some(stream) = streams.get(global) {
                 result.selected = Some(stream.clone());
                 result.sub_index = stream.index.unwrap_or(sub_index);
@@ -111,6 +121,82 @@ pub fn subtitle_checker(
     }
 
     result
+}
+
+/// The Jellyfin subtitle path infix (`{uuid}/`) or empty for Emby.
+pub(crate) fn jellyfin_sub_prefix(item_id: &str, is_emby: bool) -> String {
+    if is_emby {
+        return String::new();
+    }
+    let g = |r| item_id.get(r).unwrap_or("");
+    format!(
+        "{}-{}-{}-{}-{}/",
+        g(0..8),
+        g(8..12),
+        g(12..16),
+        g(16..20),
+        item_id.get(20..).unwrap_or(""),
+    )
+}
+
+/// Extract subtitle extension without leading dot from a file path when
+/// `MediaStream.codec` is omitted by the server.
+fn path_extension(path: &str) -> &str {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    match name.rsplit_once('.') {
+        Some((head, ext)) if !head.is_empty() => ext,
+        _ => "",
+    }
+}
+
+/// Build the external subtitle URL for the selected stream, or `None`.
+///
+/// Mirrors the `sub_delivery_url` logic: a non-`sup` `DeliveryUrl` is used
+/// verbatim, otherwise a `Subtitles/{idx}/0/Stream.{codec}` fallback is built.
+pub(crate) fn build_sub_file(
+    selection: &SubtitleSelection,
+    scheme: &str,
+    netloc: &str,
+    item_id: &str,
+    media_source_id: &str,
+    api_key: &str,
+    is_emby: bool,
+) -> Option<String> {
+    let stream = selection.selected.as_ref()?;
+    let extra = if is_emby { "/emby" } else { "" };
+    let codec = stream
+        .codec
+        .as_deref()
+        .filter(|c| !c.is_empty())
+        .or_else(|| {
+            stream
+                .path
+                .as_deref()
+                .map(path_extension)
+                .filter(|ext| !ext.is_empty())
+        })
+        .unwrap_or("");
+    let delivery = stream
+        .delivery_url
+        .as_deref()
+        .filter(|url| codec != "sup" && !url.is_empty());
+    let sub_path = match delivery {
+        Some(url) => url.to_owned(),
+        None => {
+            let jf = jellyfin_sub_prefix(item_id, is_emby);
+            let emby_part = if is_emby {
+                format!("/{media_source_id}")
+            } else {
+                String::new()
+            };
+            let idx = stream.index.unwrap_or(selection.sub_index);
+            format!(
+                "{extra}/videos/{jf}{item_id}{emby_part}/Subtitles\
+                 /{idx}/0/Stream.{codec}?api_key={api_key}",
+            )
+        }
+    };
+    Some(format!("{scheme}://{netloc}{sub_path}"))
 }
 
 #[cfg(test)]
@@ -201,5 +287,75 @@ mod tests {
         let streams = vec![video(), sub(1, true, "", "Deutsch")];
         let r = subtitle_checker(&streams, -1, false, &priority());
         assert!(r.selected.is_none());
+    }
+
+    #[test]
+    fn sibling_probe_falls_back_to_first_external_when_no_embedded_sub() {
+        let streams = vec![
+            video(),
+            sub(2, true, "", "Chinese (Simplified)"),
+            sub(3, true, "", "Japanese"),
+        ];
+        // Empty priority (default config) still picks the first external sub.
+        let r = subtitle_checker(&streams, -3, false, &[]);
+        assert_eq!(r.selected.as_ref().and_then(|s| s.index), Some(2));
+        assert_eq!(r.sub_index, 2);
+
+        // Disk mode never selects a remote external subtitle.
+        let disk = subtitle_checker(&streams, -3, true, &[]);
+        assert!(disk.selected.is_none());
+    }
+
+    #[test]
+    fn sibling_probe_does_not_force_external_when_embedded_sub_exists() {
+        let streams = vec![
+            video(),
+            sub(1, false, "", "Chinese"),
+            sub(2, true, "", "Deutsch"),
+        ];
+        let r = subtitle_checker(&streams, -3, false, &[]);
+        assert!(r.selected.is_none());
+    }
+
+    #[test]
+    fn build_sub_file_formats_emby_and_jellyfin_urls() {
+        let mut s = sub(2, true, "", "CHS");
+        s.codec = Some("ass".to_owned());
+        let sel = SubtitleSelection {
+            sub_index: 2,
+            sub_inner_idx: 0,
+            selected: Some(s),
+        };
+        assert_eq!(
+            build_sub_file(
+                &sel,
+                "https",
+                "h:8096",
+                "184852",
+                "ms_184852",
+                "TOK",
+                true
+            )
+            .as_deref(),
+            Some(
+                "https://h:8096/emby/videos/184852/ms_184852/Subtitles/2/0/Stream.ass?api_key=TOK"
+            )
+        );
+        let jf_id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            build_sub_file(
+                &sel,
+                "https",
+                "jf.example",
+                jf_id,
+                "ms",
+                "TOK",
+                false
+            )
+            .as_deref(),
+            Some(
+                "https://jf.example/videos/01234567-89ab-cdef-0123-456789abcdef/0123456789abcdef0123456789abcdef/Subtitles/2/0/Stream.ass?api_key=TOK"
+            )
+        );
     }
 }

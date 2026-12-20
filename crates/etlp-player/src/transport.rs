@@ -116,9 +116,10 @@ impl MpvClient {
 
     /// Build a client from pre-split async halves and spawn the reader task.
     ///
-    /// Exposed as `pub(crate)` so unit tests can wire in a
-    /// `tokio::io::duplex()` pair without opening a real socket.
-    pub(crate) fn from_halves(
+    /// Exposed as `#[doc(hidden)] pub` so unit tests across workspace crates
+    /// can wire in a `tokio::io::duplex()` pair without opening a real socket.
+    #[doc(hidden)]
+    pub fn from_halves(
         reader: Box<dyn AsyncRead + Unpin + Send + 'static>,
         writer: Box<dyn AsyncWrite + Unpin + Send + 'static>,
         event_handler: Option<EventHandler>,
