@@ -851,7 +851,6 @@ fn collect_external_subtitles(
             ..ExternalSubtitle::default()
         });
     }
-    list.sort_by_key(|s| !s.selected);
     list
 }
 
@@ -878,18 +877,162 @@ fn build_sub_add_args(sub: &ExternalSubtitle) -> Vec<serde_json::Value> {
     }
 }
 
+/// Live subtitle preference captured when the user switches tracks inside mpv.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LiveSubPref {
+    /// User selected a specific external subtitle track in mpv.
+    External {
+        title: Option<String>,
+        language: Option<String>,
+        file_tag: Option<String>,
+        relative_idx: usize,
+    },
+    /// User switched to an embedded subtitle track in mpv.
+    Embedded,
+    /// User explicitly disabled subtitles (`sid = no / false`) during playback.
+    Disabled,
+}
+
+/// Observation ID used for `observe_property sid` inside `subtitle_injection_loop`.
+const SUBTITLE_SID_OBSERVE_ID: u64 = 701;
+
+/// Pick the best index among matched candidate positions, preferring `anchor_idx`
+/// or the closest position when multiple tracks share the same key.
+fn pick_closest_index(matches: &[usize], anchor_idx: usize) -> Option<usize> {
+    if matches.is_empty() {
+        return None;
+    }
+    matches
+        .iter()
+        .copied()
+        .find(|&idx| idx == anchor_idx)
+        .or_else(|| {
+            matches
+                .iter()
+                .copied()
+                .min_by_key(|&idx| idx.abs_diff(anchor_idx))
+        })
+}
+
+/// Apply the user's live in-mpv subtitle preference (if any) onto the episode's
+/// external subtitle list, updating `selected` flags and sorting `selected` first.
+fn apply_live_sub_pref(
+    list: &mut [ExternalSubtitle],
+    live_pref: Option<&LiveSubPref>,
+    has_embedded_in_mpv: bool,
+) {
+    if let Some(pref) = live_pref {
+        match pref {
+            LiveSubPref::Disabled => {
+                for s in list.iter_mut() {
+                    s.selected = false;
+                }
+            }
+            LiveSubPref::Embedded => {
+                if has_embedded_in_mpv {
+                    for s in list.iter_mut() {
+                        s.selected = false;
+                    }
+                } else if !list.iter().any(|s| s.selected)
+                    && let Some(first) = list.first_mut()
+                {
+                    first.selected = true;
+                }
+            }
+            LiveSubPref::External {
+                title,
+                language,
+                file_tag,
+                relative_idx,
+            } => {
+                let by_tag = file_tag
+                    .as_deref()
+                    .filter(|t| !t.is_empty())
+                    .and_then(|tag| {
+                        let matches: Vec<usize> = list
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, s)| s.file_tag.as_deref() == Some(tag))
+                            .map(|(i, _)| i)
+                            .collect();
+                        pick_closest_index(&matches, *relative_idx)
+                    });
+                let by_title = || {
+                    title.as_deref().filter(|t| !t.is_empty()).and_then(|t| {
+                        let matches: Vec<usize> = list
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, s)| s.title.as_deref() == Some(t))
+                            .map(|(i, _)| i)
+                            .collect();
+                        pick_closest_index(&matches, *relative_idx)
+                    })
+                };
+                // Keep server-computed selection (which already accounts for
+                // `subtitle_priority`) as the fallback when the live fansub is
+                // absent in this episode.
+                let by_server_default = || list.iter().position(|s| s.selected);
+                let by_lang = || {
+                    language.as_deref().filter(|l| !l.is_empty()).and_then(
+                        |lang| {
+                            let matches: Vec<usize> = list
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, s)| {
+                                    s.language.as_deref().is_some_and(|l| {
+                                        l.eq_ignore_ascii_case(lang)
+                                    })
+                                })
+                                .map(|(i, _)| i)
+                                .collect();
+                            pick_closest_index(&matches, *relative_idx)
+                        },
+                    )
+                };
+                let by_idx = || {
+                    if *relative_idx < list.len() {
+                        Some(*relative_idx)
+                    } else if !list.is_empty() {
+                        Some(0)
+                    } else {
+                        None
+                    }
+                };
+
+                let chosen = by_tag
+                    .or_else(by_title)
+                    .or_else(by_server_default)
+                    .or_else(by_lang)
+                    .or_else(by_idx);
+                for (i, s) in list.iter_mut().enumerate() {
+                    s.selected = chosen == Some(i);
+                }
+            }
+        }
+    }
+    list.sort_by_key(|s| !s.selected);
+}
+
+/// Outcome of one subtitle injection attempt.
+enum SubInjectOutcome {
+    /// Successfully inspected a loaded file (may have injected 0+ tracks).
+    Loaded { selected_url: Option<String> },
+    /// Current file is still loading or unmatched; wait for `file-loaded`.
+    Deferred,
+    /// IPC disconnected; terminate the loop.
+    Disconnected,
+}
+
 /// Inspect the currently loaded episode in mpv and add all missing external
 /// subtitles via `sub-add`, sending `selected` tracks first (`select`) and
 /// fallback tracks second (`auto`).
-///
-/// Returns `false` only when the IPC connection is closed and the caller loop
-/// should terminate.
 async fn inject_subtitle_for_current_episode(
     client: &MpvClient,
     playlist: &HashMap<String, PlaybackData>,
     primary: &PlaybackData,
     resolved_urls: &Mutex<HashMap<String, String>>,
-) -> bool {
+    live_pref: Option<&LiveSubPref>,
+) -> SubInjectOutcome {
     use serde_json::json;
 
     let episode = match tokio::time::timeout(
@@ -901,60 +1044,75 @@ async fn inject_subtitle_for_current_episode(
         Ok(ep) => ep,
         Err(_) => {
             warn!("subtitles: timed out resolving current episode");
-            return true;
+            return SubInjectOutcome::Deferred;
         }
     };
 
     let (title, ep) = match episode {
         PollEpisode::Matched { title, ep } => (title, ep),
-        PollEpisode::Disconnected => return false,
-        PollEpisode::Loading | PollEpisode::Unmatched => return true,
+        PollEpisode::Disconnected => return SubInjectOutcome::Disconnected,
+        PollEpisode::Loading | PollEpisode::Unmatched => {
+            return SubInjectOutcome::Deferred;
+        }
     };
 
-    let subs = collect_external_subtitles(&ep.sub);
+    let mut subs = collect_external_subtitles(&ep.sub);
     if subs.is_empty() {
-        return true;
+        return SubInjectOutcome::Loaded { selected_url: None };
     }
 
-    let mut loaded = match tokio::time::timeout(
+    let (mut loaded, has_embedded_in_mpv) = match tokio::time::timeout(
         CHAPTER_IPC_TIMEOUT,
         client.command("get_property", &[json!("track-list")]),
     )
     .await
     {
         Ok(Ok(Some(serde_json::Value::Array(tracks)))) => {
-            loaded_external_sub_urls(&tracks)
+            let embedded = tracks.iter().any(|track| {
+                track.get("type").and_then(serde_json::Value::as_str)
+                    == Some("sub")
+                    && track
+                        .get("external")
+                        .and_then(serde_json::Value::as_bool)
+                        != Some(true)
+            });
+            (loaded_external_sub_urls(&tracks), embedded)
         }
         Ok(Ok(None)) => {
             debug!(
                 episode = %title,
                 "subtitles: track-list property unavailable, deferring"
             );
-            return true;
+            return SubInjectOutcome::Deferred;
         }
         Ok(Ok(Some(_))) => {
             debug!(
                 episode = %title,
                 "subtitles: unexpected non-array track-list, skipping"
             );
-            return true;
+            return SubInjectOutcome::Deferred;
         }
-        Ok(Err(ClientError::Disconnected)) => return false,
+        Ok(Err(ClientError::Disconnected)) => {
+            return SubInjectOutcome::Disconnected;
+        }
         Ok(Err(e)) => {
             warn!(
                 episode = %title,
                 "subtitles: failed to query track-list: {e}"
             );
-            return true;
+            return SubInjectOutcome::Deferred;
         }
         Err(_) => {
             warn!(
                 episode = %title,
                 "subtitles: timed out querying track-list"
             );
-            return true;
+            return SubInjectOutcome::Deferred;
         }
     };
+
+    apply_live_sub_pref(&mut subs, live_pref, has_embedded_in_mpv);
+    let selected_url = subs.iter().find(|s| s.selected).map(|s| s.url.clone());
 
     for sub in &subs {
         if loaded.contains(&sub.url) {
@@ -984,7 +1142,9 @@ async fn inject_subtitle_for_current_episode(
                     "subtitles: loaded external subtitle via sub-add"
                 );
             }
-            Ok(Err(ClientError::Disconnected)) => return false,
+            Ok(Err(ClientError::Disconnected)) => {
+                return SubInjectOutcome::Disconnected;
+            }
             Ok(Err(e)) => {
                 warn!(
                     episode = %title,
@@ -1002,11 +1162,114 @@ async fn inject_subtitle_for_current_episode(
         }
     }
 
+    SubInjectOutcome::Loaded { selected_url }
+}
+
+/// Update `live_pref` when mpv pushes a `property-change` event for `sid`
+/// while a file is actively loaded.
+///
+/// Returns `false` when the IPC connection is closed.
+async fn handle_live_sid_change(
+    client: &MpvClient,
+    playlist: &HashMap<String, PlaybackData>,
+    primary: &PlaybackData,
+    resolved_urls: &Mutex<HashMap<String, String>>,
+    sid_data: Option<&serde_json::Value>,
+    live_pref: &mut Option<LiveSubPref>,
+    last_injected_url: &mut Option<String>,
+) -> bool {
+    use serde_json::json;
+
+    let Some(data) = sid_data else {
+        return true;
+    };
+    if data.as_bool() == Some(false) || data.as_str() == Some("no") {
+        *last_injected_url = None;
+        *live_pref = Some(LiveSubPref::Disabled);
+        debug!("subtitles: captured live preference: disabled");
+        return true;
+    }
+    let Some(sid_num) = data.as_i64().filter(|&n| n > 0) else {
+        return true;
+    };
+
+    let tracks = match tokio::time::timeout(
+        CHAPTER_IPC_TIMEOUT,
+        client.command("get_property", &[json!("track-list")]),
+    )
+    .await
+    {
+        Ok(Ok(Some(serde_json::Value::Array(tracks)))) => tracks,
+        Ok(Err(ClientError::Disconnected)) => return false,
+        _ => return true,
+    };
+
+    let Some(track) = tracks.iter().find(|t| {
+        t.get("type").and_then(serde_json::Value::as_str) == Some("sub")
+            && t.get("id").and_then(serde_json::Value::as_i64) == Some(sid_num)
+    }) else {
+        return true;
+    };
+
+    if track.get("external").and_then(serde_json::Value::as_bool) != Some(true)
+    {
+        *last_injected_url = None;
+        *live_pref = Some(LiveSubPref::Embedded);
+        debug!(
+            sid = sid_num,
+            "subtitles: captured live preference: embedded"
+        );
+        return true;
+    }
+
+    let Some(ext_url) = track
+        .get("external-filename")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return true;
+    };
+
+    // Ignore the echo produced by our own `sub-add ... select` injection.
+    if last_injected_url.as_deref() == Some(ext_url) {
+        return true;
+    }
+
+    let ep = match tokio::time::timeout(
+        CHAPTER_IPC_TIMEOUT,
+        query_current_episode(client, playlist, Some(primary), resolved_urls),
+    )
+    .await
+    {
+        Ok(PollEpisode::Matched { ep, .. }) => ep,
+        Ok(PollEpisode::Disconnected) => return false,
+        _ => return true,
+    };
+
+    let subs = collect_external_subtitles(&ep.sub);
+    if let Some((idx, matched)) =
+        subs.iter().enumerate().find(|(_, s)| s.url == ext_url)
+    {
+        *last_injected_url = None;
+        *live_pref = Some(LiveSubPref::External {
+            title: matched.title.clone(),
+            language: matched.language.clone(),
+            file_tag: matched.file_tag.clone(),
+            relative_idx: idx,
+        });
+        debug!(
+            sub_title = ?matched.title,
+            relative_idx = idx,
+            "subtitles: captured live preference: external"
+        );
+    }
+
     true
 }
 
-/// Listen for mpv `file-loaded` events and attach each episode's external
-/// subtitles via IPC `sub-add`, skipping duplicates already in `track-list`.
+/// Listen for mpv `file-loaded` and `sid` property-change events: attach each
+/// episode's external subtitles via IPC `sub-add`, skipping duplicates already
+/// in `track-list`, and follow the user's live in-mpv subtitle switches on
+/// subsequent episodes.
 pub async fn subtitle_injection_loop(
     client: MpvClient,
     mut events: broadcast::Receiver<Event>,
@@ -1014,52 +1277,123 @@ pub async fn subtitle_injection_loop(
     primary: PlaybackData,
     resolved_urls: Arc<Mutex<HashMap<String, String>>>,
 ) {
+    use serde_json::json;
+
     let has_any_external = primary.sub.has_external()
         || playlist.values().any(|ep| ep.sub.has_external());
     if !has_any_external {
         return;
     }
 
-    if !inject_subtitle_for_current_episode(
+    let mut live_pref: Option<LiveSubPref> = None;
+    let mut last_injected_url: Option<String> = None;
+    let mut in_loaded_file = false;
+
+    match inject_subtitle_for_current_episode(
         &client,
         &playlist,
         &primary,
         &resolved_urls,
+        live_pref.as_ref(),
     )
     .await
     {
-        return;
+        SubInjectOutcome::Loaded { selected_url } => {
+            last_injected_url = selected_url;
+            in_loaded_file = true;
+        }
+        SubInjectOutcome::Deferred => {}
+        SubInjectOutcome::Disconnected => return,
     }
+
+    // Observe `sid` after initial injection so manual track switches inside mpv
+    // carry over to the next episode. mpv immediately pushes an initial
+    // `property-change` snapshot upon `observe_property`; skip that first
+    // snapshot so an unloaded/default `sid` is never mistaken for a user action.
+    let mut skip_initial_sid_snapshot = tokio::time::timeout(
+        CHAPTER_IPC_TIMEOUT,
+        client.command(
+            "observe_property",
+            &[json!(SUBTITLE_SID_OBSERVE_ID), json!("sid")],
+        ),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok());
 
     loop {
         match events.recv().await {
-            Ok(ev) => {
-                if ev.event == "file-loaded"
-                    && !inject_subtitle_for_current_episode(
-                        &client,
-                        &playlist,
-                        &primary,
-                        &resolved_urls,
-                    )
-                    .await
-                {
-                    break;
+            Ok(ev) => match ev.event.as_str() {
+                "start-file" | "end-file" => {
+                    in_loaded_file = false;
                 }
-            }
+                "file-loaded" => match inject_subtitle_for_current_episode(
+                    &client,
+                    &playlist,
+                    &primary,
+                    &resolved_urls,
+                    live_pref.as_ref(),
+                )
+                .await
+                {
+                    SubInjectOutcome::Loaded { selected_url } => {
+                        last_injected_url = selected_url;
+                        in_loaded_file = true;
+                    }
+                    SubInjectOutcome::Deferred => {
+                        in_loaded_file = false;
+                    }
+                    SubInjectOutcome::Disconnected => break,
+                },
+                "property-change"
+                    if ev
+                        .payload
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("sid") =>
+                {
+                    if skip_initial_sid_snapshot {
+                        skip_initial_sid_snapshot = false;
+                        continue;
+                    }
+                    if in_loaded_file
+                        && !handle_live_sid_change(
+                            &client,
+                            &playlist,
+                            &primary,
+                            &resolved_urls,
+                            ev.payload.get("data"),
+                            &mut live_pref,
+                            &mut last_injected_url,
+                        )
+                        .await
+                    {
+                        break;
+                    }
+                }
+                _ => {}
+            },
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                 debug!(
                     skipped,
                     "subtitles: event stream lagged; re-checking current episode"
                 );
-                if !inject_subtitle_for_current_episode(
+                match inject_subtitle_for_current_episode(
                     &client,
                     &playlist,
                     &primary,
                     &resolved_urls,
+                    live_pref.as_ref(),
                 )
                 .await
                 {
-                    break;
+                    SubInjectOutcome::Loaded { selected_url } => {
+                        last_injected_url = selected_url;
+                        in_loaded_file = true;
+                    }
+                    SubInjectOutcome::Deferred => {
+                        in_loaded_file = false;
+                    }
+                    SubInjectOutcome::Disconnected => break,
                 }
             }
             Err(broadcast::error::RecvError::Closed) => break,
@@ -3804,5 +4138,254 @@ mod tests {
                 ],
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn subtitle_injection_loop_follows_live_mpv_sid_switch_across_episodes()
+     {
+        use etlp_core::ExternalSubtitle;
+        use serde_json::json;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let (cr, cw) = tokio::io::split(client_io);
+        let client = MpvClient::from_halves(Box::new(cr), Box::new(cw), None);
+        let events = client.subscribe_events();
+
+        let ep1_miao =
+            "https://h/emby/videos/1/ms1/Subtitles/2/0/Stream.ass?api_key=K";
+        let ep1_bili =
+            "https://h/emby/videos/1/ms1/Subtitles/3/0/Stream.ass?api_key=K";
+        let ep2_miao =
+            "https://h/emby/videos/2/ms2/Subtitles/2/0/Stream.ass?api_key=K";
+        let ep2_bili =
+            "https://h/emby/videos/2/ms2/Subtitles/3/0/Stream.ass?api_key=K";
+        let ep3_miao =
+            "https://h/emby/videos/3/ms3/Subtitles/2/0/Stream.ass?api_key=K";
+
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub.external = Some(ep1_miao.to_owned());
+        ep1.sub.externals = vec![
+            ExternalSubtitle {
+                url: ep1_miao.to_owned(),
+                title: Some("[简日]喵萌奶茶屋".into()),
+                language: Some("zh-CN".into()),
+                file_tag: Some("[简日]喵萌奶茶屋.chs".into()),
+                selected: true,
+            },
+            ExternalSubtitle {
+                url: ep1_bili.to_owned(),
+                title: Some("[简日]bilibili手抄".into()),
+                language: Some("zh-CN".into()),
+                file_tag: Some("[简日]bilibili手抄.chs".into()),
+                selected: false,
+            },
+        ];
+
+        let mut ep2 = dummy_data("Show S1:E2", 0);
+        ep2.sub.external = Some(ep2_miao.to_owned());
+        ep2.sub.externals = vec![
+            ExternalSubtitle {
+                url: ep2_miao.to_owned(),
+                title: Some("[简日]喵萌奶茶屋".into()),
+                language: Some("zh-CN".into()),
+                file_tag: Some("[简日]喵萌奶茶屋.chs".into()),
+                selected: true,
+            },
+            ExternalSubtitle {
+                url: ep2_bili.to_owned(),
+                title: Some("[简日]bilibili手抄".into()),
+                language: Some("zh-CN".into()),
+                file_tag: Some("[简日]bilibili手抄.chs".into()),
+                selected: false,
+            },
+        ];
+
+        let mut ep3 = dummy_data("Show S1:E3", 0);
+        ep3.sub.external = Some(ep3_miao.to_owned());
+        ep3.sub.externals = vec![ExternalSubtitle {
+            url: ep3_miao.to_owned(),
+            title: Some("[简日]喵萌奶茶屋".into()),
+            language: Some("zh-CN".into()),
+            file_tag: Some("[简日]喵萌奶茶屋.chs".into()),
+            selected: true,
+        }];
+
+        let mut playlist = HashMap::new();
+        playlist.insert(ep1.media_title.clone(), ep1.clone());
+        playlist.insert(ep2.media_title.clone(), ep2.clone());
+        playlist.insert(ep3.media_title.clone(), ep3.clone());
+        let resolved_urls = Arc::new(Mutex::new(HashMap::new()));
+
+        let recorded: Arc<Mutex<Vec<Vec<serde_json::Value>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let recorded_c = Arc::clone(&recorded);
+        let stage = Arc::new(AtomicUsize::new(0));
+        let stage_c = Arc::clone(&stage);
+
+        let server_task = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(server_io);
+            let mut reader = BufReader::new(sr);
+            let mut line = String::new();
+            let mut ep1_adds = 0usize;
+            let mut ep2_adds = 0usize;
+            let mut sent_user_switch = false;
+            let mut sent_ep2_loaded = false;
+            let mut sent_ep3_loaded = false;
+
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let req: serde_json::Value =
+                    serde_json::from_str(line.trim()).unwrap_or_default();
+                line.clear();
+                let id =
+                    req.get("request_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let cmd = req
+                    .get("command")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let prop = cmd.get(1).and_then(|v| v.as_str()).unwrap_or("");
+                let cur_stage = stage_c.load(Ordering::Relaxed);
+
+                let data = match (verb, prop, cur_stage) {
+                    ("observe_property", _, _) => serde_json::Value::Null,
+                    // Stage 0: EP1 initial load (miao select, bili auto).
+                    ("get_property", "playlist-pos", 0) => json!(0),
+                    ("get_property", "playlist/0/title", 0) => {
+                        json!("Show S1:E1")
+                    }
+                    ("get_property", "track-list", 0) => json!([]),
+                    ("sub-add", _, 0) => {
+                        if let Ok(mut g) = recorded_c.lock() {
+                            g.push(cmd.clone());
+                        }
+                        ep1_adds += 1;
+                        if ep1_adds == 2 {
+                            stage_c.store(1, Ordering::Relaxed);
+                        }
+                        serde_json::Value::Null
+                    }
+                    // Stage 1: User switches to sid=2 (ep1_bili) inside mpv.
+                    ("get_property", "track-list", 1) => json!([
+                        {"type": "sub", "id": 1, "external": true, "external-filename": ep1_miao},
+                        {"type": "sub", "id": 2, "external": true, "external-filename": ep1_bili},
+                    ]),
+                    ("get_property", "playlist-pos", 1) => json!(0),
+                    ("get_property", "playlist/0/title", 1) => {
+                        stage_c.store(2, Ordering::Relaxed);
+                        json!("Show S1:E1")
+                    }
+                    // Stage 2: EP2 loads -> should select ep2_bili first!
+                    ("get_property", "playlist-pos", 2) => json!(1),
+                    ("get_property", "playlist/1/title", 2) => {
+                        json!("Show S1:E2")
+                    }
+                    ("get_property", "track-list", 2) => json!([]),
+                    ("sub-add", _, 2) => {
+                        if let Ok(mut g) = recorded_c.lock() {
+                            g.push(cmd.clone());
+                        }
+                        ep2_adds += 1;
+                        if ep2_adds == 2 {
+                            stage_c.store(3, Ordering::Relaxed);
+                        }
+                        serde_json::Value::Null
+                    }
+                    // Stage 3: User switches to embedded track (sid=1, external=false).
+                    ("get_property", "track-list", 3) => {
+                        stage_c.store(4, Ordering::Relaxed);
+                        json!([
+                            {"type": "sub", "id": 1, "external": false},
+                        ])
+                    }
+                    // Stage 4: EP3 has embedded track -> external added as `auto`, not `select`.
+                    ("get_property", "playlist-pos", 4) => json!(2),
+                    ("get_property", "playlist/2/title", 4) => {
+                        json!("Show S1:E3")
+                    }
+                    ("get_property", "track-list", 4) => json!([
+                        {"type": "sub", "id": 1, "external": false},
+                    ]),
+                    ("sub-add", _, 4) => {
+                        if let Ok(mut g) = recorded_c.lock() {
+                            g.push(cmd.clone());
+                        }
+                        stage_c.store(5, Ordering::Relaxed);
+                        serde_json::Value::Null
+                    }
+                    _ => serde_json::Value::Null,
+                };
+
+                let resp = format!(
+                    "{}\n",
+                    json!({ "request_id": id, "error": "success", "data": data })
+                );
+                if sw.write_all(resp.as_bytes()).await.is_err() {
+                    break;
+                }
+
+                let next = stage_c.load(Ordering::Relaxed);
+                if verb == "observe_property" && !sent_user_switch {
+                    sent_user_switch = true;
+                    // Real mpv pushes an initial `sid` snapshot immediately upon
+                    // `observe_property` (must be ignored), followed here by the
+                    // user's manual switch to sid=2 (bili).
+                    let ev = concat!(
+                        "{\"event\":\"property-change\",\"id\":701,\"name\":\"sid\",\"data\":false}\n",
+                        "{\"event\":\"property-change\",\"id\":701,\"name\":\"sid\",\"data\":2}\n"
+                    );
+                    if sw.write_all(ev.as_bytes()).await.is_err() {
+                        break;
+                    }
+                } else if next == 2 && !sent_ep2_loaded {
+                    sent_ep2_loaded = true;
+                    // Simulate playlist transition: end-file + transient sid=false (must be ignored!) + file-loaded.
+                    let ev = concat!(
+                        "{\"event\":\"end-file\"}\n",
+                        "{\"event\":\"property-change\",\"id\":701,\"name\":\"sid\",\"data\":false}\n",
+                        "{\"event\":\"file-loaded\"}\n"
+                    );
+                    if sw.write_all(ev.as_bytes()).await.is_err() {
+                        break;
+                    }
+                } else if next == 3 && !sent_ep3_loaded {
+                    // User switches to embedded track (sid=1) on EP2.
+                    let ev = "{\"event\":\"property-change\",\"id\":701,\"name\":\"sid\",\"data\":1}\n";
+                    if sw.write_all(ev.as_bytes()).await.is_err() {
+                        break;
+                    }
+                } else if next == 4 && !sent_ep3_loaded {
+                    sent_ep3_loaded = true;
+                    let ev = "{\"event\":\"end-file\"}\n{\"event\":\"file-loaded\"}\n";
+                    if sw.write_all(ev.as_bytes()).await.is_err() {
+                        break;
+                    }
+                } else if next == 5 {
+                    break;
+                }
+            }
+        });
+
+        subtitle_injection_loop(client, events, playlist, ep1, resolved_urls)
+            .await;
+        let _ = server_task.await;
+
+        let cmds = recorded.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(cmds.len(), 5);
+        // EP1: miao select, bili auto.
+        assert_eq!(cmds.first().and_then(|c| c.get(1)), Some(&json!(ep1_miao)));
+        assert_eq!(cmds.first().and_then(|c| c.get(2)), Some(&json!("select")));
+        assert_eq!(cmds.get(1).and_then(|c| c.get(1)), Some(&json!(ep1_bili)));
+        assert_eq!(cmds.get(1).and_then(|c| c.get(2)), Some(&json!("auto")));
+        // EP2: followed user's live switch -> bili select, miao auto.
+        assert_eq!(cmds.get(2).and_then(|c| c.get(1)), Some(&json!(ep2_bili)));
+        assert_eq!(cmds.get(2).and_then(|c| c.get(2)), Some(&json!("select")));
+        assert_eq!(cmds.get(3).and_then(|c| c.get(1)), Some(&json!(ep2_miao)));
+        assert_eq!(cmds.get(3).and_then(|c| c.get(2)), Some(&json!("auto")));
+        // EP3: followed user's live switch to embedded -> external mounted as auto.
+        assert_eq!(cmds.get(4).and_then(|c| c.get(1)), Some(&json!(ep3_miao)));
+        assert_eq!(cmds.get(4).and_then(|c| c.get(2)), Some(&json!("auto")));
     }
 }
