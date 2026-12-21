@@ -199,7 +199,7 @@ jobs:
             fi
             cp "${matches[0]}" "dist/nightly/${nightly_name}"
             if ! is_stale; then
-              gh release upload nightly "dist/nightly/${nightly_name}#nightly-${SHORT_SHA}" --clobber --repo "${GITHUB_REPOSITORY}"
+              gh release upload nightly "dist/nightly/${nightly_name}#${nightly_name} (${SHORT_SHA})" --clobber --repo "${GITHUB_REPOSITORY}"
             fi
           }
 
@@ -235,7 +235,7 @@ jobs:
               exit 0
             fi
           fi
-          gh release upload nightly "dist/nightly/${{ matrix.nightly_name }}#nightly-${SHORT_SHA}" --clobber --repo "${GITHUB_REPOSITORY}"
+          gh release upload nightly "dist/nightly/${{ matrix.nightly_name }}#${{ matrix.nightly_name }} (${SHORT_SHA})" --clobber --repo "${GITHUB_REPOSITORY}"
 
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}

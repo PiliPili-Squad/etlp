@@ -369,6 +369,7 @@ pub struct ConfigDto {
     pub mix_log: bool,
     pub disable_progress_report: bool,
     pub completion_percent: u32,
+    pub resume_rewind_sec: u32,
     pub chapters_priority: String,
     // [playlist]
     pub item_limit: u32,
@@ -434,6 +435,7 @@ impl From<&Config> for ConfigDto {
             mix_log: c.dev.mix_log,
             disable_progress_report: c.dev.disable_progress_report,
             completion_percent: c.dev.completion_percent,
+            resume_rewind_sec: c.dev.resume_rewind_sec,
             chapters_priority: match c.dev.chapters_priority {
                 etlp_config::ChaptersPriority::Fallback => {
                     "fallback".to_string()
@@ -2365,6 +2367,15 @@ fn current_version_label(
 
 fn extract_sha_from_label(label: &str) -> Option<String> {
     let trimmed = label.trim();
+    for segment in trimmed.split('(').skip(1) {
+        if let Some(candidate) = segment.split(')').next() {
+            let candidate = candidate.trim();
+            if is_hex_sha(candidate) {
+                return Some(short_sha(candidate));
+            }
+        }
+    }
+
     let lower = trimmed.to_ascii_lowercase();
     let candidate = lower
         .strip_prefix("nightly-")
@@ -4136,14 +4147,18 @@ mod tests {
         assert_eq!(info.channel, "nightly");
         assert_eq!(info.latest, "nightly-1111111");
 
-        // Once the current platform's asset label updates to `nightly-2222222`,
-        // the client detects the update.
+        // Once the current platform's asset label updates to include the new
+        // commit SHA (e.g. `<filename> (2222222)`), the client detects the
+        // update.
         let nightly_updated = GithubRelease {
             tag_name: "nightly".to_owned(),
             name: Some("Nightly (2222222)".to_owned()),
             target_commitish: Some("2222222".to_owned()),
             html_url: Some("https://nightly/release".to_owned()),
-            assets: current_platform_asset("nightly", Some("nightly-2222222")),
+            assets: current_platform_asset(
+                "nightly",
+                Some("Genshin-portable-x64-nightly.zip (2222222)"),
+            ),
         };
         let info = resolve_nightly_update(
             "0.1.7",
