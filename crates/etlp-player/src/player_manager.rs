@@ -117,6 +117,18 @@ async fn mpv_stop_sec(handle: &MpvHandle) -> Option<i64> {
 
 // ── PlayerManager ─────────────────────────────────────────────────────────────
 
+/// Tracks whether the realtime feedback loop currently has an open
+/// `Sessions/Playing` session on the media server, and whether
+/// `write_progress` has already finalized the player exit.
+#[derive(Debug, Default)]
+struct RealtimeSessionState {
+    /// `(episode_key, episode)` with an active `Sessions/Playing` session.
+    open_episode: Option<(String, PlaybackData)>,
+    /// Set once `write_progress` settles the final session state so an
+    /// in-flight `Start` cannot leave a dangling session behind.
+    finalized: bool,
+}
+
 /// Orchestrates a running player: collects stop times and writes progress back.
 pub struct PlayerManager {
     /// The running player handle.
@@ -162,6 +174,10 @@ pub struct PlayerManager {
     /// the initial `Sessions/Playing` (Start) event. `write_progress` reads
     /// this to avoid sending a redundant Start when the loop already ran.
     realtime_started: Arc<AtomicBool>,
+    /// Tracks the currently open realtime `Sessions/Playing` episode so
+    /// `write_progress` can always close it with `Sessions/Playing/Stopped`
+    /// even when progress updates are skipped (e.g. quick exit `< 20s`).
+    realtime_session: Arc<Mutex<RealtimeSessionState>>,
     /// When `true`, skip realtime progress reports and `update_progress`; only
     /// call `mark_as_played` after the completion threshold is reached.
     pub disable_progress_report: bool,
@@ -191,6 +207,9 @@ impl PlayerManager {
             active_episode: Arc::new(Mutex::new(initial_active)),
             resolved_urls: Arc::new(Mutex::new(initial_resolved)),
             realtime_started: Arc::new(AtomicBool::new(false)),
+            realtime_session: Arc::new(Mutex::new(
+                RealtimeSessionState::default(),
+            )),
             disable_progress_report: false,
             chapters_priority: ChaptersPriority::Fallback,
         }
@@ -309,6 +328,9 @@ impl PlayerManager {
     /// Write stop progress back to the originating media server for all
     /// episodes whose stop time was collected.
     pub async fn write_progress(&self, http: &HttpClient) {
+        let mut stopped_keys: HashSet<String> = HashSet::new();
+        let mut stopped_items: HashSet<(String, String)> = HashSet::new();
+
         for (key, &stop_sec) in &self.stop_times {
             let ep = match self.playlist.get(key) {
                 Some(ep) => ep,
@@ -397,6 +419,11 @@ impl PlayerManager {
                     }
                 } else {
                     // Below the completion threshold: report final position.
+                    stopped_keys.insert(key.clone());
+                    stopped_items.insert((
+                        ep.item_id.clone(),
+                        ep.play_session_id.clone(),
+                    ));
                     match update_progress(http, ep, stop_sec, false).await {
                         Ok(()) => info!(
                             "progress written (dpr): {:?} @ {stop_sec}s",
@@ -412,6 +439,9 @@ impl PlayerManager {
             }
 
             let update_success = self.realtime_started.load(Ordering::Acquire);
+            stopped_keys.insert(key.clone());
+            stopped_items
+                .insert((ep.item_id.clone(), ep.play_session_id.clone()));
             match update_progress(http, ep, stop_sec, update_success).await {
                 Ok(()) => {
                     info!("progress written: {:?} @ {stop_sec}s", ep.basename)
@@ -430,6 +460,47 @@ impl PlayerManager {
                     Err(e) => warn!(
                         "mark_as_played failed for {:?}: {e}",
                         ep.basename
+                    ),
+                }
+            }
+        }
+
+        // If the realtime loop opened a `Sessions/Playing` session on Emby/Jellyfin
+        // and no `Stopped` was sent for it above (e.g. quick exit `< 20s` or
+        // missing `stop_times`), close it at `start_sec` so the server does not
+        // leave a dangling session that auto-times out (~59s) and corrupts the
+        // user's resume point.
+        let dangling = {
+            let mut state = match self.realtime_session.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            state.finalized = true;
+            state.open_episode.take()
+        };
+        if let Some((open_key, open_ep)) = dangling {
+            let already_stopped = stopped_keys.contains(&open_key)
+                || stopped_items.contains(&(
+                    open_ep.item_id.clone(),
+                    open_ep.play_session_id.clone(),
+                ));
+            if !already_stopped {
+                let close_sec = open_ep.start_sec.max(0);
+                match realtime_progress(
+                    http,
+                    &open_ep,
+                    close_sec,
+                    PlaybackEvent::End,
+                )
+                .await
+                {
+                    Ok(()) => info!(
+                        "closed open realtime session without updating progress: {:?} @ {close_sec}s",
+                        open_ep.basename
+                    ),
+                    Err(e) => warn!(
+                        "failed to close open realtime session for {:?}: {e}",
+                        open_ep.basename
                     ),
                 }
             }
@@ -545,6 +616,7 @@ impl PlayerManager {
                 ordered_playlist.clone(),
                 cancel_tx,
                 realtime_started,
+                self.realtime_session.clone(),
                 self.playlist_stops.clone(),
                 self.completed_episodes.clone(),
                 resolved_urls.clone(),
@@ -2021,6 +2093,7 @@ async fn finish_realtime_episode(
     cancel_tx: Option<&UnboundedSender<String>>,
     stops: &Mutex<HashMap<String, i64>>,
     completed_eps: &Mutex<HashMap<String, i64>>,
+    realtime_session: &Mutex<RealtimeSessionState>,
 ) {
     if let Some(tx) = cancel_tx {
         let id = dl_task_id(prev_ep).to_owned();
@@ -2046,6 +2119,13 @@ async fn finish_realtime_episode(
     }
     let _ = realtime_progress(http, prev_ep, final_req_sec, PlaybackEvent::End)
         .await;
+    {
+        let mut state = match realtime_session.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        state.open_episode = None;
+    }
     if prev_ep.is_complete_at(final_req_sec) {
         let _ = mark_as_played(http, prev_ep).await;
     }
@@ -2071,6 +2151,7 @@ pub async fn realtime_playing_feedback_loop(
         ordered_playlist,
         cancel_tx,
         realtime_started,
+        Arc::new(Mutex::new(RealtimeSessionState::default())),
         stops,
         completed_eps,
         Arc::new(Mutex::new(HashMap::new())),
@@ -2088,6 +2169,7 @@ async fn realtime_playing_feedback_loop_inner(
     _ordered_playlist: Vec<PlaybackData>,
     cancel_tx: Option<UnboundedSender<String>>,
     realtime_started: Arc<AtomicBool>,
+    realtime_session: Arc<Mutex<RealtimeSessionState>>,
     stops: Arc<Mutex<HashMap<String, i64>>>,
     completed_eps: Arc<Mutex<HashMap<String, i64>>>,
     resolved_urls: Arc<Mutex<HashMap<String, String>>>,
@@ -2131,6 +2213,7 @@ async fn realtime_playing_feedback_loop_inner(
                         cancel_tx.as_ref(),
                         &stops,
                         &completed_eps,
+                        &realtime_session,
                     )
                     .await;
                     last_key = None;
@@ -2176,14 +2259,47 @@ async fn realtime_playing_feedback_loop_inner(
                     cancel_tx.as_ref(),
                     &stops,
                     &completed_eps,
+                    &realtime_session,
                 )
                 .await;
             }
+            let already_finalized = match realtime_session.lock() {
+                Ok(g) => g.finalized,
+                Err(p) => p.into_inner().finalized,
+            };
+            if already_finalized {
+                break;
+            }
             let start_pos = pos_sec_opt.unwrap_or(0);
-            let _ =
-                realtime_progress(&http, ep, start_pos, PlaybackEvent::Start)
+            if realtime_progress(&http, ep, start_pos, PlaybackEvent::Start)
+                .await
+                .is_ok()
+            {
+                let finalized_during_start = {
+                    let mut state = match realtime_session.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    if state.finalized {
+                        true
+                    } else {
+                        state.open_episode = Some((title.clone(), ep.clone()));
+                        false
+                    }
+                };
+                if finalized_during_start {
+                    let close_sec = ep.start_sec.max(0);
+                    let _ = realtime_progress(
+                        &http,
+                        ep,
+                        close_sec,
+                        PlaybackEvent::End,
+                    )
                     .await;
-            realtime_started.store(true, Ordering::Release);
+                    break;
+                }
+                realtime_started.store(true, Ordering::Release);
+            }
             last_key = Some(title.clone());
             last_ep = Some(ep.clone());
             req_sec = start_pos;
@@ -2890,13 +3006,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_progress_skips_failed_or_short_delta()
+    async fn write_progress_skips_failed_or_short_delta_without_realtime()
     -> Result<(), Box<dyn std::error::Error>> {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let mock_server = MockServer::start().await;
-        // Should NOT receive any Stopped call
+        // Should NOT receive any Playing or Stopped call when no realtime session was opened
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&mock_server)
+            .await;
         Mock::given(method("POST"))
             .and(path("/emby/Sessions/Playing/Stopped"))
             .respond_with(ResponseTemplate::new(204))
@@ -2910,9 +3032,112 @@ mod tests {
         data.start_sec = 100;
 
         let mut mgr = PlayerManager::new(PlayerHandle::Stub, data);
-        // delta is 5s (< 20s) and realtime_started is true
-        mgr.realtime_started.store(true, Ordering::Release);
+        // delta is 5s (< 20s) and no realtime session was opened
         mgr.stop_times.insert("EP1".into(), 105);
+
+        let http = HttpClient::new()?;
+        mgr.write_progress(&http).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn write_progress_closes_open_realtime_session_on_short_delta()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Case 1: started from 0s and closed after 1s (Issue #17)
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing/Stopped"))
+            .and(body_partial_json(serde_json::json!({
+                "ItemId": "item-EP1",
+                "PositionTicks": 0,
+                "EventName": "stopped",
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let host = mock_server.uri().trim_start_matches("http://").to_owned();
+        let mut data = dummy_data("EP1", 0);
+        data.netloc = host;
+
+        let mut mgr = PlayerManager::new(PlayerHandle::Stub, data.clone());
+        mgr.realtime_started.store(true, Ordering::Release);
+        if let Ok(mut state) = mgr.realtime_session.lock() {
+            state.open_episode = Some(("EP1".into(), data));
+        }
+        mgr.stop_times.insert("EP1".into(), 1);
+
+        let http = HttpClient::new()?;
+        mgr.write_progress(&http).await;
+
+        // Case 2: resumed from 100s and closed at 105s (< 20s delta) ->
+        // must close at original start_sec (100s), not 105s or 98s.
+        let mock_server2 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing/Stopped"))
+            .and(body_partial_json(serde_json::json!({
+                "ItemId": "item-EP1",
+                "PositionTicks": 1_000_000_000_i64,
+                "EventName": "stopped",
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mock_server2)
+            .await;
+
+        let host2 = mock_server2.uri().trim_start_matches("http://").to_owned();
+        let mut data2 = dummy_data("EP1", 100);
+        data2.netloc = host2;
+
+        let mut mgr2 = PlayerManager::new(PlayerHandle::Stub, data2.clone());
+        mgr2.realtime_started.store(true, Ordering::Release);
+        if let Ok(mut state) = mgr2.realtime_session.lock() {
+            state.open_episode = Some(("EP1".into(), data2));
+        }
+        mgr2.stop_times.insert("EP1".into(), 105);
+
+        mgr2.write_progress(&http).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn write_progress_closes_open_realtime_session_when_stop_times_empty()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing/Stopped"))
+            .and(body_partial_json(serde_json::json!({
+                "ItemId": "item-EP1",
+                "PositionTicks": 0,
+                "EventName": "stopped",
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let host = mock_server.uri().trim_start_matches("http://").to_owned();
+        let mut data = dummy_data("EP1", 0);
+        data.netloc = host;
+
+        let mgr = PlayerManager::new(PlayerHandle::Stub, data.clone());
+        mgr.realtime_started.store(true, Ordering::Release);
+        if let Ok(mut state) = mgr.realtime_session.lock() {
+            state.open_episode = Some(("EP1".into(), data));
+        }
 
         let http = HttpClient::new()?;
         mgr.write_progress(&http).await;
