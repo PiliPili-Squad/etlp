@@ -370,12 +370,7 @@ async fn plex_stopped(
         .map(|_| ())
 }
 
-/// Query the media server's `Items/{item_id}/PlaybackInfo` endpoint to probe
-/// missing runtime ticks (common for newly imported `.strm` media).
-///
-/// Returns `Some((total_sec, matched_source_id))` when the server reports a
-/// non-zero `RunTimeTicks`, or `None` if the runtime is still missing or request failed.
-/// Probed runtime information returned by [etch_playback_runtime].
+/// Probed runtime information returned by [`fetch_playback_runtime`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PlaybackRuntimeInfo {
     pub total_sec: i64,
@@ -383,6 +378,12 @@ pub struct PlaybackRuntimeInfo {
     pub media_source_id: Option<String>,
 }
 
+/// Query the media server's `Items/{item_id}/PlaybackInfo` endpoint to probe
+/// missing runtime ticks (common for newly imported `.strm` media).
+///
+/// Returns `Some(PlaybackRuntimeInfo)` when the server reports a non-zero
+/// `RunTimeTicks`, or `None` if the runtime is still missing or the request
+/// failed.
 pub async fn fetch_playback_runtime(
     client: &HttpClient,
     data: &PlaybackData,
@@ -402,7 +403,7 @@ pub async fn fetch_playback_runtime(
         }
         Server::Plex => return None,
     };
-    let params: Vec<(&str, &str)> = match data.server {
+    let mut params: Vec<(&str, &str)> = match data.server {
         Server::Emby => vec![
             ("X-Emby-Token", data.api_key.as_str()),
             ("X-Emby-Device-Id", data.device_id.as_str()),
@@ -410,6 +411,9 @@ pub async fn fetch_playback_runtime(
         Server::Jellyfin => vec![("X-Emby-Token", data.api_key.as_str())],
         _ => return None,
     };
+    if !data.user_id.is_empty() {
+        params.push(("UserId", data.user_id.as_str()));
+    }
 
     let resp: serde_json::Value = match client.get_json(&url, &params).await {
         Ok(val) => val,
@@ -556,5 +560,42 @@ mod tests {
         let mut data = emby_data(&server.uri());
         data.user_id = "U1".into();
         mark_as_played(&client, &data).await.expect("mark played");
+    }
+
+    #[tokio::test]
+    async fn fetch_playback_runtime_passes_user_id_for_jellyfin()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/Items/100/PlaybackInfo"))
+            .and(query_param("X-Emby-Token", "KEY"))
+            .and(query_param("UserId", "JF-USER"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "MediaSources": [{
+                    "Id": "src-1",
+                    "ItemId": "100",
+                    "RunTimeTicks": 15_000_000_000_i64
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = HttpClient::new()?;
+        let mut data = emby_data(&server.uri());
+        data.server = Server::Jellyfin;
+        data.user_id = "JF-USER".into();
+        data.media_source_id = "src-1".into();
+
+        let info = fetch_playback_runtime(&client, &data).await;
+        assert_eq!(
+            info,
+            Some(PlaybackRuntimeInfo {
+                total_sec: 1500,
+                item_id: Some("100".into()),
+                media_source_id: Some("src-1".into()),
+            })
+        );
+        Ok(())
     }
 }

@@ -88,28 +88,73 @@ impl PlayerHandle {
 
 /// Poll mpv's `time-pos` property until IPC disconnects (player closed).
 async fn mpv_stop_sec(handle: &MpvHandle) -> Option<i64> {
+    mpv_stop_sec_and_duration(&handle.client).await.0
+}
+
+/// Poll mpv's `time-pos` (and probe `duration` once while live) until IPC
+/// disconnects (player closed).
+async fn mpv_stop_sec_and_duration(
+    client: &MpvClient,
+) -> (Option<i64>, Option<i64>) {
     let mut last: Option<i64> = None;
+    let mut last_dur: Option<i64> = None;
     loop {
-        match handle.time_pos().await {
+        match client
+            .command("get_property", &[serde_json::json!("time-pos")])
+            .await
+        {
             // `>= 0`: a seek back to the very start must overwrite a stale
             // later position, otherwise the old (possibly >80%) value wins.
-            Ok(Some(pos)) if pos >= 0.0 => {
-                last = Some(pos as i64);
+            Ok(Some(v)) if v.as_f64().is_some_and(|p| p >= 0.0) => {
+                if let Some(pos) = v.as_f64() {
+                    last = Some(pos as i64);
+                }
+                if last_dur.is_none()
+                    && let Ok(Some(dv)) = client
+                        .command(
+                            "get_property",
+                            &[serde_json::json!("duration")],
+                        )
+                        .await
+                    && let Some(dur) = dv.as_f64()
+                    && dur > 0.0
+                {
+                    last_dur = Some(dur as i64);
+                }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             Ok(_) => {
                 // When time-pos is unavailable because mpv reached EOF,
                 // duration represents the true end of the video.
-                if let Ok(Some(true)) = handle.eof_reached().await
-                    && let Ok(Some(dur)) = handle.duration().await
+                if let Ok(Some(ev)) = client
+                    .command(
+                        "get_property",
+                        &[serde_json::json!("eof-reached")],
+                    )
+                    .await
+                    && ev.as_bool() == Some(true)
                 {
-                    last = Some(dur as i64);
+                    if let Ok(Some(dv)) = client
+                        .command(
+                            "get_property",
+                            &[serde_json::json!("duration")],
+                        )
+                        .await
+                        && let Some(dur) = dv.as_f64()
+                        && dur > 0.0
+                    {
+                        let dur_i = dur as i64;
+                        last = Some(dur_i);
+                        last_dur = Some(dur_i);
+                    } else if let Some(dur_i) = last_dur {
+                        last = Some(dur_i);
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             Err(_) => {
                 info!("mpv IPC disconnected, last position: {last:?}s");
-                return last;
+                return (last, last_dur);
             }
         }
     }
@@ -240,7 +285,10 @@ impl PlayerManager {
     /// episode's `media_title`.
     pub async fn collect_stop_times(&mut self) {
         // Blocks until the player exits.
-        let final_stop = self.handle.stop_sec().await;
+        let (final_stop, final_dur) = match &self.handle {
+            PlayerHandle::Mpv(h) => mpv_stop_sec_and_duration(&h.client).await,
+            _ => (self.handle.stop_sec().await, None),
+        };
 
         let active_title =
             self.active_episode.lock().ok().and_then(|m| m.clone());
@@ -260,12 +308,11 @@ impl PlayerManager {
             }
         }
         if !have_playlist_data
-            && let PlayerHandle::Mpv(ref h) = self.handle
-            && let Ok(Some(dur)) = h.duration().await
-            && dur > 0.0
+            && active_title.is_some()
+            && let Some(dur) = final_dur
+            && dur > 0
         {
-            self.total_secs
-                .insert(self.data.media_title.clone(), dur as i64);
+            self.total_secs.insert(self.data.media_title.clone(), dur);
         }
 
         // Update active episode position with final_stop if reported so seeks
@@ -3003,6 +3050,47 @@ mod tests {
         let entries = mgr.completed_entries();
         assert!(entry(&entries, EP1).completed);
         assert!(!entry(&entries, EP2).completed);
+    }
+
+    #[tokio::test]
+    async fn mpv_stop_sec_and_duration_captures_live_duration_before_disconnect()
+     {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (r, w) = tokio::io::split(client_io);
+        let client = MpvClient::from_halves(Box::new(r), Box::new(w), None);
+
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let polls_srv = polls.clone();
+        let dur_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dur_queries_srv = dur_queries.clone();
+
+        let server = spawn_mock_mpv(server_io, move |cmd| {
+            let prop = cmd.get(1).and_then(|v| v.as_str()).unwrap_or("");
+            match prop {
+                "time-pos" => {
+                    let n = polls_srv.fetch_add(1, Ordering::Relaxed);
+                    match n {
+                        0 => Some(serde_json::json!(12.4)),
+                        1 => Some(serde_json::json!(15.8)),
+                        // Returning None stops the mock server and closes IPC.
+                        _ => None,
+                    }
+                }
+                "duration" => {
+                    dur_queries_srv.fetch_add(1, Ordering::Relaxed);
+                    Some(serde_json::json!(1420.5))
+                }
+                _ => Some(serde_json::Value::Null),
+            }
+        });
+
+        let (stop, dur) = mpv_stop_sec_and_duration(&client).await;
+        let _ = server.await;
+
+        assert_eq!(stop, Some(15));
+        assert_eq!(dur, Some(1420));
+        // Duration is probed once and cached while live.
+        assert_eq!(dur_queries.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
