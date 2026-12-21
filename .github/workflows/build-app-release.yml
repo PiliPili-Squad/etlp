@@ -9,46 +9,69 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prepare:
+    name: Prepare Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Ensure GitHub Release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          bash scripts/gen-changelog.sh --tag "${TAG}" > release_body.md || true
+
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            BODY="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json body -q '.body' || true)"
+            if [ -z "${BODY}" ] && [ -s release_body.md ]; then
+              gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --notes-file release_body.md || true
+            fi
+          else
+            if [ -s release_body.md ]; then
+              gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --title "${TAG}" --notes-file release_body.md \
+                || gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1
+            else
+              gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --title "${TAG}" --generate-notes \
+                || gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1
+            fi
+          fi
+
   build:
+    needs: prepare
     name: ${{ matrix.target_name }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-latest
-            target: aarch64-apple-darwin
-            target_name: macos-arm64
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            target_name: macos
             platform: macos
-            arch: arm64
-            script: "bash scripts/build-macos-app.sh --arch arm64"
-            asset_glob: "etlp-gui/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg"
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            target_name: macos-amd64
-            platform: macos
-            arch: amd64
-            script: "bash scripts/build-macos-app.sh --arch amd64"
-            asset_glob: "etlp-gui/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg"
           - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
             target_name: linux-amd64
             platform: linux
-            arch: amd64
             script: "bash scripts/build-linux-app.sh --arch amd64"
             asset_glob: "etlp-gui/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage"
           - os: windows-latest
-            target: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
             target_name: windows-amd64
             platform: windows
-            arch: amd64
             script: "bash scripts/build-windows-app.sh --arch amd64"
             asset_glob: "etlp-gui/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe"
           - os: windows-latest
-            target: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
             target_name: windows-portable
             platform: windows
-            arch: amd64
             script: "bash scripts/build-windows-portable.sh"
             asset_glob: "dist/Genshin-portable-x64-*.zip"
 
@@ -73,7 +96,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -86,59 +109,89 @@ jobs:
         with:
           key: windows-portable-workspace
 
-      - name: Build
+      - name: Build and publish macOS (arm64 then amd64)
+        if: matrix.platform == 'macos'
         shell: bash
-        run: ${{ matrix.script }}
         env:
           TAURI_SIGNING_PRIVATE_KEY: ""
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release
 
-      # 30-day retention for per-platform artifacts (PR / branch builds)
+          publish_arch() {
+            local arch="$1" target="$2"
+            bash scripts/build-macos-app.sh --arch "${arch}"
+            shopt -s nullglob
+            local matches=( etlp-gui/src-tauri/target/"${target}"/release/bundle/dmg/*.dmg )
+            if [ "${#matches[@]}" -eq 0 ]; then
+              echo "::error::No artifact matched for macOS ${arch}"
+              exit 1
+            fi
+            cp "${matches[0]}" dist/release/
+            gh release upload "${GITHUB_REF_NAME}" "${matches[0]}" --clobber --repo "${GITHUB_REPOSITORY}"
+          }
+
+          publish_arch arm64 aarch64-apple-darwin
+          publish_arch amd64 x86_64-apple-darwin
+
+      - name: Build and publish asset
+        if: matrix.platform != 'macos'
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ""
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ${{ matrix.script }}
+          mkdir -p dist/release
+          shopt -s nullglob
+          matches=( ${{ matrix.asset_glob }} )
+          if [ "${#matches[@]}" -eq 0 ]; then
+            echo "::error::No artifact matched ${{ matrix.asset_glob }}"
+            exit 1
+          fi
+          cp "${matches[0]}" dist/release/
+          gh release upload "${GITHUB_REF_NAME}" "${matches[0]}" --clobber --repo "${GITHUB_REPOSITORY}"
+
+      # 30-day retention for per-platform artifacts
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
         with:
           name: gui-${{ matrix.target_name }}
-          path: ${{ matrix.asset_glob }}
+          path: dist/release/*
+          if-no-files-found: ignore
           retention-days: 30
 
-  release:
-    name: Create Release
-    needs: build
+  checksums:
+    needs: [prepare, build]
+    if: ${{ always() && needs.prepare.result == 'success' }}
+    name: Update Release Checksums
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      # Full history + tags so the changelog can diff against the previous tag.
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+          merge-multiple: true
 
-      - name: Generate checksums
+      - name: Generate and upload checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
+          mkdir -p artifacts
           cd artifacts
-          find . -type f \( -name "*.dmg" -o -name "*.AppImage" \
+          find . -maxdepth 1 -type f \( -name "*.dmg" -o -name "*.AppImage" \
                          -o -name "*.exe" -o -name "*.zip" \) \
-            -exec sha512sum {} + > ../etlp-gui.sha512sum
-          echo "Checksums:"
-          cat ../etlp-gui.sha512sum
+            -exec sha512sum {} + | sort -k2 > ../etlp-gui.sha512sum || true
+          cd ..
 
-      - name: Generate changelog
-        id: changelog
-        run: |
-          bash scripts/gen-changelog.sh --tag "${GITHUB_REF_NAME}" > release_body.md || true
-          if [ -s release_body.md ]; then
-            echo "omit=false" >> "$GITHUB_OUTPUT"
+          if [ -s etlp-gui.sha512sum ]; then
+            echo "Checksums:"
+            cat etlp-gui.sha512sum
+            gh release upload "${GITHUB_REF_NAME}" etlp-gui.sha512sum --clobber --repo "${GITHUB_REPOSITORY}"
           else
-            echo "omit=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::No GUI release artifacts available to checksum"
           fi
-
-      # Release packages + checksum kept 60 days
-      - uses: ncipollo/release-action@v1
-        with:
-          artifacts: "artifacts/**/*.dmg,artifacts/**/*.AppImage,artifacts/**/*.exe,artifacts/**/*.zip,etlp-gui.sha512sum"
-          token: ${{ secrets.GITHUB_TOKEN }}
-          allowUpdates: true
-          bodyFile: release_body.md
-          omitBody: ${{ steps.changelog.outputs.omit }}

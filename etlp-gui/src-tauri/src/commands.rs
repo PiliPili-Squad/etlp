@@ -2292,6 +2292,8 @@ struct GithubRelease {
 struct GithubReleaseAsset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    label: Option<String>,
 }
 
 fn latest_release_api_url_for(repo: &str) -> String {
@@ -2361,6 +2363,47 @@ fn current_version_label(
     }
 }
 
+fn extract_sha_from_label(label: &str) -> Option<String> {
+    let trimmed = label.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let candidate = lower
+        .strip_prefix("nightly-")
+        .or_else(|| lower.strip_prefix("nightly:"))
+        .or_else(|| lower.strip_prefix("sha-"))
+        .or_else(|| lower.strip_prefix("sha:"))
+        .unwrap_or(lower.as_str())
+        .trim();
+    if is_hex_sha(candidate) {
+        Some(short_sha(candidate))
+    } else {
+        None
+    }
+}
+
+fn extract_nightly_sha_for_asset(
+    release: &GithubRelease,
+    asset: Option<&GithubReleaseAsset>,
+) -> Option<String> {
+    if let Some(sha) = asset
+        .and_then(|a| a.label.as_deref())
+        .and_then(extract_sha_from_label)
+    {
+        return Some(sha);
+    }
+    extract_nightly_sha(release)
+}
+
+fn is_platform_asset_ready(
+    release: &GithubRelease,
+    asset_version: &str,
+) -> bool {
+    let expected = platform_asset_filename(asset_version);
+    if expected.is_empty() {
+        return true;
+    }
+    find_release_asset(release, &expected).is_some()
+}
+
 fn resolve_stable_update(
     pkg_ver: &str,
     build_channel: &str,
@@ -2370,11 +2413,14 @@ fn resolve_stable_update(
     let current = current_version_label(pkg_ver, build_channel, build_sha);
     let url = release
         .html_url
+        .clone()
         .unwrap_or_else(|| latest_release_page_url_for(GITHUB_REPO));
     let latest = release.tag_name.trim_start_matches(['v', 'V']).to_owned();
     let is_running_nightly = build_channel.eq_ignore_ascii_case("nightly");
-    let has_update = !latest.is_empty()
-        && (is_running_nightly || version_gt(&latest, pkg_ver));
+    let asset_ready =
+        !latest.is_empty() && is_platform_asset_ready(&release, &latest);
+    let has_update =
+        asset_ready && (is_running_nightly || version_gt(&latest, pkg_ver));
     UpdateInfo {
         current,
         latest,
@@ -2396,7 +2442,10 @@ fn resolve_nightly_update(
             .tag_name
             .trim_start_matches(['v', 'V'])
             .to_owned();
-        if !stable_latest.is_empty() && version_gt(&stable_latest, pkg_ver) {
+        if !stable_latest.is_empty()
+            && version_gt(&stable_latest, pkg_ver)
+            && is_platform_asset_ready(stable_release, &stable_latest)
+        {
             let url = stable_release
                 .html_url
                 .clone()
@@ -2417,17 +2466,26 @@ fn resolve_nightly_update(
 
     if let Some(nightly_release) = nightly {
         let current = current_version_label(pkg_ver, build_channel, build_sha);
-        let remote_sha = extract_nightly_sha(&nightly_release);
+        let expected_asset = platform_asset_filename("nightly");
+        let matched_asset = if expected_asset.is_empty() {
+            None
+        } else {
+            find_release_asset(&nightly_release, &expected_asset)
+        };
+        let asset_ready = expected_asset.is_empty() || matched_asset.is_some();
+        let remote_sha =
+            extract_nightly_sha_for_asset(&nightly_release, matched_asset);
         let latest = match &remote_sha {
             Some(sha) => format!("nightly-{sha}"),
             None => NIGHTLY_TAG.to_owned(),
         };
         let is_running_nightly = build_channel.eq_ignore_ascii_case("nightly");
         let local_sha = short_sha(build_sha.trim());
-        let has_update = match &remote_sha {
-            Some(sha) => !is_running_nightly || local_sha != *sha,
-            None => !is_running_nightly,
-        };
+        let has_update = asset_ready
+            && match &remote_sha {
+                Some(sha) => !is_running_nightly || local_sha != *sha,
+                None => !is_running_nightly,
+            };
         let url = nightly_release.html_url.unwrap_or_else(|| {
             tagged_release_page_url_for(NIGHTLY_GITHUB_REPO, NIGHTLY_TAG)
         });
@@ -3689,9 +3747,9 @@ mod tests {
     use super::{
         GithubRelease, GithubReleaseAsset, GuiState, configured_listen_port,
         effective_update_channel, is_listen_port_field, listen_port_changed,
-        needs_server_reload, read_lines_before, release_asset_url,
-        resolve_nightly_update, resolve_stable_update, scan_system_fonts,
-        version_gt,
+        needs_server_reload, platform_asset_filename, read_lines_before,
+        release_asset_url, resolve_nightly_update, resolve_stable_update,
+        scan_system_fonts, version_gt,
     };
     use std::io::Write as _;
     use std::sync::Arc;
@@ -3810,15 +3868,18 @@ mod tests {
                 GithubReleaseAsset {
                     name: "Genshin_0.0.18_x64-setup.exe".to_owned(),
                     browser_download_url: "https://download/setup".to_owned(),
+                    label: None,
                 },
                 GithubReleaseAsset {
                     name: "Genshin_0.0.18_aarch64.dmg".to_owned(),
                     browser_download_url: "https://download/dmg".to_owned(),
+                    label: None,
                 },
                 GithubReleaseAsset {
                     name: "Genshin-portable-x64-v0.0.18.zip".to_owned(),
                     browser_download_url: "https://download/portable"
                         .to_owned(),
+                    label: None,
                 },
             ],
         };
@@ -3836,6 +3897,22 @@ mod tests {
         assert!(release_asset_url(&release, "missing.AppImage").is_err());
     }
 
+    fn current_platform_asset(
+        version: &str,
+        label: Option<&str>,
+    ) -> Vec<GithubReleaseAsset> {
+        let name = platform_asset_filename(version);
+        if name.is_empty() {
+            Vec::new()
+        } else {
+            vec![GithubReleaseAsset {
+                name,
+                browser_download_url: "https://download/current".to_owned(),
+                label: label.map(ToOwned::to_owned),
+            }]
+        }
+    }
+
     #[test]
     fn dual_channel_update_resolution() {
         let nightly = GithubRelease {
@@ -3843,21 +3920,21 @@ mod tests {
             name: Some("Nightly (abcdef1)".to_owned()),
             target_commitish: Some("main".to_owned()),
             html_url: Some("https://nightly/release".to_owned()),
-            assets: vec![],
+            assets: current_platform_asset("nightly", None),
         };
         let stable_same = GithubRelease {
             tag_name: "v0.1.7".to_owned(),
             name: None,
             target_commitish: None,
             html_url: Some("https://stable/0.1.7".to_owned()),
-            assets: vec![],
+            assets: current_platform_asset("0.1.7", None),
         };
         let stable_newer = GithubRelease {
             tag_name: "v0.1.8".to_owned(),
             name: None,
             target_commitish: None,
             html_url: Some("https://stable/0.1.8".to_owned()),
-            assets: vec![],
+            assets: current_platform_asset("0.1.8", None),
         };
 
         // Stable build on Nightly channel picks up nightly when stable is not newer.
@@ -3879,7 +3956,7 @@ mod tests {
             name: Some("Nightly (abcdef1)".to_owned()),
             target_commitish: None,
             html_url: None,
-            assets: vec![],
+            assets: current_platform_asset("nightly", Some("nightly-abcdef1")),
         };
         let info = resolve_nightly_update(
             "0.1.7",
@@ -3893,13 +3970,14 @@ mod tests {
         assert_eq!(info.current, "0.1.7-nightly+abcdef1");
         assert_eq!(info.latest, "nightly-abcdef1");
 
-        // Upstream newer stable takes priority even on Nightly channel.
+        // Upstream newer stable takes priority even on Nightly channel once its
+        // asset for the current platform is available.
         let nightly_old = GithubRelease {
             tag_name: "nightly".to_owned(),
             name: Some("Nightly (abcdef1)".to_owned()),
             target_commitish: None,
             html_url: None,
-            assets: vec![],
+            assets: current_platform_asset("nightly", Some("nightly-abcdef1")),
         };
         let info = resolve_nightly_update(
             "0.1.7",
@@ -3921,7 +3999,7 @@ mod tests {
             name: None,
             target_commitish: None,
             html_url: None,
-            assets: vec![],
+            assets: current_platform_asset("0.1.7", None),
         };
         let info = resolve_stable_update(
             "0.1.7",
@@ -3939,7 +4017,7 @@ mod tests {
             name: None,
             target_commitish: None,
             html_url: None,
-            assets: vec![],
+            assets: current_platform_asset("0.1.7", None),
         };
         let info = resolve_stable_update(
             "0.1.7",
@@ -3956,7 +4034,7 @@ mod tests {
             name: None,
             target_commitish: None,
             html_url: None,
-            assets: vec![],
+            assets: current_platform_asset("0.1.8", None),
         };
         let info = resolve_stable_update(
             "0.1.7",
@@ -4000,7 +4078,7 @@ mod tests {
             name: None,
             target_commitish: None,
             html_url: None,
-            assets: vec![],
+            assets: current_platform_asset("0.1.7", None),
         };
         assert!(
             resolve_nightly_update(
@@ -4012,6 +4090,90 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn update_resolution_gates_on_platform_asset_and_per_asset_sha() {
+        // Stable release without the current platform's asset must not offer
+        // an update yet (prevents 404 while slower runners are still building).
+        let stable_pending = GithubRelease {
+            tag_name: "v0.1.9".to_owned(),
+            name: None,
+            target_commitish: None,
+            html_url: Some("https://stable/0.1.9".to_owned()),
+            assets: vec![],
+        };
+        let info =
+            resolve_stable_update("0.1.7", "stable", "abcdef1", stable_pending);
+        assert!(!info.has_update);
+
+        // Nightly release title moved to new commit `2222222`, but the current
+        // platform's asset still carries `nightly-1111111` (e.g. macOS queued):
+        // must not prompt a reinstall loop.
+        let nightly_partial = GithubRelease {
+            tag_name: "nightly".to_owned(),
+            name: Some("Nightly (2222222)".to_owned()),
+            target_commitish: Some("2222222".to_owned()),
+            html_url: Some("https://nightly/release".to_owned()),
+            assets: current_platform_asset("nightly", Some("nightly-1111111")),
+        };
+        let stable_pending_for_nightly = GithubRelease {
+            tag_name: "v0.1.9".to_owned(),
+            name: None,
+            target_commitish: None,
+            html_url: Some("https://stable/0.1.9".to_owned()),
+            assets: vec![],
+        };
+        let info = resolve_nightly_update(
+            "0.1.7",
+            "nightly",
+            "1111111",
+            Some(nightly_partial),
+            Some(stable_pending_for_nightly),
+        )
+        .expect("update info");
+        assert!(!info.has_update);
+        assert_eq!(info.channel, "nightly");
+        assert_eq!(info.latest, "nightly-1111111");
+
+        // Once the current platform's asset label updates to `nightly-2222222`,
+        // the client detects the update.
+        let nightly_updated = GithubRelease {
+            tag_name: "nightly".to_owned(),
+            name: Some("Nightly (2222222)".to_owned()),
+            target_commitish: Some("2222222".to_owned()),
+            html_url: Some("https://nightly/release".to_owned()),
+            assets: current_platform_asset("nightly", Some("nightly-2222222")),
+        };
+        let info = resolve_nightly_update(
+            "0.1.7",
+            "nightly",
+            "1111111",
+            Some(nightly_updated),
+            None,
+        )
+        .expect("update info");
+        assert!(info.has_update);
+        assert_eq!(info.latest, "nightly-2222222");
+
+        // Nightly release missing the current platform's asset must not offer
+        // an update.
+        let nightly_missing_asset = GithubRelease {
+            tag_name: "nightly".to_owned(),
+            name: Some("Nightly (2222222)".to_owned()),
+            target_commitish: Some("2222222".to_owned()),
+            html_url: None,
+            assets: vec![],
+        };
+        let info = resolve_nightly_update(
+            "0.1.7",
+            "nightly",
+            "1111111",
+            Some(nightly_missing_asset),
+            None,
+        )
+        .expect("update info");
+        assert!(!info.has_update);
     }
 
     fn write_tmp(content: &str) -> tempfile::NamedTempFile {

@@ -14,54 +14,118 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
+  prepare:
     if: github.repository == 'PiliPili-Squad/etlp'
+    name: Prepare Nightly Release
+    concurrency:
+      group: build-nightly-prepare-${{ github.ref }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      stale: ${{ steps.guard.outputs.stale }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check if commit is still latest on main
+        id: guard
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            REMOTE_HEAD="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
+            if [ -n "${REMOTE_HEAD}" ] && [ "${REMOTE_HEAD}" != "${GITHUB_SHA}" ]; then
+              echo "stale=true" >> "$GITHUB_OUTPUT"
+              echo "::notice::Skipping stale nightly prepare (${GITHUB_SHA} != ${REMOTE_HEAD})"
+              exit 0
+            fi
+          fi
+          echo "stale=false" >> "$GITHUB_OUTPUT"
+
+      - name: Update nightly tag and release metadata
+        if: steps.guard.outputs.stale != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git tag -f nightly "${GITHUB_SHA}"
+          git push -f origin nightly
+
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          BUILD_TIME="$(date -u '+%Y-%m-%d %H:%M UTC')"
+          PKG_VER="$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
+          PREV_TAG="$(git tag --list 'v*.*.*' --sort=-v:refname | head -n 1 || true)"
+
+          {
+            echo "## Nightly Build"
+            echo ""
+            echo "- **Base Version**: \`v${PKG_VER}\`"
+            echo "- **Commit**: \`${SHORT_SHA}\` (\`${GITHUB_SHA}\`)"
+            echo "- **Built At**: ${BUILD_TIME}"
+            echo ""
+            if [ -n "${PREV_TAG}" ]; then
+              COMMITS="$(git log --no-merges --pretty=format:'- %s (%h)' "${PREV_TAG}..HEAD" | head -n 40 || true)"
+              if [ -n "${COMMITS}" ]; then
+                echo "### Changes Since \`${PREV_TAG}\`"
+                echo "${COMMITS}"
+                echo ""
+              fi
+              echo "**Full Diff**: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${SHORT_SHA}"
+            fi
+          } > release_body.md
+
+          if gh release view nightly --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release edit nightly \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Nightly (${SHORT_SHA})" \
+              --target "${GITHUB_SHA}" \
+              --prerelease \
+              --notes-file release_body.md
+          else
+            gh release create nightly \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Nightly (${SHORT_SHA})" \
+              --target "${GITHUB_SHA}" \
+              --prerelease \
+              --notes-file release_body.md
+          fi
+
+  build:
+    needs: prepare
+    if: github.repository == 'PiliPili-Squad/etlp' && needs.prepare.outputs.stale != 'true'
     name: ${{ matrix.target_name }}
     concurrency:
       group: build-nightly-build-${{ github.ref }}-${{ matrix.target_name }}
       cancel-in-progress: true
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-latest
-            target: aarch64-apple-darwin
-            target_name: macos-arm64
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            target_name: macos
             platform: macos
-            arch: arm64
-            script: "bash scripts/build-macos-app.sh --arch arm64"
-            asset_glob: "etlp-gui/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg"
-            nightly_name: "Genshin_nightly_aarch64.dmg"
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            target_name: macos-amd64
-            platform: macos
-            arch: amd64
-            script: "bash scripts/build-macos-app.sh --arch amd64"
-            asset_glob: "etlp-gui/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg"
-            nightly_name: "Genshin_nightly_x64.dmg"
           - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
             target_name: linux-amd64
             platform: linux
-            arch: amd64
             script: "bash scripts/build-linux-app.sh --arch amd64"
             asset_glob: "etlp-gui/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage"
             nightly_name: "Genshin_nightly_amd64.AppImage"
           - os: windows-latest
-            target: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
             target_name: windows-amd64
             platform: windows
-            arch: amd64
             script: "bash scripts/build-windows-app.sh --arch amd64"
             asset_glob: "etlp-gui/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe"
             nightly_name: "Genshin_nightly_x64-setup.exe"
           - os: windows-latest
-            target: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
             target_name: windows-portable
             platform: windows
-            arch: amd64
             script: "bash scripts/build-windows-portable.sh"
             asset_glob: "dist/Genshin-portable-x64-*.zip"
             nightly_name: "Genshin-portable-x64-nightly.zip"
@@ -87,7 +151,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -99,18 +163,62 @@ jobs:
         with:
           key: windows-portable-workspace
 
-      - name: Build
+      - name: Build and publish macOS (arm64 then amd64)
+        if: matrix.platform == 'macos'
         shell: bash
-        run: |
-          export ETLP_BUILD_CHANNEL=nightly
-          export ETLP_BUILD_SHA="${GITHUB_SHA:0:7}"
-          ${{ matrix.script }}
         env:
           TAURI_SIGNING_PRIVATE_KEY: ""
-
-      - name: Stage fixed nightly asset name
-        shell: bash
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          export ETLP_BUILD_CHANNEL=nightly
+          export ETLP_BUILD_SHA="${SHORT_SHA}"
+          mkdir -p dist/nightly
+
+          is_stale() {
+            if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+              local remote_head
+              remote_head="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
+              if [ -n "${remote_head}" ] && [ "${remote_head}" != "${GITHUB_SHA}" ]; then
+                echo "::notice::Skipping stale upload (${GITHUB_SHA} != ${remote_head})"
+                return 0
+              fi
+            fi
+            return 1
+          }
+
+          publish_arch() {
+            local arch="$1" target="$2" nightly_name="$3"
+            bash scripts/build-macos-app.sh --arch "${arch}"
+            shopt -s nullglob
+            local matches=( etlp-gui/src-tauri/target/"${target}"/release/bundle/dmg/*.dmg )
+            if [ "${#matches[@]}" -eq 0 ]; then
+              echo "::error::No artifact matched for macOS ${arch}"
+              exit 1
+            fi
+            cp "${matches[0]}" "dist/nightly/${nightly_name}"
+            if ! is_stale; then
+              gh release upload nightly "dist/nightly/${nightly_name}#nightly-${SHORT_SHA}" --clobber --repo "${GITHUB_REPOSITORY}"
+            fi
+          }
+
+          publish_arch arm64 aarch64-apple-darwin Genshin_nightly_aarch64.dmg
+          publish_arch amd64 x86_64-apple-darwin Genshin_nightly_x64.dmg
+
+      - name: Build and publish asset
+        if: matrix.platform != 'macos'
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ""
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          export ETLP_BUILD_CHANNEL=nightly
+          export ETLP_BUILD_SHA="${SHORT_SHA}"
+          ${{ matrix.script }}
+
           mkdir -p dist/nightly
           shopt -s nullglob
           matches=( ${{ matrix.asset_glob }} )
@@ -120,18 +228,29 @@ jobs:
           fi
           cp "${matches[0]}" "dist/nightly/${{ matrix.nightly_name }}"
 
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            REMOTE_HEAD="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
+            if [ -n "${REMOTE_HEAD}" ] && [ "${REMOTE_HEAD}" != "${GITHUB_SHA}" ]; then
+              echo "::notice::Skipping stale upload (${GITHUB_SHA} != ${REMOTE_HEAD})"
+              exit 0
+            fi
+          fi
+          gh release upload nightly "dist/nightly/${{ matrix.nightly_name }}#nightly-${SHORT_SHA}" --clobber --repo "${GITHUB_REPOSITORY}"
+
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
         with:
           name: nightly-${{ matrix.target_name }}
-          path: dist/nightly/${{ matrix.nightly_name }}
+          path: dist/nightly/*
+          if-no-files-found: ignore
           retention-days: 7
 
-  release:
-    if: github.repository == 'PiliPili-Squad/etlp'
-    name: Update Nightly Release
-    needs: build
+  checksums:
+    needs: [prepare, build]
+    if: ${{ always() && github.repository == 'PiliPili-Squad/etlp' && needs.prepare.result == 'success' && needs.prepare.outputs.stale != 'true' }}
+    name: Update Nightly Checksums
     concurrency:
-      group: build-nightly-release-${{ github.ref }}
+      group: build-nightly-checksums-${{ github.ref }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
@@ -139,62 +258,37 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
-      - uses: actions/download-artifact@v4
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
 
-      - name: Generate checksums
+      - name: Generate and upload checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            REMOTE_HEAD="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
+            if [ -n "${REMOTE_HEAD}" ] && [ "${REMOTE_HEAD}" != "${GITHUB_SHA}" ]; then
+              echo "::notice::Skipping stale checksum upload (${GITHUB_SHA} != ${REMOTE_HEAD})"
+              exit 0
+            fi
+          fi
+
+          mkdir -p artifacts
           cd artifacts
           find . -maxdepth 1 -type f \( -name "*.dmg" -o -name "*.AppImage" \
                          -o -name "*.exe" -o -name "*.zip" \) \
-            -exec sha512sum {} + > ../etlp-nightly.sha512sum
-          cat ../etlp-nightly.sha512sum
+            -exec sha512sum {} + | sort -k2 > ../etlp-nightly.sha512sum || true
+          cd ..
 
-      - name: Update nightly tag
-        run: |
-          git tag -f nightly "${GITHUB_SHA}"
-          git push -f origin nightly
-
-      - name: Generate nightly release notes
-        id: meta
-        run: |
-          SHORT_SHA="${GITHUB_SHA:0:7}"
-          BUILD_TIME="$(date -u '+%Y-%m-%d %H:%M UTC')"
-          PKG_VER="$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
-          PREV_TAG="$(git tag --list 'v*.*.*' --sort=-v:refname | head -n 1 || true)"
-
-          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
-
-          {
-            echo "## Nightly Build"
-            echo ""
-            echo "- **Base Version**: \`v${PKG_VER}\`"
-            echo "- **Commit**: \`${SHORT_SHA}\` (\`${GITHUB_SHA}\`)"
-            echo "- **Built At**: ${BUILD_TIME}"
-            echo ""
-            if [ -n "${PREV_TAG}" ]; then
-              COMMITS="$(git log --no-merges --pretty=format:'- %s (%h)' "${PREV_TAG}..HEAD" | head -n 40 || true)"
-              if [ -n "${COMMITS}" ]; then
-                echo "### Changes Since \`${PREV_TAG}\`"
-                echo "${COMMITS}"
-                echo ""
-              fi
-              echo "**Full Diff**: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${SHORT_SHA}"
-            fi
-          } > release_body.md
-
-      - uses: ncipollo/release-action@v1
-        with:
-          tag: nightly
-          name: "Nightly (${{ steps.meta.outputs.short_sha }})"
-          commit: ${{ github.sha }}
-          prerelease: true
-          allowUpdates: true
-          replacesArtifacts: true
-          artifacts: "artifacts/*,etlp-nightly.sha512sum"
-          bodyFile: release_body.md
-          token: ${{ secrets.GITHUB_TOKEN }}
+          if [ -s etlp-nightly.sha512sum ]; then
+            cat etlp-nightly.sha512sum
+            gh release upload nightly etlp-nightly.sha512sum --clobber --repo "${GITHUB_REPOSITORY}"
+          else
+            echo "::notice::No nightly artifacts available to checksum"
+          fi
