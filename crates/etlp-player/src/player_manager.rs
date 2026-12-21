@@ -19,8 +19,8 @@ use etlp_core::{
     ChaptersPriority, ExternalSubtitle, MediaChapter, PlaybackData,
 };
 use etlp_net::{
-    HttpClient, PlaybackEvent, mark_as_played, realtime_progress,
-    update_progress,
+    HttpClient, PlaybackEvent, effective_written_stop_sec, mark_as_played,
+    realtime_progress, update_progress,
 };
 use tokio::sync::broadcast;
 use tokio::sync::mpsc::UnboundedSender;
@@ -169,6 +169,11 @@ async fn mpv_stop_sec_and_duration(
 struct RealtimeSessionState {
     /// `(episode_key, episode)` with an active `Sessions/Playing` session.
     open_episode: Option<(String, PlaybackData)>,
+    /// Effective stop positions already written by `write_progress`, keyed by
+    /// `(item_id, play_session_id)`, so an in-flight `Start` that finishes
+    /// after finalization closes the session at the written position instead of
+    /// clobbering it with `start_sec`.
+    written_positions: HashMap<(String, String), i64>,
     /// Set once `write_progress` settles the final session state so an
     /// in-flight `Start` cannot leave a dangling session behind.
     finalized: bool,
@@ -377,6 +382,8 @@ impl PlayerManager {
     pub async fn write_progress(&self, http: &HttpClient) {
         let mut stopped_keys: HashSet<String> = HashSet::new();
         let mut stopped_items: HashSet<(String, String)> = HashSet::new();
+        let mut written_positions: HashMap<(String, String), i64> =
+            HashMap::new();
 
         for (key, &stop_sec) in &self.stop_times {
             let ep = match self.playlist.get(key) {
@@ -454,16 +461,24 @@ impl PlayerManager {
                     }
                 } else {
                     // Below the completion threshold: report final position.
-                    stopped_keys.insert(key.clone());
-                    stopped_items.insert((
-                        ep.item_id.clone(),
-                        ep.play_session_id.clone(),
-                    ));
+                    let item_key =
+                        (ep.item_id.clone(), ep.play_session_id.clone());
+                    let effective_written =
+                        effective_written_stop_sec(ep, stop_sec);
+                    if effective_written.is_some() {
+                        stopped_keys.insert(key.clone());
+                        stopped_items.insert(item_key.clone());
+                    }
                     match update_progress(http, ep, stop_sec, false).await {
-                        Ok(()) => info!(
-                            "progress written (dpr): {:?} @ {stop_sec}s",
-                            ep.basename
-                        ),
+                        Ok(()) => {
+                            if let Some(pos) = effective_written {
+                                written_positions.insert(item_key, pos);
+                            }
+                            info!(
+                                "progress written (dpr): {:?} @ {stop_sec}s",
+                                ep.basename
+                            );
+                        }
                         Err(e) => warn!(
                             "progress write failed for {:?}: {e}",
                             ep.basename
@@ -474,12 +489,18 @@ impl PlayerManager {
             }
 
             let update_success = self.realtime_started.load(Ordering::Acquire);
-            stopped_keys.insert(key.clone());
-            stopped_items
-                .insert((ep.item_id.clone(), ep.play_session_id.clone()));
+            let item_key = (ep.item_id.clone(), ep.play_session_id.clone());
+            let effective_written = effective_written_stop_sec(ep, stop_sec);
+            if effective_written.is_some() {
+                stopped_keys.insert(key.clone());
+                stopped_items.insert(item_key.clone());
+            }
             match update_progress(http, ep, stop_sec, update_success).await {
                 Ok(()) => {
-                    info!("progress written: {:?} @ {stop_sec}s", ep.basename)
+                    if let Some(pos) = effective_written {
+                        written_positions.insert(item_key, pos);
+                    }
+                    info!("progress written: {:?} @ {stop_sec}s", ep.basename);
                 }
                 Err(e) => {
                     warn!("progress write failed for {:?}: {e}", ep.basename)
@@ -510,6 +531,7 @@ impl PlayerManager {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
+            state.written_positions = written_positions;
             state.finalized = true;
             state.open_episode.take()
         };
@@ -2310,20 +2332,26 @@ async fn realtime_playing_feedback_loop_inner(
                 .await
                 .is_ok()
             {
-                let finalized_during_start = {
+                let close_sec_if_finalized = {
                     let mut state = match realtime_session.lock() {
                         Ok(g) => g,
                         Err(p) => p.into_inner(),
                     };
                     if state.finalized {
-                        true
+                        let written = state
+                            .written_positions
+                            .get(&(
+                                ep.item_id.clone(),
+                                ep.play_session_id.clone(),
+                            ))
+                            .copied();
+                        Some(written.unwrap_or_else(|| ep.start_sec.max(0)))
                     } else {
                         state.open_episode = Some((title.clone(), ep.clone()));
-                        false
+                        None
                     }
                 };
-                if finalized_during_start {
-                    let close_sec = ep.start_sec.max(0);
+                if let Some(close_sec) = close_sec_if_finalized {
                     let _ = realtime_progress(
                         &http,
                         ep,
@@ -3188,6 +3216,55 @@ mod tests {
 
         let http = HttpClient::new()?;
         mgr.write_progress(&http).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn write_progress_records_effective_stop_for_inflight_start_race()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing/Stopped"))
+            .and(body_partial_json(serde_json::json!({
+                "ItemId": "item-EP1",
+                "PositionTicks": 2_610_000_000_i64,
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let host = mock_server.uri().trim_start_matches("http://").to_owned();
+        let mut data = dummy_data("EP1", 0);
+        data.netloc = host;
+        data.resume_rewind_sec = 5;
+
+        let mut mgr = PlayerManager::new(PlayerHandle::Stub, data.clone());
+        mgr.stop_times.insert("EP1".into(), 266);
+
+        let http = HttpClient::new()?;
+        mgr.write_progress(&http).await;
+
+        let state = mgr
+            .realtime_session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        assert!(state.finalized);
+        assert_eq!(
+            state
+                .written_positions
+                .get(&(data.item_id.clone(), data.play_session_id.clone())),
+            Some(&261)
+        );
         Ok(())
     }
 

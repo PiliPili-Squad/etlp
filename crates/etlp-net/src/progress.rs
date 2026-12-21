@@ -145,6 +145,35 @@ const EMBY_TICKS_PER_SEC: i64 = 10_000_000;
 /// Plex timeline is in milliseconds.
 const PLEX_MS_PER_SEC: i64 = 1000;
 
+/// Compute the effective stop position reported to the media server after
+/// applying `data.resume_rewind_sec` for incomplete playback.
+pub fn apply_resume_rewind(data: &PlaybackData, stop_sec: i64) -> i64 {
+    let rewind = data.resume_rewind_sec.max(0);
+    if !data.is_complete_at(stop_sec) && rewind > 0 {
+        stop_sec.saturating_sub(rewind).max(0)
+    } else {
+        stop_sec
+    }
+}
+
+/// Compute the effective stop position that [`update_progress`] will write to
+/// the media server, or `None` if progress reporting is skipped (`.iso`/`.m3u8`
+/// or exceeding [`MAX_STOP_SEC`]).
+pub fn effective_written_stop_sec(
+    data: &PlaybackData,
+    stop_sec: i64,
+) -> Option<i64> {
+    let ext = extension_lower(&data.file_path);
+    if ext == "iso" || ext == "m3u8" {
+        return None;
+    }
+    let stop_sec = apply_resume_rewind(data, stop_sec);
+    if stop_sec > MAX_STOP_SEC {
+        return None;
+    }
+    Some(stop_sec.max(0))
+}
+
 /// Write back the stop position to the originating server.
 ///
 /// `update_success` indicates the realtime reporter already opened a session,
@@ -164,12 +193,7 @@ pub async fn update_progress(
     // Pull back a configurable number of seconds for resume so the user does
     // not miss the last sentence, while keeping the full position when
     // completed. Default is 0 (exact stop position).
-    let rewind = data.resume_rewind_sec.max(0);
-    let stop_sec = if !data.is_complete_at(stop_sec) && rewind > 0 {
-        (stop_sec - rewind).max(0)
-    } else {
-        stop_sec
-    };
+    let stop_sec = apply_resume_rewind(data, stop_sec);
     if stop_sec > MAX_STOP_SEC {
         tracing::error!("stop_sec {stop_sec} too large, skip update");
         return Ok(());
