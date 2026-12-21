@@ -161,10 +161,12 @@ pub async fn update_progress(
         tracing::info!("skip update progress because media is .{ext}");
         return Ok(());
     }
-    // Match Python: pull back a couple seconds for resume so the user does not
-    // miss the last sentence, but keep the full position when completed.
-    let stop_sec = if !data.is_complete_at(stop_sec) && stop_sec > 5 {
-        stop_sec - 2
+    // Pull back a configurable number of seconds for resume so the user does
+    // not miss the last sentence, while keeping the full position when
+    // completed. Default is 0 (exact stop position).
+    let rewind = data.resume_rewind_sec.max(0);
+    let stop_sec = if !data.is_complete_at(stop_sec) && rewind > 0 {
+        (stop_sec - rewind).max(0)
     } else {
         stop_sec
     };
@@ -596,6 +598,60 @@ mod tests {
                 media_source_id: Some("src-1".into()),
             })
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_progress_respects_resume_rewind_sec()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use wiremock::matchers::body_partial_json;
+
+        let client = HttpClient::new()?;
+
+        // Default (0): exact stop_sec reported.
+        let s1 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing/Stopped"))
+            .and(body_partial_json(json!({
+                "PositionTicks": 266_i64 * EMBY_TICKS_PER_SEC
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&s1)
+            .await;
+        let data1 = emby_data(&s1.uri());
+        update_progress(&client, &data1, 266, true).await?;
+
+        // Configured rewind (5s): incomplete stop_sec pulled back by 5s.
+        let s2 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing/Stopped"))
+            .and(body_partial_json(json!({
+                "PositionTicks": 261_i64 * EMBY_TICKS_PER_SEC
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&s2)
+            .await;
+        let mut data2 = emby_data(&s2.uri());
+        data2.resume_rewind_sec = 5;
+        update_progress(&client, &data2, 266, true).await?;
+
+        // Completed item (>= 90% of 1200s): rewind is NOT applied.
+        let s3 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing/Stopped"))
+            .and(body_partial_json(json!({
+                "PositionTicks": 1150_i64 * EMBY_TICKS_PER_SEC
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&s3)
+            .await;
+        let mut data3 = emby_data(&s3.uri());
+        data3.resume_rewind_sec = 5;
+        update_progress(&client, &data3, 1150, true).await?;
+
         Ok(())
     }
 }

@@ -401,18 +401,6 @@ impl PlayerManager {
                 ep_to_write.total_sec = mpv_total_sec;
             }
 
-            // Skip update progress if playback failed or quit immediately (< 20s delta from start)
-            let start_sec = ep_to_write.start_sec;
-            if !ep_to_write.is_complete_at(stop_sec)
-                && (stop_sec - start_sec).abs() < 20
-            {
-                info!(
-                    "skip update progress, {:?} start_sec ({start_sec}s) and stop_sec ({stop_sec}s) too close",
-                    ep.basename
-                );
-                continue;
-            }
-
             if emby_strm_miss_runtime {
                 let completed_by_mpv =
                     mpv_total_sec > 0 && ep_to_write.is_complete_at(stop_sec);
@@ -2709,6 +2697,7 @@ mod tests {
             position: 0.0,
             size: 0,
             completion_percent: 0.0,
+            resume_rewind_sec: 0,
             mount_disk_mode: false,
             is_multiple_episodes: false,
             is_strm: false,
@@ -3094,47 +3083,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_progress_skips_failed_or_short_delta_without_realtime()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let mock_server = MockServer::start().await;
-        // Should NOT receive any Playing or Stopped call when no realtime session was opened
-        Mock::given(method("POST"))
-            .and(path("/emby/Sessions/Playing"))
-            .respond_with(ResponseTemplate::new(204))
-            .expect(0)
-            .mount(&mock_server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/emby/Sessions/Playing/Stopped"))
-            .respond_with(ResponseTemplate::new(204))
-            .expect(0)
-            .mount(&mock_server)
-            .await;
-
-        let host = mock_server.uri().trim_start_matches("http://").to_owned();
-        let mut data = dummy_data("EP1", 0);
-        data.netloc = host;
-        data.start_sec = 100;
-
-        let mut mgr = PlayerManager::new(PlayerHandle::Stub, data);
-        // delta is 5s (< 20s) and no realtime session was opened
-        mgr.stop_times.insert("EP1".into(), 105);
-
-        let http = HttpClient::new()?;
-        mgr.write_progress(&http).await;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn write_progress_closes_open_realtime_session_on_short_delta()
+    async fn write_progress_reports_short_delta_exact_position()
     -> Result<(), Box<dyn std::error::Error>> {
         use wiremock::matchers::{body_partial_json, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        // Case 1: started from 0s and closed after 1s (Issue #17)
+        let http = HttpClient::new()?;
+
+        // Case 1: started from 0s and closed after 1s -> sends exact 1s Stopped
+        // without leaving a dangling realtime session or sending a second Start.
         let mock_server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/emby/Sessions/Playing"))
@@ -3146,8 +3103,7 @@ mod tests {
             .and(path("/emby/Sessions/Playing/Stopped"))
             .and(body_partial_json(serde_json::json!({
                 "ItemId": "item-EP1",
-                "PositionTicks": 0,
-                "EventName": "stopped",
+                "PositionTicks": 10_000_000_i64,
             })))
             .respond_with(ResponseTemplate::new(204))
             .expect(1)
@@ -3164,19 +3120,22 @@ mod tests {
             state.open_episode = Some(("EP1".into(), data));
         }
         mgr.stop_times.insert("EP1".into(), 1);
-
-        let http = HttpClient::new()?;
         mgr.write_progress(&http).await;
 
-        // Case 2: resumed from 100s and closed at 105s (< 20s delta) ->
-        // must close at original start_sec (100s), not 105s or 98s.
+        // Case 2: resumed from 258s and closed at 266s (+8s) -> reports exact
+        // 266s (default resume_rewind_sec = 0) and does not discard < 20s delta.
         let mock_server2 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&mock_server2)
+            .await;
         Mock::given(method("POST"))
             .and(path("/emby/Sessions/Playing/Stopped"))
             .and(body_partial_json(serde_json::json!({
                 "ItemId": "item-EP1",
-                "PositionTicks": 1_000_000_000_i64,
-                "EventName": "stopped",
+                "PositionTicks": 2_660_000_000_i64,
             })))
             .respond_with(ResponseTemplate::new(204))
             .expect(1)
@@ -3184,7 +3143,7 @@ mod tests {
             .await;
 
         let host2 = mock_server2.uri().trim_start_matches("http://").to_owned();
-        let mut data2 = dummy_data("EP1", 100);
+        let mut data2 = dummy_data("EP1", 258);
         data2.netloc = host2;
 
         let mut mgr2 = PlayerManager::new(PlayerHandle::Stub, data2.clone());
@@ -3192,9 +3151,9 @@ mod tests {
         if let Ok(mut state) = mgr2.realtime_session.lock() {
             state.open_episode = Some(("EP1".into(), data2));
         }
-        mgr2.stop_times.insert("EP1".into(), 105);
-
+        mgr2.stop_times.insert("EP1".into(), 266);
         mgr2.write_progress(&http).await;
+
         Ok(())
     }
 

@@ -85,6 +85,12 @@ pub const COMPLETION_PERCENT_MIN: u32 = 1;
 /// Largest valid completion threshold percentage.
 pub const COMPLETION_PERCENT_MAX: u32 = 100;
 
+/// Default seconds to rewind when saving resume progress (`0` = exact position).
+pub const DEFAULT_RESUME_REWIND_SEC: u32 = 0;
+
+/// Largest valid resume rewind offset in seconds.
+pub const RESUME_REWIND_SEC_MAX: u32 = 60;
+
 /// Default local HTTP listen port. Kept at the historical value so existing
 /// userscripts and installations continue to work after migration.
 pub const DEFAULT_LISTEN_PORT: u32 = 58_000;
@@ -187,6 +193,9 @@ pub struct DevSection {
     pub disable_progress_report: bool,
     /// Playback completion threshold percentage (1–100, default 90).
     pub completion_percent: u32,
+    /// Optional seconds to pull back when saving incomplete resume progress
+    /// (`0–60`, default `0` = exact stop position).
+    pub resume_rewind_sec: u32,
     /// Strategy for injecting Emby/Jellyfin chapter markers into mpv
     /// (`fallback` / `override` / `off`, default `fallback`).
     pub chapters_priority: ChaptersPriority,
@@ -223,6 +232,7 @@ impl Default for DevSection {
             user_agent: None,
             disable_progress_report: false,
             completion_percent: DEFAULT_COMPLETION_PERCENT,
+            resume_rewind_sec: DEFAULT_RESUME_REWIND_SEC,
             chapters_priority: ChaptersPriority::Fallback,
         }
     }
@@ -737,6 +747,8 @@ impl Config {
         dev.completion_percent = dev
             .completion_percent
             .clamp(COMPLETION_PERCENT_MIN, COMPLETION_PERCENT_MAX);
+        dev.resume_rewind_sec =
+            dev.resume_rewind_sec.min(RESUME_REWIND_SEC_MAX);
 
         let playlist = raw.playlist;
 
@@ -955,6 +967,7 @@ speed_dummy = 1.5
              log_max_size_mb = 99999\n\
              log_max_files = 0\n\
              completion_percent = 0\n\
+             resume_rewind_sec = 999\n\
              [playlist]\n\
              item_limit = 5000\n\
              [trakt]\n\
@@ -967,6 +980,7 @@ speed_dummy = 1.5
         assert_eq!(cfg.dev.log_max_size_mb, LOG_MAX_SIZE_MB_MAX);
         assert_eq!(cfg.dev.log_max_files, LOG_MAX_FILES_MIN);
         assert_eq!(cfg.dev.completion_percent, COMPLETION_PERCENT_MIN);
+        assert_eq!(cfg.dev.resume_rewind_sec, RESUME_REWIND_SEC_MAX);
         assert_eq!(
             cfg.trakt.duplicate_throttle_secs,
             MAX_DUPLICATE_THROTTLE_SECS
