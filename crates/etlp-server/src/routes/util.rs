@@ -184,18 +184,60 @@ pub struct PlayMediaFileBody {
     /// Absolute path to the media file.
     #[serde(default)]
     pub file_path: String,
-    /// Path to the player binary (empty → shell-open).
+    /// Deprecated: ignored for security; the configured player from app config
+    /// is always used instead of a caller-supplied executable path.
     #[serde(default)]
     pub player_path: String,
 }
 
-/// `POST /playMediaFile` – open a local file with the configured player.
+/// `POST /playMediaFile` – open a local media file with the configured player.
+///
+/// Rejects non-video extensions and leading-`-` paths, and always ignores any
+/// caller-supplied `player_path` in favor of the executable configured in
+/// `state.config`.
 pub async fn play_media_file(
-    State(_state): State<SharedState>,
+    State(state): State<SharedState>,
     Json(body): Json<PlayMediaFileBody>,
 ) -> StatusCode {
-    warn_if_not_exists(&body.file_path);
-    if let Err(e) = open_media_file(&body.file_path, &body.player_path) {
+    let trimmed_file = body.file_path.trim();
+    if trimmed_file.is_empty()
+        || trimmed_file.starts_with('-')
+        || !crate::routes::media::has_video_extension(trimmed_file)
+    {
+        tracing::warn!(
+            file_path = ?body.file_path,
+            "play_media_file: rejected invalid or non-video file_path"
+        );
+        return StatusCode::BAD_REQUEST;
+    }
+
+    if !body.player_path.trim().is_empty() {
+        tracing::warn!(
+            "play_media_file: ignoring caller-supplied player_path; using configured player"
+        );
+    }
+
+    let configured_player = match state.config.read() {
+        Ok(cfg) => cfg
+            .dev
+            .player_path
+            .clone()
+            .filter(|p| !p.trim().is_empty())
+            .unwrap_or_else(|| cfg.emby.player.clone()),
+        Err(e) => {
+            tracing::warn!("play_media_file: config lock poisoned: {e}");
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        }
+    };
+    let resolved_player =
+        etlp_player::resolve_player_executable(configured_player.trim());
+    if resolved_player.is_empty() {
+        tracing::warn!("play_media_file: no configured player executable");
+        return StatusCode::BAD_REQUEST;
+    }
+
+    warn_if_not_exists(trimmed_file);
+    if let Err(e) = open_media_file(trimmed_file, &resolved_player) {
         tracing::warn!("play_media_file: {e}");
     }
     StatusCode::OK
@@ -306,7 +348,10 @@ mod tests {
     async fn play_media_file_returns_200() {
         let (state, _dir) = test_state();
         let app = build_router(state);
-        let body = serde_json::json!({"file_path": "/tmp/test.mkv", "player_path": ""});
+        let body = serde_json::json!({
+            "file_path": "/tmp/test.mkv",
+            "player_path": "powershell.exe"
+        });
         let req = Request::builder()
             .method(Method::POST)
             .uri("/playMediaFile")
@@ -315,5 +360,36 @@ mod tests {
             .unwrap();
         let res = app.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn play_media_file_rejects_non_video_and_leading_dash_paths() {
+        for bad_path in [
+            "",
+            "/tmp/evil.exe",
+            "/tmp/evil.ps1",
+            "/tmp/notes.txt",
+            "mkv",
+            "--script=/tmp/evil.mkv",
+        ] {
+            let (state, _dir) = test_state();
+            let app = build_router(state);
+            let body = serde_json::json!({
+                "file_path": bad_path,
+                "player_path": "calc.exe"
+            });
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/playMediaFile")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {bad_path:?}"
+            );
+        }
     }
 }
