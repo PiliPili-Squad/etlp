@@ -2,7 +2,7 @@
 // @name         etlp
 // @name:zh-CN   etlp
 // @namespace    https://github.com/PiliPili-Team/etlp
-// @version      2026.12.16
+// @version      2026.12.23
 // @description  Send Emby, Jellyfin, and Plex playback to etlp.
 // @author       PiliPili-Team
 // @icon         data:image/png;base64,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
@@ -26,6 +26,7 @@
 // @grant        GM_addStyle
 // @run-at       document-start
 // @connect      127.0.0.1
+// @connect      localhost
 // @license      MIT
 // ==/UserScript==
 
@@ -2442,9 +2443,237 @@
         handlePlaybackInfo(playbackUrl, playbackUrl, { headers: xhr._etlpHeaders });
     }
 
+    const BRIDGE_PROTOCOL_VERSION = "1";
+    const ALLOWED_BRIDGE_HOSTS = new Set(["127.0.0.1", "localhost"]);
+
+    function scriptVersion() {
+        if (
+            typeof GM_info !== "undefined" &&
+            GM_info &&
+            GM_info.script &&
+            typeof GM_info.script.version === "string" &&
+            GM_info.script.version
+        ) {
+            return GM_info.script.version;
+        }
+        return "2026.12.23";
+    }
+
+    function installStandardBridge() {
+        if (window.top !== window.self) {
+            return;
+        }
+
+        const version = scriptVersion();
+
+        function reply(payload) {
+            document.dispatchEvent(
+                new CustomEvent("etlp:res", {
+                    detail: JSON.stringify(payload),
+                })
+            );
+        }
+
+        function announceReady() {
+            if (document.documentElement) {
+                document.documentElement.dataset.etlpVersion = version;
+                document.documentElement.dataset.etlpProtocol =
+                    BRIDGE_PROTOCOL_VERSION;
+            }
+            document.dispatchEvent(
+                new CustomEvent("etlp:ready", {
+                    detail: JSON.stringify({
+                        version,
+                        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+                    }),
+                })
+            );
+        }
+
+        document.addEventListener("etlp:req", (event) => {
+            let req;
+            try {
+                req =
+                    typeof event.detail === "string"
+                        ? JSON.parse(event.detail)
+                        : event.detail;
+            } catch (_error) {
+                return;
+            }
+            if (!req || typeof req !== "object") {
+                return;
+            }
+            const id = req.id;
+            if (typeof id !== "string" || id.length === 0 || id.length > 128) {
+                return;
+            }
+
+            if (req.action === "ping") {
+                reply({
+                    id,
+                    ok: true,
+                    version,
+                    protocolVersion: BRIDGE_PROTOCOL_VERSION,
+                    port: currentPort(),
+                });
+                return;
+            }
+
+            const host = req.host === undefined ? "127.0.0.1" : req.host;
+            if (typeof host !== "string" || !ALLOWED_BRIDGE_HOSTS.has(host)) {
+                reply({
+                    id,
+                    ok: false,
+                    error: "INVALID_HOST",
+                    version,
+                    protocolVersion: BRIDGE_PROTOCOL_VERSION,
+                });
+                return;
+            }
+
+            const port = req.port === undefined ? currentPort() : req.port;
+            if (
+                typeof port !== "number" ||
+                !Number.isInteger(port) ||
+                port < 1 ||
+                port > 65535
+            ) {
+                reply({
+                    id,
+                    ok: false,
+                    error: "INVALID_PORT",
+                    version,
+                    protocolVersion: BRIDGE_PROTOCOL_VERSION,
+                });
+                return;
+            }
+
+            const baseUrl = `http://${host}:${port}`;
+
+            if (req.action === "probe") {
+                GM_xmlhttpRequest({
+                    method: "GET",
+                    url: `${baseUrl}/`,
+                    timeout: 2500,
+                    onload: (res) => {
+                        const status =
+                            typeof res.status === "number" ? res.status : 0;
+                        reply({
+                            id,
+                            ok: status >= 200 && status < 300,
+                            status,
+                            version,
+                            protocolVersion: BRIDGE_PROTOCOL_VERSION,
+                        });
+                    },
+                    onerror: () => {
+                        reply({
+                            id,
+                            ok: false,
+                            status: 0,
+                            error: "NETWORK_ERROR",
+                            version,
+                            protocolVersion: BRIDGE_PROTOCOL_VERSION,
+                        });
+                    },
+                    ontimeout: () => {
+                        reply({
+                            id,
+                            ok: false,
+                            status: 0,
+                            error: "TIMEOUT",
+                            version,
+                            protocolVersion: BRIDGE_PROTOCOL_VERSION,
+                        });
+                    },
+                });
+                return;
+            }
+
+            if (req.action === "play") {
+                if (
+                    !req.payload ||
+                    typeof req.payload !== "object" ||
+                    Array.isArray(req.payload)
+                ) {
+                    reply({
+                        id,
+                        ok: false,
+                        error: "INVALID_PAYLOAD",
+                        version,
+                        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+                    });
+                    return;
+                }
+                GM_xmlhttpRequest({
+                    method: "POST",
+                    url: `${baseUrl}/etlp`,
+                    headers: { "Content-Type": "application/json" },
+                    data: JSON.stringify(req.payload),
+                    timeout: 12000,
+                    onload: (res) => {
+                        const status =
+                            typeof res.status === "number" ? res.status : 0;
+                        const responseText =
+                            typeof res.responseText === "string"
+                                ? res.responseText.slice(0, 4096)
+                                : "";
+                        reply({
+                            id,
+                            ok: status >= 200 && status < 300,
+                            status,
+                            responseText,
+                            version,
+                            protocolVersion: BRIDGE_PROTOCOL_VERSION,
+                        });
+                    },
+                    onerror: () => {
+                        reply({
+                            id,
+                            ok: false,
+                            status: 0,
+                            error: "NETWORK_ERROR",
+                            version,
+                            protocolVersion: BRIDGE_PROTOCOL_VERSION,
+                        });
+                    },
+                    ontimeout: () => {
+                        reply({
+                            id,
+                            ok: false,
+                            status: 0,
+                            error: "TIMEOUT",
+                            version,
+                            protocolVersion: BRIDGE_PROTOCOL_VERSION,
+                        });
+                    },
+                });
+                return;
+            }
+
+            reply({
+                id,
+                ok: false,
+                error: "UNKNOWN_ACTION",
+                version,
+                protocolVersion: BRIDGE_PROTOCOL_VERSION,
+            });
+        });
+
+        if (document.documentElement) {
+            announceReady();
+        }
+        if (document.readyState === "loading") {
+            document.addEventListener("DOMContentLoaded", announceReady, {
+                once: true,
+            });
+        }
+    }
+
     function start() {
         syncSettings();
         registerMenus();
+        installStandardBridge();
         installClickCapture();
         installFetchHook();
         installXhrHook();
