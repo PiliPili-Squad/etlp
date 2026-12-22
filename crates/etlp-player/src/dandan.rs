@@ -305,6 +305,7 @@ impl DanDanHandle {
         args: &LaunchArgs,
         cfg: &DanDanConfig,
     ) -> Result<Self, DanDanError> {
+        crate::executable::validate_media_path(&args.media_path)?;
         let (dandan_args, mode) = build_dandan_args(args);
         let child = match mode {
             DanDanLaunchMode::Local => {

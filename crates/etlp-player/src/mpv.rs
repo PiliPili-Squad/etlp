@@ -520,12 +520,7 @@ impl MpvHandle {
     /// scripts use. Chapter injection is handled asynchronously after
     /// `file-loaded` by `PlayerManager`.
     pub async fn spawn(args: LaunchArgs) -> Result<Self, PlayerError> {
-        if args.media_path.trim_start().starts_with('-') {
-            return Err(PlayerError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "refusing media_path starting with '-'",
-            )));
-        }
+        crate::executable::validate_media_path(&args.media_path)?;
         let ipc = match &args.static_ipc {
             Some(p) => IpcPath::from_static(p),
             None => IpcPath::generate(),

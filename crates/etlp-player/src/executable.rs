@@ -9,6 +9,27 @@
 
 use std::path::Path;
 
+/// Validate a media path before passing it to any external player CLI.
+///
+/// Rejects empty strings and leading-`-` arguments so a crafted path cannot be
+/// parsed as a player option flag.
+pub fn validate_media_path(path: &str) -> std::io::Result<()> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing empty media_path",
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing media_path starting with '-'",
+        ));
+    }
+    Ok(())
+}
+
 /// Map a player path to the binary that should actually be spawned.
 ///
 /// For a macOS `.app` bundle this returns the executable inside
@@ -116,5 +137,25 @@ mod tests {
     fn app_suffix_untouched_off_macos() {
         // Off macOS a `.app` path is not a bundle and must pass through as-is.
         assert_eq!(resolve_player_executable("/x/IINA.app"), "/x/IINA.app");
+    }
+
+    #[test]
+    fn validate_media_path_rejects_empty_and_leading_dash() {
+        for bad in ["", "   ", "-v", "--script=/tmp/evil.lua", "  --opt=1"] {
+            assert!(
+                validate_media_path(bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+        for ok in [
+            "http://example.com/a.mkv",
+            "https://example.com/a.mp4",
+            "/mnt/media/a.mkv",
+            r"D:\Media\ep1.mkv",
+            r"\\nas\media\ep1.mkv",
+            "./-leading-dash.mkv",
+        ] {
+            assert!(validate_media_path(ok).is_ok(), "expected ok for {ok:?}");
+        }
     }
 }

@@ -164,13 +164,64 @@ pub struct OpenFolderBody {
     pub file_path: String,
 }
 
-/// `POST /openFolder` – open a directory in the platform file manager.
+const EXECUTABLE_BUNDLE_EXT: &[&str] =
+    &["app", "workflow", "action", "scptd", "pkg", "mpkg"];
+
+fn is_executable_bundle_dir(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            let lower = ext.to_ascii_lowercase();
+            EXECUTABLE_BUNDLE_EXT.contains(&lower.as_str())
+        })
+}
+
+/// `POST /openFolder` – open an existing local directory in the platform file manager.
+///
+/// Rejects macOS executable bundle directories (e.g. `.app`, `.workflow`) so
+/// `open` can never launch an application bundle. If `file_path` points to an
+/// existing regular file, its existing parent directory is opened instead.
 pub async fn open_folder_route(
     State(_state): State<SharedState>,
     Json(body): Json<OpenFolderBody>,
 ) -> StatusCode {
-    warn_if_not_exists(&body.file_path);
-    if let Err(e) = open_folder(&body.file_path) {
+    let trimmed = body.file_path.trim();
+    if trimmed.is_empty() {
+        tracing::warn!("open_folder: rejected empty file_path");
+        return StatusCode::BAD_REQUEST;
+    }
+
+    let path = std::path::Path::new(trimmed);
+    if is_executable_bundle_dir(path) {
+        tracing::warn!(
+            file_path = ?body.file_path,
+            "open_folder: rejected executable bundle directory"
+        );
+        return StatusCode::BAD_REQUEST;
+    }
+
+    let dir_to_open = if path.is_dir() {
+        Some(path)
+    } else if path.is_file() {
+        path.parent()
+            .filter(|p| p.is_dir() && !is_executable_bundle_dir(p))
+    } else {
+        None
+    };
+
+    let Some(dir) = dir_to_open else {
+        tracing::warn!(
+            file_path = ?body.file_path,
+            "open_folder: rejected non-existent or non-directory path"
+        );
+        return StatusCode::BAD_REQUEST;
+    };
+
+    let Some(dir_str) = dir.to_str() else {
+        return StatusCode::BAD_REQUEST;
+    };
+
+    if let Err(e) = open_folder(dir_str) {
         tracing::warn!("open_folder: {e}");
     }
     StatusCode::OK
@@ -331,9 +382,10 @@ mod tests {
 
     #[tokio::test]
     async fn open_folder_returns_200() {
-        let (state, _dir) = test_state();
+        let (state, dir) = test_state();
         let app = build_router(state);
-        let body = serde_json::json!({"file_path": "/tmp"});
+        let body =
+            serde_json::json!({"file_path": dir.path().to_string_lossy()});
         let req = Request::builder()
             .method(Method::POST)
             .uri("/openFolder")
@@ -342,6 +394,50 @@ mod tests {
             .unwrap();
         let res = app.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn open_folder_rejects_executable_bundle_directories() {
+        let (state, dir) = test_state();
+        let fake_app = dir.path().join("Payload.app");
+        std::fs::create_dir_all(&fake_app).unwrap();
+        let app = build_router(state);
+        let body = serde_json::json!({
+            "file_path": fake_app.to_string_lossy()
+        });
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/openFolder")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn open_folder_rejects_nonexistent_and_urls() {
+        for bad in [
+            "",
+            "https://evil.example/payload",
+            "/nonexistent-etlp-dir-123456/evil.exe",
+        ] {
+            let (state, _dir) = test_state();
+            let app = build_router(state);
+            let body = serde_json::json!({"file_path": bad});
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/openFolder")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {bad:?}"
+            );
+        }
     }
 
     #[tokio::test]
