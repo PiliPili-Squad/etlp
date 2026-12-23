@@ -28,6 +28,7 @@ tokio-util.workspace    = true
 tower-http.workspace    = true
 regex.workspace         = true
 uuid.workspace          = true
+url.workspace           = true
 dirs.workspace          = true
 
 [target.'cfg(target_os = "windows")'.dependencies]

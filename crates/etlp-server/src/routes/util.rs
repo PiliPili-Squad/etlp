@@ -156,12 +156,35 @@ pub async fn trakt_auth(
 
 // ── /openFolder ───────────────────────────────────────────────────────────────
 
+/// Subset of a qBittorrent `/api/v2/torrents/info` entry used by
+/// `/openFolder` (`content_path`) and `/playMediaFile` (`save_path`).
+#[derive(Debug, Default, Deserialize)]
+pub struct QbTorrentInfo {
+    #[serde(default)]
+    pub content_path: String,
+    #[serde(default)]
+    pub save_path: String,
+}
+
+/// Subset of a qBittorrent `/api/v2/torrents/files` entry used by
+/// `/playMediaFile` to pick the largest media file in a torrent.
+#[derive(Debug, Default, Deserialize)]
+pub struct QbTorrentFile {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
 /// JSON body for `POST /openFolder`.
 #[derive(Debug, Deserialize)]
 pub struct OpenFolderBody {
     /// Absolute path to the directory (or file inside it) to open.
     #[serde(default, alias = "full_path")]
     pub file_path: String,
+    /// Optional qBittorrent torrent info array (`info[0].content_path`).
+    #[serde(default)]
+    pub info: Vec<QbTorrentInfo>,
 }
 
 const EXECUTABLE_BUNDLE_EXT: &[&str] =
@@ -178,15 +201,24 @@ fn is_executable_bundle_dir(path: &std::path::Path) -> bool {
 
 /// `POST /openFolder` – open an existing local directory in the platform file manager.
 ///
-/// Translates server paths via configured `[path_map]` rules first, then
-/// rejects macOS executable bundle directories (e.g. `.app`, `.workflow`) so
-/// `open` can never launch an application bundle. If `file_path` points to an
-/// existing regular file, its existing parent directory is opened instead.
+/// Accepts `file_path` / `full_path` (Emby userscript) or `info[0].content_path`
+/// (qBittorrent userscript). Translates server paths via configured `[path_map]`
+/// rules first, then rejects macOS executable bundle directories (e.g. `.app`,
+/// `.workflow`) so `open` can never launch an application bundle. If the
+/// resolved path points to an existing regular file, its existing parent
+/// directory is opened instead.
 pub async fn open_folder_route(
     State(state): State<SharedState>,
     Json(body): Json<OpenFolderBody>,
 ) -> StatusCode {
-    let trimmed = body.file_path.trim();
+    let trimmed = if !body.file_path.trim().is_empty() {
+        body.file_path.trim()
+    } else {
+        body.info
+            .first()
+            .map(|i| i.content_path.trim())
+            .unwrap_or("")
+    };
     if trimmed.is_empty() {
         tracing::warn!("open_folder: rejected empty file_path");
         return StatusCode::BAD_REQUEST;
@@ -203,7 +235,7 @@ pub async fn open_folder_route(
     let translated = translated.trim();
     if translated.is_empty() {
         tracing::warn!(
-            file_path = ?body.file_path,
+            raw_path = ?trimmed,
             "open_folder: rejected empty translated file_path"
         );
         return StatusCode::BAD_REQUEST;
@@ -212,7 +244,7 @@ pub async fn open_folder_route(
     let path = std::path::Path::new(translated);
     if is_executable_bundle_dir(path) {
         tracing::warn!(
-            file_path = ?body.file_path,
+            raw_path = ?trimmed,
             translated = ?translated,
             "open_folder: rejected executable bundle directory"
         );
@@ -230,7 +262,7 @@ pub async fn open_folder_route(
 
     let Some(dir) = dir_to_open else {
         tracing::warn!(
-            file_path = ?body.file_path,
+            raw_path = ?trimmed,
             translated = ?translated,
             "open_folder: rejected non-existent or non-directory path"
         );
@@ -259,21 +291,111 @@ pub struct PlayMediaFileBody {
     /// is always used instead of a caller-supplied executable path.
     #[serde(default)]
     pub player_path: String,
+    /// Optional page URL sent by the qBittorrent userscript (accepted for
+    /// schema compatibility; never trusted as a remote stream host).
+    #[serde(default)]
+    pub href: String,
+    /// Optional qBittorrent torrent info array (`info[0].save_path`).
+    #[serde(default)]
+    pub info: Vec<QbTorrentInfo>,
+    /// Optional qBittorrent torrent file list (`name`, `size`).
+    #[serde(default)]
+    pub file: Vec<QbTorrentFile>,
+}
+
+/// Join a remote qBittorrent `save_path` and relative file `name` while
+/// preserving the separator style of `save_path` and rejecting `..` traversal.
+fn join_remote_path(save_path: &str, rel_name: &str) -> Option<String> {
+    let base = save_path.trim();
+    let rel = rel_name.trim().trim_start_matches(['/', '\\']);
+    if base.is_empty() || rel.is_empty() {
+        return None;
+    }
+    if rel.split(['/', '\\']).any(|seg| seg == "..") {
+        return None;
+    }
+    if base == "/" {
+        return Some(format!("/{rel}"));
+    }
+    let sep = if base.contains('\\') && !base.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let trimmed_base = base.trim_end_matches(['/', '\\']);
+    if trimmed_base.is_empty() {
+        return None;
+    }
+    Some(format!("{trimmed_base}{sep}{rel}"))
+}
+
+/// Build a remote `/send_media_file` URL using the trusted `dev.server_side_href`
+/// from local config. Returns `None` if `server_side_href` is not a valid
+/// `http://` or `https://` URL.
+fn build_remote_media_url(
+    server_side_href: &str,
+    raw_file_path: &str,
+    token: &str,
+) -> Option<String> {
+    let base = server_side_href.trim().trim_end_matches('/');
+    let mut url = url::Url::parse(base).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return None;
+    }
+    {
+        let mut segments = url.path_segments_mut().ok()?;
+        segments.pop_if_empty();
+        segments.push("send_media_file");
+    }
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("file_path", raw_file_path);
+        if !token.is_empty() {
+            pairs.append_pair("token", token);
+        }
+    }
+    Some(url.into())
+}
+
+/// Extract the raw server-side media path from either `file_path` or a
+/// qBittorrent `info[0].save_path` + largest `file[].name` payload.
+fn resolve_play_media_raw_path(body: &PlayMediaFileBody) -> Option<String> {
+    let direct = body.file_path.trim();
+    if !direct.is_empty() {
+        return Some(direct.to_owned());
+    }
+    let save_path = body.info.first()?.save_path.trim();
+    let largest = body
+        .file
+        .iter()
+        .filter(|f| !f.name.trim().is_empty())
+        .max_by_key(|f| f.size)?;
+    join_remote_path(save_path, &largest.name)
 }
 
 /// `POST /playMediaFile` – open a local media file with the configured player.
 ///
-/// Translates server paths via configured `[path_map]` rules, rejects non-video
-/// extensions and leading-`-` paths, and always ignores any caller-supplied
-/// `player_path` in favor of the executable configured in `state.config`.
+/// Accepts `file_path` or qBittorrent `info[0].save_path` + `file` (largest
+/// file by `size`), translates server paths via configured `[path_map]` rules,
+/// rejects non-video extensions and leading-`-` paths, and always ignores any
+/// caller-supplied `player_path` in favor of the executable configured in
+/// `state.config`. If the translated local file does not exist and
+/// `dev.server_side_href` is explicitly configured, falls back to streaming via
+/// `{server_side_href}/send_media_file`.
 pub async fn play_media_file(
     State(state): State<SharedState>,
     Json(body): Json<PlayMediaFileBody>,
 ) -> StatusCode {
-    let trimmed_file = body.file_path.trim();
+    let Some(raw_file) = resolve_play_media_raw_path(&body) else {
+        tracing::warn!(
+            "play_media_file: rejected missing or invalid file_path"
+        );
+        return StatusCode::BAD_REQUEST;
+    };
+    let trimmed_file = raw_file.trim();
     if trimmed_file.is_empty() || trimmed_file.starts_with('-') {
         tracing::warn!(
-            file_path = ?body.file_path,
+            file_path = ?trimmed_file,
             "play_media_file: rejected invalid file_path"
         );
         return StatusCode::BAD_REQUEST;
@@ -285,21 +407,27 @@ pub async fn play_media_file(
         );
     }
 
-    let (configured_player, path_pairs) = match state.config.read() {
-        Ok(cfg) => {
-            let player = cfg
-                .dev
-                .player_path
-                .clone()
-                .filter(|p| !p.trim().is_empty())
-                .unwrap_or_else(|| cfg.emby.player.clone());
-            (player, cfg.path_translation_pairs())
-        }
-        Err(e) => {
-            tracing::warn!("play_media_file: config lock poisoned: {e}");
-            return StatusCode::INTERNAL_SERVER_ERROR;
-        }
-    };
+    let (configured_player, path_pairs, server_side_href, http_server_token) =
+        match state.config.read() {
+            Ok(cfg) => {
+                let player = cfg
+                    .dev
+                    .player_path
+                    .clone()
+                    .filter(|p| !p.trim().is_empty())
+                    .unwrap_or_else(|| cfg.emby.player.clone());
+                (
+                    player,
+                    cfg.path_translation_pairs(),
+                    cfg.dev.server_side_href.clone(),
+                    cfg.dev.http_server_token.clone().unwrap_or_default(),
+                )
+            }
+            Err(e) => {
+                tracing::warn!("play_media_file: config lock poisoned: {e}");
+                return StatusCode::INTERNAL_SERVER_ERROR;
+            }
+        };
 
     let translated =
         etlp_media_server::translate_path(trimmed_file, &path_pairs);
@@ -309,7 +437,7 @@ pub async fn play_media_file(
         || !crate::routes::media::has_video_extension(translated)
     {
         tracing::warn!(
-            file_path = ?body.file_path,
+            file_path = ?trimmed_file,
             translated = ?translated,
             "play_media_file: rejected invalid or non-video translated file_path"
         );
@@ -323,8 +451,23 @@ pub async fn play_media_file(
         return StatusCode::BAD_REQUEST;
     }
 
-    warn_if_not_exists(translated);
-    if let Err(e) = open_media_file(translated, &resolved_player) {
+    let target = if !std::path::Path::new(translated).exists() {
+        server_side_href
+            .as_deref()
+            .filter(|h| !h.trim().is_empty())
+            .filter(|_| crate::routes::media::has_video_extension(trimmed_file))
+            .and_then(|href| {
+                build_remote_media_url(href, trimmed_file, &http_server_token)
+            })
+            .unwrap_or_else(|| {
+                warn_if_not_exists(translated);
+                translated.to_owned()
+            })
+    } else {
+        translated.to_owned()
+    };
+
+    if let Err(e) = open_media_file(&target, &resolved_player) {
         tracing::warn!("play_media_file: {e}");
     }
     StatusCode::OK
@@ -336,6 +479,7 @@ mod tests {
     use axum::http::{Method, Request, StatusCode};
     use tower::ServiceExt as _;
 
+    use super::{build_remote_media_url, join_remote_path};
     use crate::router::build_router;
     use crate::state::test_helpers::test_state;
 
@@ -519,6 +663,114 @@ mod tests {
             .unwrap();
         let res = app.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn open_folder_accepts_qb_info_content_path_and_translates() {
+        let (state, dir) = test_state();
+        let show_dir = dir.path().join("anime");
+        std::fs::create_dir_all(&show_dir).unwrap();
+        std::fs::write(show_dir.join("ep01.mkv"), b"").unwrap();
+        state.config.write().unwrap().path_map.push(
+            etlp_config::PathMapEntry {
+                src: "/downloads".to_owned(),
+                dst: dir.path().to_string_lossy().into_owned(),
+            },
+        );
+
+        let app = build_router(state);
+        let body = serde_json::json!({
+            "info": [{
+                "content_path": "/downloads/anime/ep01.mkv",
+                "hash": "abc123"
+            }]
+        });
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/openFolder")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn play_media_file_accepts_qb_payload_picks_largest_file() {
+        let (state, _dir) = test_state();
+        let app = build_router(state);
+        let body = serde_json::json!({
+            "href": "http://192.168.1.2:8080/",
+            "info": [{ "save_path": "/downloads/anime" }],
+            "file": [
+                { "name": "readme.txt", "size": 100 },
+                { "name": "Show/ep01.mkv", "size": 500_000_000 },
+                { "name": "Show/ep01.ass", "size": 50_000 }
+            ]
+        });
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/playMediaFile")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn play_media_file_rejects_qb_parent_dir_traversal() {
+        let (state, _dir) = test_state();
+        let app = build_router(state);
+        let body = serde_json::json!({
+            "info": [{ "save_path": "/downloads/anime" }],
+            "file": [{ "name": "../../etc/evil.mkv", "size": 1000 }]
+        });
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/playMediaFile")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn join_remote_path_preserves_separator_and_rejects_traversal() {
+        assert_eq!(
+            join_remote_path("/downloads/anime/", "Show/ep01.mkv").as_deref(),
+            Some("/downloads/anime/Show/ep01.mkv")
+        );
+        assert_eq!(
+            join_remote_path("/", "ep01.mkv").as_deref(),
+            Some("/ep01.mkv")
+        );
+        assert_eq!(
+            join_remote_path(r"D:\Downloads\", r"Show\ep01.mkv").as_deref(),
+            Some(r"D:\Downloads\Show\ep01.mkv")
+        );
+        assert!(join_remote_path("/downloads", "../evil.mkv").is_none());
+        assert!(join_remote_path("/downloads", r"a\..\evil.mkv").is_none());
+    }
+
+    #[test]
+    fn build_remote_media_url_encodes_query_and_rejects_non_http() {
+        let url = build_remote_media_url(
+            "http://192.168.1.2:58000/",
+            "/downloads/a b/ep 1.mkv",
+            "sec ret",
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "http://192.168.1.2:58000/send_media_file?file_path=%2Fdownloads%2Fa+b%2Fep+1.mkv&token=sec+ret"
+        );
+        assert!(
+            build_remote_media_url("file:///etc/passwd", "/a.mkv", "t")
+                .is_none()
+        );
+        assert!(build_remote_media_url("not-a-url", "/a.mkv", "t").is_none());
     }
 
     #[tokio::test]

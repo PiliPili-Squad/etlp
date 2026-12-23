@@ -13,20 +13,28 @@ use tracing::{info, warn};
 /// - Linux/WSL: `xdg-open`
 pub fn open_folder(path: &str) -> std::io::Result<()> {
     info!("open_folder: {path:?}");
-    #[cfg(target_os = "macos")]
+    #[cfg(test)]
     {
-        Command::new("open").arg(path).spawn()?;
+        let _ = path;
+        Ok(())
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(not(test))]
     {
-        let normalized = normalize_windows_path(path);
-        Command::new("explorer").arg(normalized).spawn()?;
+        #[cfg(target_os = "macos")]
+        {
+            Command::new("open").arg(path).spawn()?;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let normalized = normalize_windows_path(path);
+            Command::new("explorer").arg(normalized).spawn()?;
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Command::new("xdg-open").arg(path).spawn()?;
+        }
+        Ok(())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        Command::new("xdg-open").arg(path).spawn()?;
-    }
-    Ok(())
 }
 
 /// Launch `file_path` with the given player binary (or shell-open it).
@@ -37,11 +45,19 @@ pub fn open_media_file(
     player_path: &str,
 ) -> std::io::Result<()> {
     info!("open_media_file: {file_path:?} player={player_path:?}");
-    if player_path.is_empty() {
-        return open_folder(file_path);
+    #[cfg(test)]
+    {
+        let _ = (file_path, player_path);
+        Ok(())
     }
-    Command::new(player_path).arg(file_path).spawn()?;
-    Ok(())
+    #[cfg(not(test))]
+    {
+        if player_path.is_empty() {
+            return open_folder(file_path);
+        }
+        Command::new(player_path).arg(file_path).spawn()?;
+        Ok(())
+    }
 }
 
 /// Open `url` in the platform's default web browser.

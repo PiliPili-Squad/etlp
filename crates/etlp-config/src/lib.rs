@@ -170,6 +170,10 @@ pub struct DevSection {
     pub version_prefer_for_playlist: bool,
     /// Bearer token required by `GET /send_media_file`; absent disables auth.
     pub http_server_token: Option<String>,
+    /// Optional base URL of a remote `etlp` server (e.g. `http://192.168.1.2:58000`)
+    /// used by `POST /playMediaFile` to fall back to `/send_media_file` when the
+    /// translated local file does not exist on disk.
+    pub server_side_href: Option<String>,
     /// Ordered keywords for cross-version subtitle fallback extraction.
     ///
     /// When the selected media version has no subtitle, etlp scans other
@@ -227,6 +231,7 @@ impl Default for DevSection {
             last_ep_disable_playlist: false,
             version_prefer_for_playlist: true,
             http_server_token: None,
+            server_side_href: None,
             sub_extract_priority: Vec::new(),
             media_title_translate: String::new(),
             user_agent: None,
