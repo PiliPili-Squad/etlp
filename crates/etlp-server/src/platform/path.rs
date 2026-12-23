@@ -19,7 +19,8 @@ pub fn open_folder(path: &str) -> std::io::Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        Command::new("explorer").arg(path).spawn()?;
+        let normalized = normalize_windows_path(path);
+        Command::new("explorer").arg(normalized).spawn()?;
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -102,19 +103,9 @@ pub fn windows_to_wsl(path: &str) -> String {
     }
 }
 
-/// Apply the configured `[src]`/`[dst]` path-translation pairs to `path`.
-///
-/// Mirrors `tools.translate_path_by_config`: replaces the longest matching
-/// src prefix with its dst counterpart (first match wins).
-#[must_use]
-pub fn translate_path(path: &str, pairs: &[(String, String)]) -> String {
-    for (src, dst) in pairs {
-        if path.starts_with(src.as_str()) {
-            let remainder = path.get(src.len()..).unwrap_or("");
-            return format!("{dst}{remainder}");
-        }
-    }
-    path.to_owned()
+#[cfg(any(target_os = "windows", test))]
+fn normalize_windows_path(path: &str) -> String {
+    path.replace('/', "\\")
 }
 
 /// Log a warning if the path does not exist.
@@ -156,21 +147,12 @@ mod tests {
     }
 
     #[test]
-    fn translate_path_applies_first_matching_pair() {
-        let pairs = vec![
-            ("/mnt/disk1".to_owned(), "E:".to_owned()),
-            ("/mnt/disk2".to_owned(), "F:\\media".to_owned()),
-        ];
-        assert_eq!(translate_path("/mnt/disk1/a.mkv", &pairs), "E:/a.mkv");
+    fn normalize_windows_path_replaces_forward_slashes() {
+        assert_eq!(normalize_windows_path("E:/movie/dir"), "E:\\movie\\dir");
+        assert_eq!(normalize_windows_path("//nas/media"), "\\\\nas\\media");
         assert_eq!(
-            translate_path("/mnt/disk2/b.mkv", &pairs),
-            "F:\\media/b.mkv"
+            normalize_windows_path("E:\\already\\win"),
+            "E:\\already\\win"
         );
-        assert_eq!(translate_path("/other/path", &pairs), "/other/path");
-    }
-
-    #[test]
-    fn translate_path_empty_pairs_returns_original() {
-        assert_eq!(translate_path("/some/path", &[]), "/some/path");
     }
 }

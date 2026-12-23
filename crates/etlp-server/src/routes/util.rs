@@ -159,8 +159,8 @@ pub async fn trakt_auth(
 /// JSON body for `POST /openFolder`.
 #[derive(Debug, Deserialize)]
 pub struct OpenFolderBody {
-    /// Absolute path to the directory to open.
-    #[serde(default)]
+    /// Absolute path to the directory (or file inside it) to open.
+    #[serde(default, alias = "full_path")]
     pub file_path: String,
 }
 
@@ -178,11 +178,12 @@ fn is_executable_bundle_dir(path: &std::path::Path) -> bool {
 
 /// `POST /openFolder` – open an existing local directory in the platform file manager.
 ///
-/// Rejects macOS executable bundle directories (e.g. `.app`, `.workflow`) so
+/// Translates server paths via configured `[path_map]` rules first, then
+/// rejects macOS executable bundle directories (e.g. `.app`, `.workflow`) so
 /// `open` can never launch an application bundle. If `file_path` points to an
 /// existing regular file, its existing parent directory is opened instead.
 pub async fn open_folder_route(
-    State(_state): State<SharedState>,
+    State(state): State<SharedState>,
     Json(body): Json<OpenFolderBody>,
 ) -> StatusCode {
     let trimmed = body.file_path.trim();
@@ -191,10 +192,28 @@ pub async fn open_folder_route(
         return StatusCode::BAD_REQUEST;
     }
 
-    let path = std::path::Path::new(trimmed);
+    let path_pairs = match state.config.read() {
+        Ok(cfg) => cfg.path_translation_pairs(),
+        Err(e) => {
+            tracing::warn!("open_folder: config lock poisoned: {e}");
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        }
+    };
+    let translated = etlp_media_server::translate_path(trimmed, &path_pairs);
+    let translated = translated.trim();
+    if translated.is_empty() {
+        tracing::warn!(
+            file_path = ?body.file_path,
+            "open_folder: rejected empty translated file_path"
+        );
+        return StatusCode::BAD_REQUEST;
+    }
+
+    let path = std::path::Path::new(translated);
     if is_executable_bundle_dir(path) {
         tracing::warn!(
             file_path = ?body.file_path,
+            translated = ?translated,
             "open_folder: rejected executable bundle directory"
         );
         return StatusCode::BAD_REQUEST;
@@ -212,6 +231,7 @@ pub async fn open_folder_route(
     let Some(dir) = dir_to_open else {
         tracing::warn!(
             file_path = ?body.file_path,
+            translated = ?translated,
             "open_folder: rejected non-existent or non-directory path"
         );
         return StatusCode::BAD_REQUEST;
@@ -243,21 +263,18 @@ pub struct PlayMediaFileBody {
 
 /// `POST /playMediaFile` – open a local media file with the configured player.
 ///
-/// Rejects non-video extensions and leading-`-` paths, and always ignores any
-/// caller-supplied `player_path` in favor of the executable configured in
-/// `state.config`.
+/// Translates server paths via configured `[path_map]` rules, rejects non-video
+/// extensions and leading-`-` paths, and always ignores any caller-supplied
+/// `player_path` in favor of the executable configured in `state.config`.
 pub async fn play_media_file(
     State(state): State<SharedState>,
     Json(body): Json<PlayMediaFileBody>,
 ) -> StatusCode {
     let trimmed_file = body.file_path.trim();
-    if trimmed_file.is_empty()
-        || trimmed_file.starts_with('-')
-        || !crate::routes::media::has_video_extension(trimmed_file)
-    {
+    if trimmed_file.is_empty() || trimmed_file.starts_with('-') {
         tracing::warn!(
             file_path = ?body.file_path,
-            "play_media_file: rejected invalid or non-video file_path"
+            "play_media_file: rejected invalid file_path"
         );
         return StatusCode::BAD_REQUEST;
     }
@@ -268,18 +285,37 @@ pub async fn play_media_file(
         );
     }
 
-    let configured_player = match state.config.read() {
-        Ok(cfg) => cfg
-            .dev
-            .player_path
-            .clone()
-            .filter(|p| !p.trim().is_empty())
-            .unwrap_or_else(|| cfg.emby.player.clone()),
+    let (configured_player, path_pairs) = match state.config.read() {
+        Ok(cfg) => {
+            let player = cfg
+                .dev
+                .player_path
+                .clone()
+                .filter(|p| !p.trim().is_empty())
+                .unwrap_or_else(|| cfg.emby.player.clone());
+            (player, cfg.path_translation_pairs())
+        }
         Err(e) => {
             tracing::warn!("play_media_file: config lock poisoned: {e}");
             return StatusCode::INTERNAL_SERVER_ERROR;
         }
     };
+
+    let translated =
+        etlp_media_server::translate_path(trimmed_file, &path_pairs);
+    let translated = translated.trim();
+    if translated.is_empty()
+        || translated.starts_with('-')
+        || !crate::routes::media::has_video_extension(translated)
+    {
+        tracing::warn!(
+            file_path = ?body.file_path,
+            translated = ?translated,
+            "play_media_file: rejected invalid or non-video translated file_path"
+        );
+        return StatusCode::BAD_REQUEST;
+    }
+
     let resolved_player =
         etlp_player::resolve_player_executable(configured_player.trim());
     if resolved_player.is_empty() {
@@ -287,8 +323,8 @@ pub async fn play_media_file(
         return StatusCode::BAD_REQUEST;
     }
 
-    warn_if_not_exists(trimmed_file);
-    if let Err(e) = open_media_file(trimmed_file, &resolved_player) {
+    warn_if_not_exists(translated);
+    if let Err(e) = open_media_file(translated, &resolved_player) {
         tracing::warn!("play_media_file: {e}");
     }
     StatusCode::OK
@@ -456,6 +492,56 @@ mod tests {
             .unwrap();
         let res = app.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn open_folder_accepts_full_path_alias_and_translates_path() {
+        let (state, dir) = test_state();
+        let movie_dir = dir.path().join("movie");
+        std::fs::create_dir_all(&movie_dir).unwrap();
+        std::fs::write(movie_dir.join("ep1.mkv"), b"").unwrap();
+        state.config.write().unwrap().path_map.push(
+            etlp_config::PathMapEntry {
+                src: "/srv/media".to_owned(),
+                dst: dir.path().to_string_lossy().into_owned(),
+            },
+        );
+
+        let app = build_router(state);
+        let body = serde_json::json!({
+            "full_path": "/srv/media/movie/ep1.mkv"
+        });
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/openFolder")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn play_media_file_translates_path_and_revalidates_after_mapping() {
+        let (state, _dir) = test_state();
+        state.config.write().unwrap().path_map.push(
+            etlp_config::PathMapEntry {
+                src: "/srv/media".to_owned(),
+                dst: "-injected".to_owned(),
+            },
+        );
+        let app = build_router(state);
+        let body = serde_json::json!({
+            "file_path": "/srv/media/movie.mkv"
+        });
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/playMediaFile")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
