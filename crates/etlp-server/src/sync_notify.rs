@@ -220,19 +220,13 @@ pub fn classify_sync_error(err: &etlp_sync::SyncError) -> &'static str {
 /// Classify an upstream media-server error (e.g. Emby/Jellyfin series lookup)
 /// into the same concise user-facing reason vocabulary as [`classify_sync_error`].
 #[must_use]
-pub fn classify_media_server_error(
-    err: &etlp_net::NetError,
-) -> &'static str {
+pub fn classify_media_server_error(err: &etlp_net::NetError) -> &'static str {
     match err {
-        etlp_net::NetError::Request { source, .. }
-            if source.is_timeout() =>
-        {
+        etlp_net::NetError::Request { source, .. } if source.is_timeout() => {
             "请求超时"
         }
         etlp_net::NetError::Request { .. } => "网络错误",
-        etlp_net::NetError::Decode { source, .. }
-            if source.is_timeout() =>
-        {
+        etlp_net::NetError::Decode { source, .. } if source.is_timeout() => {
             "请求超时"
         }
         etlp_net::NetError::Decode { .. } => "响应解析失败",

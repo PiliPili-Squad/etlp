@@ -1703,11 +1703,7 @@ impl ShowIdsCache {
         self.values.get(key)
     }
 
-    fn insert(
-        &mut self,
-        key: ShowIdsKey,
-        value: Option<etlp_sync::TraktIds>,
-    ) {
+    fn insert(&mut self, key: ShowIdsKey, value: Option<etlp_sync::TraktIds>) {
         self.values.insert(key, value);
     }
 
@@ -1746,7 +1742,8 @@ fn shared_show_ids_insert(
     map.retain(|_, (_, at)| {
         now.saturating_duration_since(*at) < TRAKT_SHOW_IDS_TTL
     });
-    if map.len() >= TRAKT_SHOW_IDS_CACHE_CAP && !map.contains_key(key)
+    if map.len() >= TRAKT_SHOW_IDS_CACHE_CAP
+        && !map.contains_key(key)
         && let Some(oldest) = map
             .iter()
             .min_by_key(|(_, (_, at))| *at)
@@ -1979,9 +1976,7 @@ fn retain_backfill_not_in_current<'a>(
     }
     let mut kept_items = Vec::with_capacity(backfill_items.len());
     let mut kept_meta = Vec::with_capacity(backfill_meta.len());
-    for (item, meta) in
-        backfill_items.drain(..).zip(backfill_meta.drain(..))
-    {
+    for (item, meta) in backfill_items.drain(..).zip(backfill_meta.drain(..)) {
         if !current.contains(&episode_batch_identity(meta.0, meta.1)) {
             kept_items.push(item);
             kept_meta.push(meta);
@@ -2676,7 +2671,8 @@ async fn backfill_trakt_episodes<'a>(
     };
 
     // Show-level ids drive both the watched lookup and the mark payload.
-    let show_ids = match fetch_series_trakt_ids_cached(state, data, cache).await {
+    let show_ids = match fetch_series_trakt_ids_cached(state, data, cache).await
+    {
         Ok(Some(ids)) => ids,
         Ok(None) => {
             debug!(item = %data.media_title, "trakt: no show ids, skip backfill");
@@ -3063,6 +3059,16 @@ impl SyncBatchReport {
     }
 }
 
+/// Whether a Trakt episode is an intentional S0/E0 no-op when no usable IDs
+/// are available.
+fn is_s0_or_e0_episode(
+    kind: etlp_sync::TraktItemKind,
+    data: &PlaybackData,
+) -> bool {
+    kind == etlp_sync::TraktItemKind::Episode
+        && (data.season_number == Some(0) || data.index == Some(0))
+}
+
 fn sync_group_key(data: &PlaybackData) -> String {
     if data.item_type.eq_ignore_ascii_case("movie") {
         format!("movie:{}:{}", data.netloc, data.item_id)
@@ -3253,13 +3259,8 @@ async fn sync_trakt(
 
         if entry.completed {
             if let Some(guard) = state.try_begin_sync(&key, window) {
-                match build_trakt_item(
-                    state,
-                    kind,
-                    data,
-                    &mut show_ids_cache,
-                )
-                .await
+                match build_trakt_item(state, kind, data, &mut show_ids_cache)
+                    .await
                 {
                     Ok(Some(item)) => {
                         let url = trakt_item_url(
@@ -3279,15 +3280,19 @@ async fn sync_trakt(
                         current_guards.push(guard);
                     }
                     Ok(None) => {
-                        report.group_mut(data).trakt_mut().push_error(
-                            crate::sync_notify::REASON_UNMATCHED,
-                        );
+                        if is_s0_or_e0_episode(kind, data) {
+                            debug!(
+                                item = %data.media_title,
+                                "trakt: S0/E0 special has no usable ids, skip"
+                            );
+                        } else {
+                            report.group_mut(data).trakt_mut().push_error(
+                                crate::sync_notify::REASON_UNMATCHED,
+                            );
+                        }
                     }
                     Err(reason) => {
-                        report
-                            .group_mut(data)
-                            .trakt_mut()
-                            .push_error(reason);
+                        report.group_mut(data).trakt_mut().push_error(reason);
                     }
                 }
             } else {
@@ -3328,8 +3333,11 @@ async fn sync_trakt(
                     }
                 }
                 Ok(None) => {
-                    report.group_mut(data).trakt_mut().push_error(
-                        crate::sync_notify::REASON_UNMATCHED,
+                    // Below the completion threshold, an item lacking usable
+                    // provider IDs is an intentional no-op, not a sync failure.
+                    debug!(
+                        item = %data.media_title,
+                        "trakt: no usable ids, skip below completion threshold"
                     );
                 }
                 Err(reason) => {
@@ -3714,12 +3722,9 @@ async fn sync_bangumi(
                         "bangumi movie sync error for subject {}: {e}",
                         t.subject_id
                     );
-                    let resolved_title = fetch_bangumi_title(
-                        &api,
-                        t.subject_id,
-                        &movie_title,
-                    )
-                    .await;
+                    let resolved_title =
+                        fetch_bangumi_title(&api, t.subject_id, &movie_title)
+                            .await;
                     let sr = report
                         .group_mut(data)
                         .bangumi_subject_mut(t.subject_id);
@@ -7301,8 +7306,7 @@ mod tests {
                 fallback: None,
             },
         ];
-        let mut backfill_meta =
-            vec![(&data, 5, None), (&data, 6, None)];
+        let mut backfill_meta = vec![(&data, 5, None), (&data, 6, None)];
 
         super::retain_backfill_not_in_current(
             &mut backfill_items,
@@ -7328,12 +7332,44 @@ mod tests {
             media_title: "Spirited Away  |  2001.mkv".into(),
             ..PlaybackData::default()
         };
-        assert_eq!(
-            super::clean_movie_title(&media_only),
-            "Spirited Away"
-        );
+        assert_eq!(super::clean_movie_title(&media_only), "Spirited Away");
 
         let empty = PlaybackData::default();
         assert_eq!(super::clean_movie_title(&empty), "");
+    }
+
+    #[test]
+    fn s0_and_e0_episodes_without_ids_are_noop_specials() {
+        let season0 = PlaybackData {
+            season_number: Some(0),
+            index: Some(3),
+            ..PlaybackData::default()
+        };
+        let ep0 = PlaybackData {
+            season_number: Some(1),
+            index: Some(0),
+            ..PlaybackData::default()
+        };
+        let normal = PlaybackData {
+            season_number: Some(1),
+            index: Some(1),
+            ..PlaybackData::default()
+        };
+        assert!(super::is_s0_or_e0_episode(
+            etlp_sync::TraktItemKind::Episode,
+            &season0
+        ));
+        assert!(super::is_s0_or_e0_episode(
+            etlp_sync::TraktItemKind::Episode,
+            &ep0
+        ));
+        assert!(!super::is_s0_or_e0_episode(
+            etlp_sync::TraktItemKind::Episode,
+            &normal
+        ));
+        assert!(!super::is_s0_or_e0_episode(
+            etlp_sync::TraktItemKind::Movie,
+            &season0
+        ));
     }
 }

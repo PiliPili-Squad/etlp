@@ -1573,7 +1573,9 @@ pub async fn refresh_trakt_auth(
             Ok(AUTH_VALID.to_owned())
         }
         Ok(false) => begin_trakt_device_flow(&app, api).await,
-        Err(e @ (etlp_sync::SyncError::Io(_) | etlp_sync::SyncError::Json(_))) => {
+        Err(
+            e @ (etlp_sync::SyncError::Io(_) | etlp_sync::SyncError::Json(_)),
+        ) => {
             warn!("refresh_trakt_auth: local token/response error: {e}");
             Err(format!("trakt auth failed: {e}"))
         }

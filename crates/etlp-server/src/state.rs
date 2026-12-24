@@ -24,6 +24,9 @@ struct RecentSyncEntry {
 
 type RecentSyncMap = Arc<RwLock<HashMap<String, RecentSyncEntry>>>;
 
+type TraktShowIdsCache =
+    RwLock<HashMap<(String, String, String), (etlp_sync::TraktIds, Instant)>>;
+
 /// RAII guard for an in-flight watch-history sync slot.
 ///
 /// Acquiring a guard atomically reserves `key` in `AppState::recent_syncs` so
@@ -122,8 +125,7 @@ pub struct AppState {
     /// settlement batches so Trakt link enrichment and backfill do not issue a
     /// fresh Emby/Jellyfin series lookup for every playback. Failures are not
     /// stored here, so a transient media-server error can recover immediately.
-    pub trakt_show_ids:
-        RwLock<HashMap<(String, String, String), (etlp_sync::TraktIds, Instant)>>,
+    pub trakt_show_ids: TraktShowIdsCache,
     /// Active player sessions persisted to disk so the service can recover
     /// tracking across restarts (e.g. updater or crash).
     pub active_sessions:
@@ -240,7 +242,8 @@ impl AppState {
             return Some(SyncGuard::noop());
         };
         map.retain(|_, entry| {
-            entry.pending || now.saturating_duration_since(entry.at) < entry.window
+            entry.pending
+                || now.saturating_duration_since(entry.at) < entry.window
         });
         if let Some(entry) = map.get(key)
             && (entry.pending

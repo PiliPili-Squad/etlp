@@ -476,9 +476,9 @@ fn migrate_autostart(app: &tauri::AppHandle, legacy_pref: bool) {
         let app_handle = app.clone();
         let title = title.to_owned();
         let body = body.to_owned();
-        let _ = tauri::async_runtime::spawn_blocking(move || {
+        drop(tauri::async_runtime::spawn_blocking(move || {
             notify(&app_handle, &title, &body);
-        });
+        }));
     }
 
     // 3. Drop the redundant persisted preference; OS state is now the truth.
@@ -1220,11 +1220,11 @@ pub fn run() {
                                     format!("Failed to start service: {e}")
                                 };
                                 let notify_handle = app_handle.clone();
-                                let _ = tauri::async_runtime::spawn_blocking(
+                                drop(tauri::async_runtime::spawn_blocking(
                                     move || {
                                         notify(&notify_handle, "etlp", &body);
                                     },
-                                );
+                                ));
                             }
                         }
                     }
