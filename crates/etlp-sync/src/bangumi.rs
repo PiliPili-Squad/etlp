@@ -1503,13 +1503,19 @@ async fn enrich_with_chain(
     // the bug where a shared "walked" set collapsed every later pool to the raw
     // search hits.
     let mut visited: HashSet<u64> = HashSet::new();
-    let mut queue: VecDeque<u64> = in_result.iter().copied().collect();
+    // Seed the queue in `details` order so `root` (index 0) is always expanded
+    // first, and track incremental additions separately from `details.len()` so
+    // a directional probe hitting its 30-node cap before a dead end cannot
+    // starve Step 4a from expanding the opposite direction or alt adaptations.
+    let mut queue: VecDeque<u64> =
+        details.iter().map(|d| d.subject_id).collect();
+    let mut added: usize = 0;
 
     while let Some(id) = queue.pop_front() {
         if !visited.insert(id) {
             continue;
         }
-        if in_result.len() >= MAX_CHAIN_SUBJECTS {
+        if added >= MAX_CHAIN_SUBJECTS {
             break;
         }
 
@@ -1556,9 +1562,13 @@ async fn enrich_with_chain(
 
         for rid in neighbours {
             if in_result.insert(rid) {
+                if added >= MAX_CHAIN_SUBJECTS {
+                    break;
+                }
                 let detail =
                     load_subject_detail(api, rid, scrape_cache).await?;
                 details.push(detail);
+                added += 1;
             }
             // Always traverse through `rid` (even when already in the pool) so
             // its neighbours are reachable; `visited` prevents re-expansion.
@@ -2454,6 +2464,13 @@ pub async fn resolve_by_web_scrape_with_chain_result(
             );
             hits =
                 collect_air_date_hits(&ranked_deferred, ep_date, scrape_cache);
+            // Keep deferred details only when one matches `ep_date`; otherwise
+            // truncate so a dateless OVA/spinoff cannot flip
+            // `all_candidates_have_dates` to `false` and leak into fallback
+            // selection.
+            if hits.is_empty() {
+                details.truncate(before_deferred_len);
+            }
         }
     }
 
@@ -6768,5 +6785,131 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn deferred_without_episode_dates_does_not_bypass_all_candidates_have_dates()
+     {
+        let server = MockServer::start().await;
+
+        // `data[0]` (root) has dated episodes that do NOT match target air_date.
+        // `data[1]` (deferred OVA) matches title score >= 0.3 but has NO
+        // episode air dates. It must be truncated after missing in Step 4c so
+        // `all_candidates_have_dates` stays `true` and resolution returns None
+        // instead of falling back to `select_subject_by_start_date`.
+        mount_api_search(
+            &server,
+            vec![(4001, "DatedRoot"), (4002, "DatedRoot OVA")],
+        )
+        .await;
+        mount_api_subject(&server, 4001, "DatedRoot", Some("2024-01-01")).await;
+        mount_api_episodes_with_dates(&server, 4001, vec![(1, "2024-01-01")])
+            .await;
+        mount_api_subject(&server, 4002, "DatedRoot OVA", Some("2024-01-01"))
+            .await;
+        mount_api_episodes(&server, 4002, vec![]).await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/4001/subjects"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([])),
+            )
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let mut cache = crate::bangumi_web::ScrapeCache::default();
+        let kws: &[&str] = &["DatedRoot"];
+        let req = WebScrapeReq {
+            series: "DatedRoot",
+            keywords: kws,
+            alt_titles: &[],
+            search_floor_date: Some("2024-01-01"),
+            season_premiere_date: Some("2024-01-01"),
+            episode_air_date: Some("2024-06-01"),
+        };
+
+        let res =
+            resolve_by_web_scrape_with_chain_result(&req, &mut cache, &api)
+                .await
+                .unwrap();
+        assert_eq!(res, None);
+    }
+
+    #[tokio::test]
+    async fn directional_dead_end_at_30_nodes_still_expands_opposite_direction()
+    {
+        let server = MockServer::start().await;
+
+        // Root 100 starts 2020-01-01 and target episode is 2024-01-01, while
+        // `续集` has a 32-node dead-end chain (101..=132) that exhausts Step 3's
+        // 30-node cap, and the real matching episode sits on `前传` (99).
+        mount_api_search(&server, vec![(100, "LongChain")]).await;
+        mount_api_subject(&server, 100, "LongChain", Some("2020-01-01")).await;
+        mount_api_episodes_with_dates(&server, 100, vec![(1, "2020-01-01")])
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/100/subjects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!([
+                    { "id": 101, "name": "Seq 101", "relation": "续集", "type": 2 },
+                    { "id": 99, "name": "Prev 99", "relation": "前传", "type": 2 }
+                ]),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        for id in 101u64..=132 {
+            mount_api_subject(
+                &server,
+                id,
+                &format!("Seq {id}"),
+                Some("2021-01-01"),
+            )
+            .await;
+            mount_api_episodes_with_dates(&server, id, vec![(1, "2021-01-01")])
+                .await;
+            let body = if id < 132 {
+                serde_json::json!([
+                    { "id": id + 1, "name": format!("Seq {}", id + 1), "relation": "续集", "type": 2 }
+                ])
+            } else {
+                serde_json::json!([])
+            };
+            Mock::given(method("GET"))
+                .and(path(format!("/subjects/{id}/subjects")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+        }
+
+        mount_api_subject(&server, 99, "Prev 99", Some("2024-01-01")).await;
+        mount_api_episodes_with_dates(&server, 99, vec![(1, "2024-01-01")])
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/99/subjects"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([])),
+            )
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let mut cache = crate::bangumi_web::ScrapeCache::default();
+        let kws: &[&str] = &["LongChain"];
+        let req = WebScrapeReq {
+            series: "LongChain",
+            keywords: kws,
+            alt_titles: &[],
+            search_floor_date: Some("2020-01-01"),
+            season_premiere_date: Some("2024-01-01"),
+            episode_air_date: Some("2024-01-01"),
+        };
+
+        let res =
+            resolve_by_web_scrape_with_chain_result(&req, &mut cache, &api)
+                .await
+                .unwrap();
+        assert_eq!(res, Some(99));
     }
 }

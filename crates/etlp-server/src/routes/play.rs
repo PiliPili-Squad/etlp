@@ -2693,7 +2693,7 @@ async fn sync_bangumi(state: &SharedState, entries: &[SyncEntry<'_>]) {
                 continue;
             }
             let series_provider_ids = std::collections::BTreeMap::new();
-            let subject = resolve_bangumi_subject(
+            let t = match resolve_bangumi_subject(
                 &api,
                 &tmdb,
                 data,
@@ -2709,9 +2709,10 @@ async fn sync_bangumi(state: &SharedState, entries: &[SyncEntry<'_>]) {
                 &cache_path,
                 &mut scrape_cache,
             )
-            .await;
-            let Some(t) = subject else {
-                continue;
+            .await
+            {
+                Ok(Some(t)) => t,
+                Ok(None) | Err(_) => continue,
             };
             match sync_movie_subject(&api, t.subject_id).await {
                 Ok(ids) => {
@@ -2894,7 +2895,7 @@ async fn sync_bangumi(state: &SharedState, entries: &[SyncEntry<'_>]) {
 
         // Nothing to mark: register the subject as "watching" (enabled above).
         if pending.is_empty() {
-            if let Some(t) = resolve_bangumi_subject(
+            if let Ok(Some(t)) = resolve_bangumi_subject(
                 &api,
                 &tmdb,
                 data,
@@ -2941,8 +2942,8 @@ async fn sync_bangumi(state: &SharedState, entries: &[SyncEntry<'_>]) {
             .and_then(|v| v.parse::<u64>().ok());
 
         // Phase 1 — anchor episode's collection.
-        if anchor_ep_index > 0
-            && let Some(t) = resolve_bangumi_subject(
+        if anchor_ep_index > 0 {
+            let phase1_target = match resolve_bangumi_subject(
                 &api,
                 &tmdb,
                 anchor_data,
@@ -2959,37 +2960,46 @@ async fn sync_bangumi(state: &SharedState, entries: &[SyncEntry<'_>]) {
                 &mut scrape_cache,
             )
             .await
-        {
-            let anchor_consumed = process_backfill_collection(
-                &api,
-                &tmdb,
-                tmdb_series_id,
-                s_u32,
-                t.subject_id,
-                t.ep_offset,
-                date_preference,
-                &same_day_ranks,
-                &mut pending,
-                &mut touched,
-            )
-            .await;
-            // If no episode belonged to the anchor collection (e.g. only
-            // earlier split-arc episodes were pending) and the current episode
-            // was not completed, still register the anchor subject as watching
-            // when `mark_watching` is enabled.
-            if anchor_consumed == 0
-                && season_completed.is_empty()
-                && mark_watching
             {
-                match api.ensure_collected_watching(t.subject_id).await {
-                    Ok(()) => info!(
-                        "bangumi: subject {} marked watching ({}%)",
-                        t.subject_id, entry.progress as i64
-                    ),
-                    Err(e) => warn!(
-                        "bangumi watching mark failed for {}: {e}",
-                        t.subject_id
-                    ),
+                Ok(t) => t,
+                Err(_) => {
+                    // Transient API error: abort this season instead of
+                    // re-hammering the failing search endpoint in Phase 2.
+                    continue;
+                }
+            };
+            if let Some(t) = phase1_target {
+                let anchor_consumed = process_backfill_collection(
+                    &api,
+                    &tmdb,
+                    tmdb_series_id,
+                    s_u32,
+                    t.subject_id,
+                    t.ep_offset,
+                    date_preference,
+                    &same_day_ranks,
+                    &mut pending,
+                    &mut touched,
+                )
+                .await;
+                // If no episode belonged to the anchor collection (e.g. only
+                // earlier split-arc episodes were pending) and the current
+                // episode was not completed, still register the anchor subject
+                // as watching when `mark_watching` is enabled.
+                if anchor_consumed == 0
+                    && season_completed.is_empty()
+                    && mark_watching
+                {
+                    match api.ensure_collected_watching(t.subject_id).await {
+                        Ok(()) => info!(
+                            "bangumi: subject {} marked watching ({}%)",
+                            t.subject_id, entry.progress as i64
+                        ),
+                        Err(e) => warn!(
+                            "bangumi watching mark failed for {}: {e}",
+                            t.subject_id
+                        ),
+                    }
                 }
             }
         }
@@ -3010,7 +3020,7 @@ async fn sync_bangumi(state: &SharedState, entries: &[SyncEntry<'_>]) {
                 break;
             };
             let rem_date = pending.get(&rem_index).cloned().flatten();
-            let Some(t) = resolve_bangumi_subject(
+            let t = match resolve_bangumi_subject(
                 &api,
                 &tmdb,
                 anchor_data,
@@ -3027,10 +3037,18 @@ async fn sync_bangumi(state: &SharedState, entries: &[SyncEntry<'_>]) {
                 &mut scrape_cache,
             )
             .await
-            else {
-                // Unresolvable: drop it so the loop always makes progress.
-                let _ = pending.remove(&rem_index);
-                continue;
+            {
+                Ok(Some(t)) => t,
+                Ok(None) => {
+                    // Unresolvable: drop it so the loop always makes progress.
+                    let _ = pending.remove(&rem_index);
+                    continue;
+                }
+                Err(_) => {
+                    // Transient API error: stop Phase 2 immediately so
+                    // remaining episodes do not repeat failing requests.
+                    break;
+                }
             };
             let _consumed = process_backfill_collection(
                 &api,
@@ -3317,7 +3335,7 @@ async fn resolve_bangumi_subject(
     cache: &mut etlp_sync::SubjectCache,
     cache_path: &std::path::Path,
     scrape_cache: &mut etlp_sync::bangumi_web::ScrapeCache,
-) -> Option<BangumiTarget> {
+) -> Result<Option<BangumiTarget>, etlp_sync::SyncError> {
     use etlp_sync::{MapProvider, match_mapping};
 
     // Highest priority: an explicit user mapping pinned to this item by its
@@ -3357,10 +3375,10 @@ async fn resolve_bangumi_subject(
                 ep_offset = m.ep_offset,
                 "bangumi: subject from user mapping"
             );
-            return Some(BangumiTarget {
+            return Ok(Some(BangumiTarget {
                 subject_id: m.subject_id,
                 ep_offset: m.ep_offset,
-            });
+            }));
         }
         warn!(
             subject_id = m.subject_id,
@@ -3387,7 +3405,7 @@ async fn resolve_bangumi_subject(
     };
     if !title_fallback {
         debug!(item = %data.media_title, "bangumi: no provider id, fallback off");
-        return None;
+        return Ok(None);
     }
     // Only anime should reach title search; bgm's keyword index is anime-only.
     let genres_passed = if genres_match(&data.genres, genres) {
@@ -3415,7 +3433,7 @@ async fn resolve_bangumi_subject(
 
     if !genres_passed {
         debug!(item = %data.media_title, "bangumi: genres gate, skip fallback");
-        return None;
+        return Ok(None);
     }
 
     let season = data.season_number.unwrap_or(1);
@@ -3429,7 +3447,7 @@ async fn resolve_bangumi_subject(
             "bangumi: S0 specials cannot be auto-resolved — \
              add an explicit ID mapping in Settings → Bangumi to sync this item"
         );
-        return None;
+        return Ok(None);
     }
 
     // Episode 0 is typically a special/recap that doesn't align with any BGM
@@ -3441,7 +3459,7 @@ async fn resolve_bangumi_subject(
             "bangumi: episode 0 cannot be auto-resolved — \
              add an explicit ID mapping in Settings → Bangumi to sync this item"
         );
-        return None;
+        return Ok(None);
     }
 
     // ── Movie resolution ───────────────────────────────────────────────────────
@@ -3525,7 +3543,7 @@ async fn resolve_bangumi_subject(
             movie_keywords.iter().map(|s| s.as_str()).collect();
         if movie_keyword_refs.is_empty() {
             debug!("bangumi: no title keywords for movie, skip");
-            return None;
+            return Ok(None);
         }
 
         // TMDB alternate titles are best-effort: added to the name group when
@@ -3556,7 +3574,7 @@ async fn resolve_bangumi_subject(
                     title = %data.media_title,
                     "bangumi: aborting movie resolution due to transient API error: {e}"
                 );
-                return None;
+                return Err(e);
             }
         };
 
@@ -3589,7 +3607,7 @@ async fn resolve_bangumi_subject(
                                 title = %data.media_title,
                                 "bangumi: aborting movie resolution retry due to transient API error: {e}"
                             );
-                            return None;
+                            return Err(e);
                         }
                     };
                 }
@@ -3626,7 +3644,7 @@ async fn resolve_bangumi_subject(
                                     title = %data.media_title,
                                     "bangumi: aborting movie resolution retry due to transient API error: {e}"
                                 );
-                                return None;
+                                return Err(e);
                             }
                         };
                     }
@@ -3635,13 +3653,15 @@ async fn resolve_bangumi_subject(
             }
         }
 
-        let id = id?;
+        let Some(id) = id else {
+            return Ok(None);
+        };
         info!(
             subject_id = id,
             title = %data.media_title,
             "bangumi: movie subject resolved"
         );
-        return Some(BangumiTarget::auto(id));
+        return Ok(Some(BangumiTarget::auto(id)));
     }
 
     // ── TV episode resolution ──────────────────────────────────────────────────
@@ -3654,7 +3674,7 @@ async fn resolve_bangumi_subject(
         if scrape_cache.cache_hit_logged.insert(id) {
             debug!(id, "bangumi: subject from cache");
         }
-        return Some(BangumiTarget::auto(id));
+        return Ok(Some(BangumiTarget::auto(id)));
     }
 
     let tmdb_series_id: Option<u64> = series_provider_ids
@@ -3683,7 +3703,7 @@ async fn resolve_bangumi_subject(
     let keyword_refs: Vec<&str> = keywords.iter().map(|s| s.as_str()).collect();
     if keyword_refs.is_empty() {
         debug!("bangumi: no title keywords for fallback, skip");
-        return None;
+        return Ok(None);
     }
 
     let s_u32 = data.season_number.and_then(|s| u32::try_from(s).ok());
@@ -3832,7 +3852,7 @@ async fn resolve_bangumi_subject(
                 episode = ep_index,
                 "bangumi: aborting TV resolution due to transient API error: {e}"
             );
-            return None;
+            return Err(e);
         }
     };
 
@@ -3866,7 +3886,7 @@ async fn resolve_bangumi_subject(
                             episode = ep_index,
                             "bangumi: aborting TV resolution retry due to transient API error: {e}"
                         );
-                        return None;
+                        return Err(e);
                     }
                 };
             }
@@ -3907,7 +3927,7 @@ async fn resolve_bangumi_subject(
                                 episode = ep_index,
                                 "bangumi: aborting TV resolution retry due to transient API error: {e}"
                             );
-                            return None;
+                            return Err(e);
                         }
                     };
                 }
@@ -3916,7 +3936,9 @@ async fn resolve_bangumi_subject(
         }
     }
 
-    let id = id?;
+    let Some(id) = id else {
+        return Ok(None);
+    };
 
     info!(
         subject_id = id,
@@ -3931,7 +3953,7 @@ async fn resolve_bangumi_subject(
     {
         warn!("bangumi: subject cache write failed: {e}");
     }
-    Some(BangumiTarget::auto(id))
+    Ok(Some(BangumiTarget::auto(id)))
 }
 
 /// Whether any of `item_genres` matches the `|`-separated `pattern`.
@@ -5249,5 +5271,192 @@ mod tests {
                 .contains(&("options/sub-files".into(), serde_json::json!([])))
         );
         assert!(props.contains(&("sub-files".into(), serde_json::json!([]))));
+    }
+
+    async fn spawn_mock_http_server(
+        search_status: u16,
+        search_body: &'static str,
+        tmdb_ep_air_date: &'static str,
+    ) -> Result<
+        (String, std::sync::Arc<std::sync::atomic::AtomicUsize>),
+        std::io::Error,
+    > {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let search_calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = Arc::clone(&search_calls);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls_conn = Arc::clone(&calls_bg);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(
+                        buf.get(..n).unwrap_or_default(),
+                    );
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (status, body) = if first_line
+                        .contains("/search/subjects")
+                    {
+                        calls_conn.fetch_add(1, Ordering::SeqCst);
+                        (search_status, search_body.to_owned())
+                    } else if first_line.contains("/episode/") {
+                        (200, format!(r#"{{"air_date":"{tmdb_ep_air_date}"}}"#))
+                    } else if first_line.contains("/alternative_titles") {
+                        (200, r#"{"results":[]}"#.to_owned())
+                    } else {
+                        (
+                            200,
+                            r#"{"original_name":"","first_air_date":"2024-05-01","genres":[]}"#.to_owned(),
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        Ok((format!("http://{addr}"), search_calls))
+    }
+
+    #[tokio::test]
+    async fn resolve_bangumi_subject_propagates_transient_err_without_date_retry()
+     {
+        let Ok((base_url, search_calls)) = spawn_mock_http_server(
+            500,
+            r#"{"title":"Internal Error"}"#,
+            "2024-05-01",
+        )
+        .await
+        else {
+            return;
+        };
+        let proxy = etlp_sync::SyncProxy::new(None, None, false);
+        let Ok(api) = etlp_sync::BangumiApi::new(
+            "u",
+            "t",
+            false,
+            &base_url,
+            etlp_sync::new_bgm_read_cache(),
+            proxy.clone(),
+        ) else {
+            return;
+        };
+        let Ok(tmdb) = etlp_sync::TmdbClient::new("k", &base_url, proxy) else {
+            return;
+        };
+        let mut data = PlaybackData {
+            item_type: "Episode".into(),
+            series_name: "TestSeries".into(),
+            season_number: Some(1),
+            index: Some(1),
+            ..Default::default()
+        };
+        data.genres.push("Animation".into());
+        let mut series_ids = std::collections::BTreeMap::new();
+        series_ids.insert("Tmdb".into(), "12345".into());
+        let mut cache = etlp_sync::SubjectCache::default();
+        let mut scrape_cache = etlp_sync::bangumi_web::ScrapeCache::default();
+        let cache_path =
+            std::path::PathBuf::from("nonexistent_test_cache.json");
+
+        let res = super::resolve_bangumi_subject(
+            &api,
+            &tmdb,
+            &data,
+            1,
+            Some("2024-05-03".into()),
+            Some("2024-05-01".into()),
+            true,
+            etlp_config::DatePreference::Tmdb,
+            "",
+            &[],
+            &series_ids,
+            &mut cache,
+            &cache_path,
+            &mut scrape_cache,
+        )
+        .await;
+
+        assert!(res.is_err());
+        assert_eq!(search_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn resolve_bangumi_subject_returns_ok_none_on_empty_search() {
+        let Ok((base_url, search_calls)) = spawn_mock_http_server(
+            200,
+            r#"{"total":0,"data":[]}"#,
+            "2024-05-01",
+        )
+        .await
+        else {
+            return;
+        };
+        let proxy = etlp_sync::SyncProxy::new(None, None, false);
+        let Ok(api) = etlp_sync::BangumiApi::new(
+            "u",
+            "t",
+            false,
+            &base_url,
+            etlp_sync::new_bgm_read_cache(),
+            proxy.clone(),
+        ) else {
+            return;
+        };
+        let Ok(tmdb) = etlp_sync::TmdbClient::new("k", &base_url, proxy) else {
+            return;
+        };
+        let mut data = PlaybackData {
+            item_type: "Episode".into(),
+            series_name: "MissingSeries".into(),
+            season_number: Some(1),
+            index: Some(1),
+            ..Default::default()
+        };
+        data.genres.push("Animation".into());
+        let mut series_ids = std::collections::BTreeMap::new();
+        series_ids.insert("Tmdb".into(), "12345".into());
+        let mut cache = etlp_sync::SubjectCache::default();
+        let mut scrape_cache = etlp_sync::bangumi_web::ScrapeCache::default();
+        let cache_path =
+            std::path::PathBuf::from("nonexistent_test_cache.json");
+
+        let res = super::resolve_bangumi_subject(
+            &api,
+            &tmdb,
+            &data,
+            1,
+            Some("2024-05-03".into()),
+            Some("2024-05-01".into()),
+            true,
+            etlp_config::DatePreference::Tmdb,
+            "",
+            &[],
+            &series_ids,
+            &mut cache,
+            &cache_path,
+            &mut scrape_cache,
+        )
+        .await;
+
+        assert!(matches!(res, Ok(None)));
+        // Stage 1/2/3 all ran and returned empty cleanly (3 calls; alternate
+        // date retry hits scrape_cache with the same search floor window).
+        assert_eq!(search_calls.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 }
