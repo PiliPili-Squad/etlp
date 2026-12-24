@@ -217,6 +217,45 @@ pub fn classify_sync_error(err: &etlp_sync::SyncError) -> &'static str {
     }
 }
 
+/// Classify an upstream media-server error (e.g. Emby/Jellyfin series lookup)
+/// into the same concise user-facing reason vocabulary as [`classify_sync_error`].
+#[must_use]
+pub fn classify_media_server_error(
+    err: &etlp_net::NetError,
+) -> &'static str {
+    match err {
+        etlp_net::NetError::Request { source, .. }
+            if source.is_timeout() =>
+        {
+            "请求超时"
+        }
+        etlp_net::NetError::Request { .. } => "网络错误",
+        etlp_net::NetError::Decode { source, .. }
+            if source.is_timeout() =>
+        {
+            "请求超时"
+        }
+        etlp_net::NetError::Decode { .. } => "响应解析失败",
+        etlp_net::NetError::Status { status, .. }
+            if *status == 401 || *status == 403 =>
+        {
+            "认证已过期"
+        }
+        etlp_net::NetError::Status { status, .. } if *status == 404 => {
+            REASON_UNMATCHED
+        }
+        etlp_net::NetError::Status { status, .. } if *status == 408 => {
+            "请求超时"
+        }
+        etlp_net::NetError::Status { status, .. } if *status >= 500 => {
+            "服务端错误"
+        }
+        etlp_net::NetError::Status { .. } | etlp_net::NetError::Build(_) => {
+            "请求失败"
+        }
+    }
+}
+
 /// Return the standard concise reason when no Bangumi subject matched.
 pub const REASON_UNMATCHED: &str = "未匹配到条目（可加 ID 映射）";
 

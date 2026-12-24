@@ -2,6 +2,16 @@ import { zhCN } from "./zh-CN";
 
 export const tr: typeof zhCN = {
     ...zhCN,
+    ov_recent_sync: "Son Eşitleme",
+    ov_recent_sync_clear: "Temizle",
+    ov_recent_sync_empty: "Son eşitleme etkinliği yok",
+    sys_notifications: "Bildirimler",
+    sys_sync_notify_mode: "Eşitleme Sonucu Bildirimleri",
+    sys_sync_notify_mode_desc:
+        "Bangumi / Trakt eşitleme sonuçları için masaüstü bildirimlerinin gösterilip gösterilmeyeceğini kontrol eder (oturum başına en fazla bir açılır pencereye toplanır)",
+    sys_sync_notify_off: "Kapalı",
+    sys_sync_notify_failure_only: "Yalnızca Hatalar",
+    sys_sync_notify_all: "Tüm Sonuçlar",
 
     // App
     app_name: "Genshin",

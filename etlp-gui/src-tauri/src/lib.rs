@@ -381,14 +381,28 @@ fn current_sync_notify_mode(
         .unwrap_or_default()
 }
 
-/// Show a best-effort system notification. Failures (e.g. permissions denied)
-/// are ignored so notification problems never affect the app.
-fn notify(app: &tauri::AppHandle, title: &str, body: &str) {
-    if current_sync_notify_mode(app) != etlp_config::SyncNotifyMode::Off {
+/// Show a best-effort system notification using an already-read mode, so the
+/// AUMID-registration decision and the sync-body formatting observe the same
+/// mode snapshot. Failures are ignored so notification problems never affect
+/// the app.
+fn notify_with_mode(
+    app: &tauri::AppHandle,
+    title: &str,
+    body: &str,
+    mode: etlp_config::SyncNotifyMode,
+) {
+    if mode != etlp_config::SyncNotifyMode::Off {
         ensure_portable_aumid(app);
     }
     use tauri_plugin_notification::NotificationExt as _;
     let _ = app.notification().builder().title(title).body(body).show();
+}
+
+/// Show a best-effort system notification. Failures (e.g. permissions denied)
+/// are ignored so notification problems never affect the app.
+fn notify(app: &tauri::AppHandle, title: &str, body: &str) {
+    let mode = current_sync_notify_mode(app);
+    notify_with_mode(app, title, body, mode);
 }
 
 /// On Windows, re-register the autostart entry to keep the exe path and
@@ -459,7 +473,12 @@ fn migrate_autostart(app: &tauri::AppHandle, legacy_pref: bool) {
                  General → Login Items, please remove it manually.",
             )
         };
-        notify(app, title, body);
+        let app_handle = app.clone();
+        let title = title.to_owned();
+        let body = body.to_owned();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            notify(&app_handle, &title, &body);
+        });
     }
 
     // 3. Drop the redundant persisted preference; OS state is now the truth.
@@ -1115,7 +1134,7 @@ pub fn run() {
                         };
                         let app_handle = notify_app.clone();
                         tauri::async_runtime::spawn_blocking(move || {
-                            notify(&app_handle, title, &body);
+                            notify_with_mode(&app_handle, title, &body, mode);
                         });
                     }
                 }
@@ -1200,7 +1219,12 @@ pub fn run() {
                                 } else {
                                     format!("Failed to start service: {e}")
                                 };
-                                notify(&app_handle, "etlp", &body);
+                                let notify_handle = app_handle.clone();
+                                let _ = tauri::async_runtime::spawn_blocking(
+                                    move || {
+                                        notify(&notify_handle, "etlp", &body);
+                                    },
+                                );
                             }
                         }
                     }

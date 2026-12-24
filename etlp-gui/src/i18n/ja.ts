@@ -2,6 +2,16 @@ import { zhCN } from "./zh-CN";
 
 export const ja: typeof zhCN = {
     ...zhCN,
+    ov_recent_sync: "最近の同期",
+    ov_recent_sync_clear: "クリア",
+    ov_recent_sync_empty: "最近の同期活動はありません",
+    sys_notifications: "通知",
+    sys_sync_notify_mode: "同期結果の通知",
+    sys_sync_notify_mode_desc:
+        "Bangumi / Trakt の同期結果をデスクトップ通知で表示するかを制御します（1 セッションにつき最大 1 件に集約）",
+    sys_sync_notify_off: "オフ",
+    sys_sync_notify_failure_only: "失敗時のみ",
+    sys_sync_notify_all: "すべての結果",
 
     // App
     app_name: "原神",

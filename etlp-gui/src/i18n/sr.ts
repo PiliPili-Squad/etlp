@@ -2,6 +2,16 @@ import { zhCN } from "./zh-CN";
 
 export const sr: typeof zhCN = {
     ...zhCN,
+    ov_recent_sync: "Nedavna sinhronizacija",
+    ov_recent_sync_clear: "Očisti",
+    ov_recent_sync_empty: "Nema nedavne aktivnosti sinhronizacije",
+    sys_notifications: "Obaveštenja",
+    sys_sync_notify_mode: "Obaveštenja o rezultatu sinhronizacije",
+    sys_sync_notify_mode_desc:
+        "Kontroliše da li se prikazuju desktop obaveštenja za rezultate sinhronizacije Bangumi / Trakt (agregirano u najviše jedan iskačući prozor po sesiji)",
+    sys_sync_notify_off: "Isključeno",
+    sys_sync_notify_failure_only: "Samo greške",
+    sys_sync_notify_all: "Svi rezultati",
 
     // App
     app_name: "Genshin",

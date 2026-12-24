@@ -12,7 +12,17 @@ use etlp_config::Config;
 use etlp_download::DownloadManager;
 use etlp_net::{HttpClient, RedirectCache};
 
-type RecentSyncMap = Arc<RwLock<HashMap<String, (Instant, Duration)>>>;
+#[derive(Clone, Copy)]
+struct RecentSyncEntry {
+    at: Instant,
+    window: Duration,
+    /// True while the corresponding `SyncGuard` is still in flight. Pending
+    /// entries are never pruned by the throttle window so a slow sync cannot
+    /// be duplicated by a concurrent request.
+    pending: bool,
+}
+
+type RecentSyncMap = Arc<RwLock<HashMap<String, RecentSyncEntry>>>;
 
 /// RAII guard for an in-flight watch-history sync slot.
 ///
@@ -39,7 +49,23 @@ impl SyncGuard {
     }
 
     /// Mark the sync as succeeded so its throttle timestamp is retained on drop.
-    pub fn commit(mut self) {
+    ///
+    /// The throttle window is measured from completion, not reservation, so a
+    /// long-running sync still protects the full configured window afterwards.
+    pub fn commit(self) {
+        self.commit_at(Instant::now());
+    }
+
+    fn commit_at(mut self, now: Instant) {
+        if let Some(recent_syncs) = &self.recent_syncs
+            && let Ok(mut map) = recent_syncs.write()
+            && let Some(entry) = map.get_mut(&self.key)
+            && entry.pending
+            && entry.at == self.token
+        {
+            entry.at = now;
+            entry.pending = false;
+        }
         self.committed = true;
     }
 }
@@ -53,7 +79,9 @@ impl Drop for SyncGuard {
             return;
         };
         if let Ok(mut map) = recent_syncs.write()
-            && map.get(&self.key).is_some_and(|&(t, _)| t == self.token)
+            && map
+                .get(&self.key)
+                .is_some_and(|e| e.pending && e.at == self.token)
         {
             map.remove(&self.key);
         }
@@ -88,7 +116,14 @@ pub struct AppState {
     /// Timestamps of recent third-party watch-history syncs, keyed by
     /// `"{provider}:{netloc}:{item_id}"`. Used to throttle repeated marks of the
     /// same item when it is finished several times in quick succession.
-    pub recent_syncs: RecentSyncMap,
+    recent_syncs: RecentSyncMap,
+    /// Successful per-series Trakt ID lookups from the media server, keyed by
+    /// `(scheme, netloc, series_id)`, paired with the fetch time. Shared across
+    /// settlement batches so Trakt link enrichment and backfill do not issue a
+    /// fresh Emby/Jellyfin series lookup for every playback. Failures are not
+    /// stored here, so a transient media-server error can recover immediately.
+    pub trakt_show_ids:
+        RwLock<HashMap<(String, String, String), (etlp_sync::TraktIds, Instant)>>,
     /// Active player sessions persisted to disk so the service can recover
     /// tracking across restarts (e.g. updater or crash).
     pub active_sessions:
@@ -125,6 +160,7 @@ impl AppState {
             working_dir,
             device_id: crate::platform::device_id::load_or_create(),
             recent_syncs: Arc::new(RwLock::new(HashMap::new())),
+            trakt_show_ids: RwLock::new(HashMap::new()),
             active_sessions: std::sync::Mutex::new(initial_sessions),
             alt_media_sources_support: RwLock::new(HashMap::new()),
             sync_notify_tx: RwLock::new(None),
@@ -174,8 +210,9 @@ impl AppState {
     ///
     /// - When `window` is zero, throttling is disabled and a no-op guard is
     ///   returned without mutating `recent_syncs`.
-    /// - Under the write lock, expired entries are pruned first. If `key` is
-    ///   still within `window`, returns `None`.
+    /// - Under the write lock, expired *committed* entries are pruned first.
+    ///   Pending (in-flight) reservations never expire. If `key` still has a
+    ///   pending entry or a committed entry within `window`, returns `None`.
     /// - Otherwise records `Instant::now()` and returns a [`SyncGuard`] that
     ///   rolls back the reservation on drop unless [`SyncGuard::commit`] is
     ///   called.
@@ -187,20 +224,38 @@ impl AppState {
         key: &str,
         window: Duration,
     ) -> Option<SyncGuard> {
+        self.try_begin_sync_at(key, window, Instant::now())
+    }
+
+    fn try_begin_sync_at(
+        &self,
+        key: &str,
+        window: Duration,
+        now: Instant,
+    ) -> Option<SyncGuard> {
         if window.is_zero() {
             return Some(SyncGuard::noop());
         }
         let Ok(mut map) = self.recent_syncs.write() else {
             return Some(SyncGuard::noop());
         };
-        let now = Instant::now();
-        map.retain(|_, (t, w)| now.saturating_duration_since(*t) < *w);
-        if let Some(&(t, _)) = map.get(key)
-            && now.saturating_duration_since(t) < window
+        map.retain(|_, entry| {
+            entry.pending || now.saturating_duration_since(entry.at) < entry.window
+        });
+        if let Some(entry) = map.get(key)
+            && (entry.pending
+                || now.saturating_duration_since(entry.at) < window)
         {
             return None;
         }
-        map.insert(key.to_owned(), (now, window));
+        map.insert(
+            key.to_owned(),
+            RecentSyncEntry {
+                at: now,
+                window,
+                pending: true,
+            },
+        );
         Some(SyncGuard {
             recent_syncs: Some(Arc::clone(&self.recent_syncs)),
             key: key.to_owned(),
@@ -228,12 +283,20 @@ impl AppState {
         let Ok(mut map) = self.recent_syncs.write() else {
             return false;
         };
-        if let Some(&(t, _)) = map.get(key)
-            && now.saturating_duration_since(t) < window
+        if let Some(entry) = map.get(key)
+            && (entry.pending
+                || now.saturating_duration_since(entry.at) < window)
         {
             return true;
         }
-        map.insert(key.to_owned(), (now, window));
+        map.insert(
+            key.to_owned(),
+            RecentSyncEntry {
+                at: now,
+                window,
+                pending: false,
+            },
+        );
         false
     }
 
@@ -364,6 +427,7 @@ pub mod test_helpers {
 mod tests {
     use super::test_helpers::test_state;
     use std::time::Duration;
+    use std::time::Instant;
 
     #[test]
     fn sync_recently_done_handles_max_zero_and_isolated_windows() {
@@ -416,6 +480,37 @@ mod tests {
         // Duration::ZERO bypasses throttling without evicting committed keys.
         assert!(state.try_begin_sync("ep1", Duration::ZERO).is_some());
         assert!(state.try_begin_sync("ep1", Duration::MAX).is_none());
+    }
+
+    #[test]
+    fn try_begin_sync_pending_does_not_expire_and_commit_refreshes_window() {
+        let (state, _dir) = test_state();
+        let window = Duration::from_secs(10);
+        let t0 = Instant::now();
+
+        let guard = state
+            .try_begin_sync_at("ep", window, t0)
+            .expect("first reservation");
+        // In-flight reservation must still block after the nominal window has
+        // elapsed; otherwise a slow sync can be started twice concurrently.
+        assert!(
+            state
+                .try_begin_sync_at("ep", window, t0 + Duration::from_secs(60))
+                .is_none()
+        );
+
+        // Committing moves the throttle timestamp to completion time.
+        guard.commit_at(t0 + Duration::from_secs(5));
+        assert!(
+            state
+                .try_begin_sync_at("ep", window, t0 + Duration::from_secs(12))
+                .is_none()
+        );
+        assert!(
+            state
+                .try_begin_sync_at("ep", window, t0 + Duration::from_secs(15))
+                .is_some()
+        );
     }
 
     #[test]

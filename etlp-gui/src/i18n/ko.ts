@@ -2,6 +2,16 @@ import { zhCN } from "./zh-CN";
 
 export const ko: typeof zhCN = {
     ...zhCN,
+    ov_recent_sync: "최근 동기화",
+    ov_recent_sync_clear: "지우기",
+    ov_recent_sync_empty: "최근 동기화 활동 없음",
+    sys_notifications: "알림",
+    sys_sync_notify_mode: "동기화 결과 알림",
+    sys_sync_notify_mode_desc:
+        "Bangumi / Trakt 동기화 결과에 대한 데스크톱 알림 표시 여부를 제어합니다(세션당 최대 1개의 팝업으로 집계)",
+    sys_sync_notify_off: "끔",
+    sys_sync_notify_failure_only: "실패 시에만",
+    sys_sync_notify_all: "모든 결과",
 
     // App
     app_name: "원신",

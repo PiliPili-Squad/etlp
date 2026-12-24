@@ -566,12 +566,15 @@ impl BangumiApi {
         let cache_key: Arc<str> = format!("subject:{subject_id}").into();
         let cached = self.cache.get(&cache_key).await?;
         let subject: BangumiSubject = serde_json::from_value(cached).ok()?;
-        if !subject.name_cn.is_empty() {
-            Some(subject.name_cn)
-        } else if !subject.name.is_empty() {
-            Some(subject.name)
-        } else {
+        let name_cn = subject.name_cn.trim();
+        if !name_cn.is_empty() {
+            return Some(name_cn.to_owned());
+        }
+        let name = subject.name.trim();
+        if name.is_empty() {
             None
+        } else {
+            Some(name.to_owned())
         }
     }
 
@@ -7220,6 +7223,35 @@ mod tests {
             )
             .await;
         assert_eq!(api.cached_subject_title(45680).await, None);
+
+        // Whitespace-only names must not mask the other field or produce a
+        // blank title.
+        api.cache
+            .insert(
+                Arc::from("subject:45681"),
+                serde_json::json!({
+                    "id": 45681,
+                    "name": " Original Trimmed ",
+                    "name_cn": "   "
+                }),
+            )
+            .await;
+        assert_eq!(
+            api.cached_subject_title(45681).await,
+            Some("Original Trimmed".to_string())
+        );
+
+        api.cache
+            .insert(
+                Arc::from("subject:45682"),
+                serde_json::json!({
+                    "id": 45682,
+                    "name": "   ",
+                    "name_cn": "  "
+                }),
+            )
+            .await;
+        assert_eq!(api.cached_subject_title(45682).await, None);
     }
 
     #[tokio::test]

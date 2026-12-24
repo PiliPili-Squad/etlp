@@ -2,6 +2,16 @@ import { zhCN } from "./zh-CN";
 
 export const pt: typeof zhCN = {
     ...zhCN,
+    ov_recent_sync: "Sincronização recente",
+    ov_recent_sync_clear: "Limpar",
+    ov_recent_sync_empty: "Nenhuma atividade de sincronização recente",
+    sys_notifications: "Notificações",
+    sys_sync_notify_mode: "Notificações de resultado de sincronização",
+    sys_sync_notify_mode_desc:
+        "Controla se notificações da área de trabalho são exibidas para resultados de sincronização do Bangumi / Trakt (agrupadas em no máximo um pop-up por sessão)",
+    sys_sync_notify_off: "Desativado",
+    sys_sync_notify_failure_only: "Somente falhas",
+    sys_sync_notify_all: "Todos os resultados",
 
     // App
     app_name: "Genshin",
