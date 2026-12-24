@@ -588,16 +588,18 @@ impl BangumiApi {
             .await?;
             let page: serde_json::Value =
                 crate::curl::json_logged(DOMAIN, resp).await?;
-            if total == 0 {
-                total = page.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+            if offset == 0 {
+                total = page
+                    .get("total")
+                    .and_then(|v| v.as_u64())
+                    .ok_or(SyncError::MissingField { field: "total" })?;
             }
             let items = page
                 .get("data")
                 .and_then(|d| d.as_array())
-                .cloned()
-                .unwrap_or_default();
+                .ok_or(SyncError::MissingField { field: "data" })?;
             let fetched = items.len() as u64;
-            all_data.extend(items);
+            all_data.extend(items.iter().cloned());
             offset += fetched;
             if fetched == 0 || offset >= total {
                 break;
@@ -605,8 +607,10 @@ impl BangumiApi {
         }
 
         let list_val = serde_json::json!({ "total": total, "data": all_data });
-        self.cache.insert(cache_key, list_val.clone()).await;
-        serde_json::from_value(list_val).map_err(SyncError::Json)
+        let list: BangumiEpisodeList = serde_json::from_value(list_val.clone())
+            .map_err(SyncError::Json)?;
+        self.cache.insert(cache_key, list_val).await;
+        Ok(list)
     }
 
     /// Fetch subjects related to `subject_id` (sequel/prequel/alternate, Moka-cached).
@@ -3274,6 +3278,93 @@ mod tests {
         assert_eq!(eps.total, 2);
         assert_eq!(eps.data.len(), 2);
         assert_eq!(eps.data.first().map(|e| e.id), Some(1001));
+    }
+
+    #[tokio::test]
+    async fn get_episodes_rejects_malformed_payload_without_caching() {
+        let server = MockServer::start().await;
+        // Missing `data` on first attempt must fail and must not poison cache.
+        Mock::given(method("GET"))
+            .and(path("/episodes"))
+            .and(wiremock::matchers::query_param("subject_id", "77"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "total": 2 })),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/episodes"))
+            .and(wiremock::matchers::query_param("subject_id", "77"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "total": 1,
+                    "data": [
+                        { "id": 2001, "sort": 1.0, "ep": 1.0,
+                          "date": "2024-02-01" },
+                    ],
+                }),
+            ))
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let err = api.get_episodes(77).await.unwrap_err();
+        assert!(matches!(err, SyncError::MissingField { field: "data" }));
+        // Cache was not poisoned: the retry hits the server and succeeds.
+        let eps = api.get_episodes(77).await.unwrap();
+        assert_eq!(eps.data.len(), 1);
+        assert_eq!(eps.data.first().map(|e| e.id), Some(2001));
+
+        // Missing `total` on the first page must also fail.
+        Mock::given(method("GET"))
+            .and(path("/episodes"))
+            .and(wiremock::matchers::query_param("subject_id", "78"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "data": [] })),
+            )
+            .mount(&server)
+            .await;
+        let err = api.get_episodes(78).await.unwrap_err();
+        assert!(matches!(err, SyncError::MissingField { field: "total" }));
+
+        // Malformed follow-up page must abort rather than caching truncated data.
+        let page1: Vec<serde_json::Value> = (1..=100u64)
+            .map(|i| {
+                serde_json::json!({
+                    "id": 3000 + i, "sort": i as f64, "ep": i as f64,
+                    "date": "2024-03-01"
+                })
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/episodes"))
+            .and(wiremock::matchers::query_param("subject_id", "79"))
+            .and(wiremock::matchers::query_param("offset", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "total": 101, "data": page1 }),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/episodes"))
+            .and(wiremock::matchers::query_param("subject_id", "79"))
+            .and(wiremock::matchers::query_param("offset", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "total": 101, "data": null }),
+            ))
+            .mount(&server)
+            .await;
+        let err = api.get_episodes(79).await.unwrap_err();
+        assert!(matches!(err, SyncError::MissingField { field: "data" }));
+        assert!(
+            api.cache
+                .get(&Arc::<str>::from("episodes:79"))
+                .await
+                .is_none()
+        );
     }
 
     // ── get_related_subjects ──────────────────────────────────────────────────
