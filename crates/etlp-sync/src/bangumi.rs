@@ -2996,6 +2996,9 @@ pub struct BackfillMarkOutcome {
     /// Bangumi episode IDs freshly marked watched in this call (excludes
     /// episodes that were already watched).
     pub marked: Vec<u64>,
+    /// Media-server episode indices freshly marked watched in this call
+    /// (excludes episodes that were already watched on Bangumi).
+    pub marked_indices: Vec<i64>,
 }
 
 /// Mark a batch of history episodes that belong to one already-resolved subject.
@@ -3139,6 +3142,7 @@ pub async fn mark_backfill_in_subject(
         .unwrap_or_default();
 
     let mut to_mark: Vec<u64> = Vec::new();
+    let mut marked_indices: Vec<i64> = Vec::new();
     for (index, ep_id, ep_sort) in matched {
         outcome.consumed.push(index);
         let already =
@@ -3150,11 +3154,14 @@ pub async fn mark_backfill_in_subject(
             );
         } else {
             to_mark.push(ep_id);
+            marked_indices.push(index);
         }
     }
 
     to_mark.sort_unstable();
     to_mark.dedup();
+    marked_indices.sort_unstable();
+    marked_indices.dedup();
     if !to_mark.is_empty() {
         // Ensure the subject is collected only when we actually have episodes
         // to mark. A subject already marked Watched (2) is left as-is.
@@ -3191,6 +3198,7 @@ pub async fn mark_backfill_in_subject(
             "bangumi: backfill marked episodes watched"
         );
         outcome.marked = to_mark;
+        outcome.marked_indices = marked_indices;
     }
     Ok(outcome)
 }

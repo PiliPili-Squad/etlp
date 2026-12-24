@@ -1819,6 +1819,117 @@ body.platform-windows .content {
     margin-top: 3px;
 }
 
+/* ── Overview recent sync list (flat borderless) ───────────────────────── */
+.recent-sync-header {
+    margin-bottom: 10px;
+}
+
+.recent-sync-clear {
+    background: transparent;
+    border: none;
+    color: var(--text-3);
+    font-size: 12px;
+    cursor: pointer;
+    padding: 4px 6px;
+}
+
+.recent-sync-clear:hover {
+    color: var(--text);
+}
+
+.recent-sync-empty {
+    font-size: 13px;
+    color: var(--text-3);
+    padding: 6px 0 2px;
+}
+
+.recent-sync-list {
+    display: flex;
+    flex-direction: column;
+}
+
+.recent-sync-row {
+    padding: 10px 0;
+    border-top: 1px solid
+        color-mix(in srgb, var(--overview-meta-bg) 72%, rgba(216, 238, 245, 0.16));
+}
+
+.recent-sync-row:first-child {
+    border-top: none;
+    padding-top: 2px;
+}
+
+.recent-sync-row-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 4px;
+}
+
+.recent-sync-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.recent-sync-time {
+    font-size: 11px;
+    color: var(--text-3);
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+}
+
+.recent-sync-results {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+}
+
+.recent-sync-item {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-2);
+    background: transparent;
+    border: none;
+    padding: 0;
+    text-align: start;
+}
+
+.recent-sync-item.is-link {
+    cursor: pointer;
+}
+
+.recent-sync-item.is-link:hover .recent-sync-platform {
+    text-decoration: underline;
+}
+
+.recent-sync-item.is-ok .recent-sync-platform {
+    color: var(--ok, #4ade80);
+}
+
+.recent-sync-item.is-partial .recent-sync-platform {
+    color: var(--warn, #f59e0b);
+}
+
+.recent-sync-item.is-fail .recent-sync-platform {
+    color: var(--danger, #f87171);
+}
+
+.recent-sync-platform {
+    font-weight: 600;
+    flex-shrink: 0;
+}
+
+.recent-sync-detail {
+    color: var(--text-3);
+}
+
 /* ── Log viewer ─────────────────────────────────────────────────────────── */
 .log-container {
     background: var(--material-layer-bg);

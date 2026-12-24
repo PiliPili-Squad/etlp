@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { useI18n } from "../i18n";
 import { useDocumentVisible } from "../hooks/useDocumentVisible";
 import type { UpdateInfo, UpdateInstallState, UpdateProgressEvent } from "../App";
@@ -9,6 +10,53 @@ interface ServerStatus {
     port: number;
     /** Seconds since the service started, or null while stopped. */
     uptime_secs: number | null;
+}
+
+type SyncPlatform = "bangumi" | "trakt";
+
+type SyncOutcome =
+    | {
+          kind: "succeeded";
+          target_title: string;
+          episodes_summary: string;
+          url: string | null;
+      }
+    | {
+          kind: "partial";
+          target_title: string;
+          episodes_summary: string;
+          url: string | null;
+          reason: string;
+      }
+    | {
+          kind: "failed";
+          target_title: string;
+          reason: string;
+          url: string | null;
+      }
+    | { kind: "no_op" };
+
+interface SyncPlatformResult {
+    platform: SyncPlatform;
+    outcome: SyncOutcome;
+}
+
+interface SyncRecord {
+    id: number;
+    timestamp_ms: number;
+    title: string;
+    results: SyncPlatformResult[];
+}
+
+function formatSyncTime(ts: number): string {
+    if (!ts) return "";
+    const d = new Date(ts);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function platformLabel(p: SyncPlatform): string {
+    return p === "bangumi" ? "Bangumi" : "Trakt";
 }
 
 /** Whole-number percent for a progress frame, or null when indeterminate. */
@@ -55,6 +103,7 @@ export default function Overview({
     // uptime, not a stale client timestamp.
     const [startTime, setStartTime] = useState<Date | null>(null);
     const [elapsed, setElapsed] = useState("");
+    const [recentSyncs, setRecentSyncs] = useState<SyncRecord[]>([]);
 
     const { downloading, progress, error: downloadErr, startInstall } = updateInstall;
 
@@ -80,13 +129,37 @@ export default function Overview({
 
     const refreshStatus = useCallback(async () => {
         try {
-            const s = await invoke<ServerStatus>("get_server_status");
+            const [s, syncs] = await Promise.all([
+                invoke<ServerStatus>("get_server_status"),
+                invoke<SyncRecord[]>("get_recent_syncs"),
+            ]);
             setStatus(s);
             syncUptime(s);
+            setRecentSyncs(syncs);
         } catch {
             /* ignore */
         }
     }, [syncUptime]);
+
+    const handleClearSyncs = useCallback(async () => {
+        try {
+            await invoke("clear_recent_syncs");
+            setRecentSyncs([]);
+        } catch {
+            /* ignore */
+        }
+    }, []);
+
+    const handleOpenSyncUrl = useCallback(
+        async (url: string) => {
+            try {
+                await openUrl(url);
+            } catch (e) {
+                addToast(`${t("toast_open_failed")}: ${String(e)}`, true);
+            }
+        },
+        [addToast, t],
+    );
 
     useEffect(() => {
         if (!documentVisible) return;
@@ -276,6 +349,92 @@ export default function Overview({
                         <div className="meta-sub">{t("ov_address_desc")}</div>
                     </div>
                 </div>
+            </div>
+
+            {/* Recent syncs (in-memory, flat borderless rows) */}
+            <div className="overview-hero">
+                <div className="overview-hero-header recent-sync-header">
+                    <div className="overview-hero-title">{t("ov_recent_sync")}</div>
+                    {recentSyncs.length > 0 && (
+                        <button
+                            className="recent-sync-clear"
+                            onClick={() => void handleClearSyncs()}
+                        >
+                            {t("ov_recent_sync_clear")}
+                        </button>
+                    )}
+                </div>
+
+                {recentSyncs.length === 0 ? (
+                    <div className="recent-sync-empty">{t("ov_recent_sync_empty")}</div>
+                ) : (
+                    <div className="recent-sync-list">
+                        {recentSyncs.map((rec) => (
+                            <div key={rec.id} className="recent-sync-row">
+                                <div className="recent-sync-row-head">
+                                    <span className="recent-sync-title">{rec.title}</span>
+                                    <span className="recent-sync-time">
+                                        {formatSyncTime(rec.timestamp_ms)}
+                                    </span>
+                                </div>
+                                <div className="recent-sync-results">
+                                    {rec.results.map((r, idx) => {
+                                        if (r.outcome.kind === "no_op") {
+                                            return null;
+                                        }
+                                        const isOk = r.outcome.kind === "succeeded";
+                                        const isPartial = r.outcome.kind === "partial";
+                                        const mark = isOk ? "✓" : isPartial ? "⚠" : "✗";
+                                        const detail =
+                                            r.outcome.kind === "succeeded"
+                                                ? r.outcome.episodes_summary
+                                                : r.outcome.kind === "partial"
+                                                  ? `${r.outcome.episodes_summary} · ${r.outcome.reason}`
+                                                  : r.outcome.reason;
+                                        const cls = isOk
+                                            ? "recent-sync-item is-ok"
+                                            : isPartial
+                                              ? "recent-sync-item is-partial"
+                                              : "recent-sync-item is-fail";
+                                        const url = r.outcome.url;
+                                        const content = (
+                                            <>
+                                                <span className="recent-sync-platform">
+                                                    {platformLabel(r.platform)} {mark}
+                                                </span>
+                                                {detail && (
+                                                    <span className="recent-sync-detail">
+                                                        {detail}
+                                                    </span>
+                                                )}
+                                            </>
+                                        );
+                                        return url ? (
+                                            <button
+                                                key={`${rec.id}-${r.platform}-${idx}`}
+                                                type="button"
+                                                className={`${cls} is-link`}
+                                                title={url}
+                                                onClick={() =>
+                                                    void handleOpenSyncUrl(url)
+                                                }
+                                            >
+                                                {content}
+                                            </button>
+                                        ) : (
+                                            <span
+                                                key={`${rec.id}-${r.platform}-${idx}`}
+                                                className={cls}
+                                            >
+                                                {content}
+                                            </span>
+                                        );
+                                    })}
+                                </div>
+                            </div>
+                        ))}
+                    </div>
+                )}
             </div>
         </>
     );

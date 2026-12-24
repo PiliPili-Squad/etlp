@@ -184,9 +184,198 @@ fn build_tray_menu(
         .build()
 }
 
+/// On Windows portable builds, lazily ensure `HKCU\Software\Classes\AppUserModelId\{identifier}`
+/// exists with `DisplayName` and optional `IconUri` once per process before the
+/// first desktop notification is sent. `off` mode never calls `notify()`, so it
+/// performs zero registry operations.
+#[cfg(target_os = "windows")]
+fn ensure_portable_aumid(app: &tauri::AppHandle) {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    if !etlp_server::platform::is_portable() {
+        return;
+    }
+    let identifier = app.config().identifier.clone();
+    let display_name = app
+        .config()
+        .product_name
+        .clone()
+        .unwrap_or_else(|| "etlp".to_owned());
+    let icon_uri = etlp_server::platform::data_dir()
+        .map(|d| d.join("app_icon.png"))
+        .filter(|p| p.exists())
+        .map(|p| p.to_string_lossy().into_owned());
+    INIT.call_once(move || {
+        if let Err(e) =
+            register_hkcu_aumid(&identifier, &display_name, icon_uri.as_deref())
+        {
+            tracing::warn!("portable AUMID registration failed: {e}");
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn register_hkcu_aumid(
+    identifier: &str,
+    display_name: &str,
+    icon_uri: Option<&str>,
+) -> Result<(), String> {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE,
+        REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegQueryValueExW,
+        RegSetValueExW,
+    };
+    use windows::core::PCWSTR;
+
+    struct RegKeyGuard(HKEY);
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            // SAFETY: handle was created by RegCreateKeyExW and is owned here.
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+
+    fn to_wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn read_reg_sz(hkey: HKEY, name: &str) -> Option<String> {
+        let wide_name = to_wide_nul(name);
+        let mut val_type = REG_VALUE_TYPE::default();
+        let mut byte_len: u32 = 0;
+        // SAFETY: querying required buffer size for a string registry value.
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(wide_name.as_ptr()),
+                None,
+                Some(&mut val_type),
+                None,
+                Some(&mut byte_len),
+            )
+        };
+        if status.is_err() || val_type != REG_SZ || byte_len == 0 {
+            return None;
+        }
+        let u16_len = (byte_len as usize).div_ceil(2);
+        let mut buf: Vec<u16> = vec![0; u16_len];
+        let mut actual_bytes = byte_len;
+        // SAFETY: buffer is sized to hold `actual_bytes` bytes.
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(wide_name.as_ptr()),
+                None,
+                Some(&mut val_type),
+                Some(buf.as_mut_ptr().cast::<u8>()),
+                Some(&mut actual_bytes),
+            )
+        };
+        if status.is_err() {
+            return None;
+        }
+        let len = (actual_bytes as usize / 2).min(buf.len());
+        let trimmed = buf
+            .get(..len)
+            .map(|s| {
+                let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+                s.get(..end).unwrap_or(s)
+            })
+            .unwrap_or(&[]);
+        Some(String::from_utf16_lossy(trimmed))
+    }
+
+    fn write_reg_sz(hkey: HKEY, name: &str, value: &str) -> Result<(), String> {
+        let wide_name = to_wide_nul(name);
+        let wide_val = to_wide_nul(value);
+        let byte_slice = unsafe {
+            std::slice::from_raw_parts(
+                wide_val.as_ptr().cast::<u8>(),
+                wide_val.len() * std::mem::size_of::<u16>(),
+            )
+        };
+        // SAFETY: wide_name and byte_slice are valid null-terminated UTF-16.
+        let status = unsafe {
+            RegSetValueExW(
+                hkey,
+                PCWSTR(wide_name.as_ptr()),
+                None,
+                REG_SZ,
+                Some(byte_slice),
+            )
+        };
+        if status.is_ok() {
+            Ok(())
+        } else {
+            Err(format!("RegSetValueExW({name}) failed: {status:?}"))
+        }
+    }
+
+    let subkey = to_wide_nul(&format!(
+        "Software\\Classes\\AppUserModelId\\{identifier}"
+    ));
+    let mut hkey = HKEY::default();
+    // SAFETY: creating/opening HKCU AppUserModelId key (no elevation required).
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_READ | KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if status.is_err() {
+        return Err(format!("RegCreateKeyExW failed: {status:?}"));
+    }
+    let guard = RegKeyGuard(hkey);
+
+    if read_reg_sz(guard.0, "DisplayName").as_deref() != Some(display_name) {
+        write_reg_sz(guard.0, "DisplayName", display_name)?;
+    }
+    if let Some(icon) = icon_uri
+        && read_reg_sz(guard.0, "IconUri").as_deref() != Some(icon)
+    {
+        write_reg_sz(guard.0, "IconUri", icon)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn ensure_portable_aumid(_app: &tauri::AppHandle) {}
+
+/// Read the active sync notification mode from the running server config,
+/// falling back to the config file on disk or the default (`failure_only`).
+fn current_sync_notify_mode(
+    app: &tauri::AppHandle,
+) -> etlp_config::SyncNotifyMode {
+    let state = app.state::<GuiState>();
+    let running_cfg = state
+        .app_state
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().cloned());
+    if let Some(app_state) = running_cfg
+        && let Ok(cfg) = app_state.config.read()
+    {
+        return cfg.gui.sync_notify_mode;
+    }
+    etlp_server::platform::config_dir()
+        .and_then(|d| etlp_config::Config::load_from_dir(&d).ok())
+        .map(|c| c.gui.sync_notify_mode)
+        .unwrap_or_default()
+}
+
 /// Show a best-effort system notification. Failures (e.g. permissions denied)
 /// are ignored so notification problems never affect the app.
 fn notify(app: &tauri::AppHandle, title: &str, body: &str) {
+    ensure_portable_aumid(app);
     use tauri_plugin_notification::NotificationExt as _;
     let _ = app.notification().builder().title(title).body(body).show();
 }
@@ -882,6 +1071,42 @@ pub fn run() {
             // current exe location (no-op on non-Windows / non-portable).
             refresh_portable_autostart(app.handle());
 
+            // ── Sync result notification & in-memory history consumer ─────────
+            let (sync_tx, mut sync_rx) = tokio::sync::mpsc::unbounded_channel::<
+                etlp_server::SyncBatchSummary,
+            >();
+            let sync_history = {
+                let state = app.state::<GuiState>();
+                if let Ok(mut slot) = state.sync_notify_tx.lock() {
+                    *slot = Some(sync_tx);
+                }
+                state.sync_history.clone()
+            };
+            let notify_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                while let Some(batch) = sync_rx.recv().await {
+                    let actionable = batch.retain_actionable();
+                    if actionable.is_empty() {
+                        continue;
+                    }
+                    commands::push_recent_syncs(&sync_history, &actionable);
+                    let mode = current_sync_notify_mode(&notify_app);
+                    if let Some(body) =
+                        etlp_server::sync_notify::format_notification_body(
+                            &actionable,
+                            mode,
+                        )
+                    {
+                        let title = if sys_is_chinese() {
+                            "同步结果"
+                        } else {
+                            "Sync Result"
+                        };
+                        notify(&notify_app, title, &body);
+                    }
+                }
+            });
+
             // ── Tray icon ──────────────────────────────────────────────────────
             let menu = build_tray_menu(app.handle(), &labels)?;
 
@@ -1019,6 +1244,8 @@ pub fn run() {
             commands::import_bangumi_map_url,
             commands::validate_regex,
             commands::take_pending_about,
+            commands::get_recent_syncs,
+            commands::clear_recent_syncs,
             set_window_visual_style,
         ])
         .on_window_event(|window, event| {

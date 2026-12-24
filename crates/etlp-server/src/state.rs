@@ -49,6 +49,9 @@ pub struct AppState {
     /// endpoint supports `Fields=AlternateMediaSources` (collapsed shape),
     /// paired with the timestamp when recorded so negative entries can expire.
     pub alt_media_sources_support: RwLock<HashMap<String, (bool, Instant)>>,
+    /// Optional host channel receiving aggregated Bangumi / Trakt sync batch
+    /// outcomes. `None` in headless CLI mode.
+    pub sync_notify_tx: RwLock<Option<crate::sync_notify::SyncNotifySender>>,
 }
 
 /// The shared handle used by every route handler.
@@ -76,6 +79,32 @@ impl AppState {
             recent_syncs: RwLock::new(HashMap::new()),
             active_sessions: std::sync::Mutex::new(initial_sessions),
             alt_media_sources_support: RwLock::new(HashMap::new()),
+            sync_notify_tx: RwLock::new(None),
+        }
+    }
+
+    /// Install or clear the optional host channel for sync result events.
+    pub fn set_sync_notify_sender(
+        &self,
+        tx: Option<crate::sync_notify::SyncNotifySender>,
+    ) {
+        if let Ok(mut slot) = self.sync_notify_tx.write() {
+            *slot = tx;
+        }
+    }
+
+    /// Emit an actionable aggregated sync batch to the host if subscribed.
+    /// Non-blocking and best-effort: failures are silently dropped.
+    pub fn emit_sync_batch(&self, batch: crate::sync_notify::SyncBatchSummary) {
+        let batch = batch.retain_actionable();
+        if batch.is_empty() {
+            return;
+        }
+        let Ok(slot) = self.sync_notify_tx.read() else {
+            return;
+        };
+        if let Some(tx) = slot.as_ref() {
+            let _ = tx.send(batch);
         }
     }
 
@@ -90,6 +119,30 @@ impl AppState {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Read-only check for whether `key` was successfully synced within
+    /// `window`. Never mutates `recent_syncs`, so failed syncs are not
+    /// prematurely throttled.
+    #[must_use]
+    pub fn is_sync_recently_done(&self, key: &str, window: Duration) -> bool {
+        if window.is_zero() {
+            return false;
+        }
+        let Ok(map) = self.recent_syncs.read() else {
+            return false;
+        };
+        let Some(&t) = map.get(key) else {
+            return false;
+        };
+        Instant::now().duration_since(t) < window
+    }
+
+    /// Record that `key` was successfully synced at the current instant.
+    pub fn mark_sync_done(&self, key: &str) {
+        if let Ok(mut map) = self.recent_syncs.write() {
+            let _ = map.insert(key.to_owned(), Instant::now());
+        }
     }
 
     /// Whether syncing `key` should be skipped because it was already synced
@@ -269,6 +322,17 @@ mod tests {
             state.sync_recently_done("bangumi:h:2", Duration::from_secs(60))
         );
         assert!(state.sync_recently_done("trakt:h:1", Duration::MAX));
+    }
+
+    #[test]
+    fn throttle_records_only_on_explicit_mark_sync_done() {
+        let (state, _dir) = test_state();
+        assert!(!state.is_sync_recently_done("ep1", Duration::MAX));
+        assert!(!state.is_sync_recently_done("ep1", Duration::MAX));
+        state.mark_sync_done("ep1");
+        assert!(state.is_sync_recently_done("ep1", Duration::MAX));
+        assert!(!state.is_sync_recently_done("ep1", Duration::ZERO));
+        assert!(!state.is_sync_recently_done("ep2", Duration::MAX));
     }
 
     #[test]

@@ -206,6 +206,27 @@ fn truncate_log_file_with_diagnostics(
 
 // ── Managed state ─────────────────────────────────────────────────────────────
 
+/// Maximum number of recent sync records kept in memory.
+pub const SYNC_HISTORY_MAX: usize = 20;
+
+/// Append actionable records from `batch` into the bounded front-ordered ring
+/// buffer `history`.
+pub(crate) fn push_recent_syncs(
+    history: &std::sync::Mutex<
+        std::collections::VecDeque<etlp_server::SyncRecord>,
+    >,
+    batch: &etlp_server::SyncBatchSummary,
+) {
+    if let Ok(mut buf) = history.lock() {
+        for item in &batch.items {
+            buf.push_front(item.clone());
+        }
+        while buf.len() > SYNC_HISTORY_MAX {
+            let _ = buf.pop_back();
+        }
+    }
+}
+
 pub struct GuiState {
     pub running: AtomicBool,
     pub app_state: Mutex<Option<SharedState>>,
@@ -235,6 +256,13 @@ pub struct GuiState {
     /// Set when the user triggers "About" from the tray while the main window
     /// does not exist yet; consumed once by the frontend on mount.
     pub pending_about: AtomicBool,
+    /// In-memory ring buffer of recent actionable sync outcomes (newest first).
+    /// Lives on `GuiState` so restarting/reloading the embedded server does not
+    /// wipe history.
+    pub sync_history:
+        Arc<Mutex<std::collections::VecDeque<etlp_server::SyncRecord>>>,
+    /// Reusable channel sender attached to each newly created `AppState`.
+    pub sync_notify_tx: Mutex<Option<etlp_server::SyncNotifySender>>,
 }
 
 /// RAII guard that resets [`GuiState::update_in_progress`] when dropped.
@@ -269,6 +297,10 @@ impl Default for GuiState {
             update_in_progress: AtomicBool::new(false),
             window_hide_epoch: AtomicU64::new(0),
             pending_about: AtomicBool::new(false),
+            sync_history: Arc::new(Mutex::new(
+                std::collections::VecDeque::new(),
+            )),
+            sync_notify_tx: Mutex::new(None),
         }
     }
 }
@@ -328,6 +360,26 @@ impl GuiState {
 
 /// Consume whether the tray "About" action was triggered before the frontend
 /// finished mounting.
+/// Return recent actionable sync records (newest first) from in-memory state.
+#[tauri::command]
+pub fn get_recent_syncs(
+    state: State<'_, GuiState>,
+) -> Vec<etlp_server::SyncRecord> {
+    state
+        .sync_history
+        .lock()
+        .map(|buf| buf.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Clear all in-memory recent sync records.
+#[tauri::command]
+pub fn clear_recent_syncs(state: State<'_, GuiState>) {
+    if let Ok(mut buf) = state.sync_history.lock() {
+        buf.clear();
+    }
+}
+
 #[tauri::command]
 pub fn take_pending_about(state: State<'_, GuiState>) -> bool {
     state.take_pending_about_flag()
@@ -380,6 +432,7 @@ pub struct ConfigDto {
     pub silent_start: bool,
     pub check_update: bool,
     pub update_channel: String,
+    pub sync_notify_mode: String,
     // [trakt]
     pub trakt_client_id: String,
     pub trakt_client_secret: String,
@@ -463,6 +516,7 @@ impl From<&Config> for ConfigDto {
                 etlp_config::UpdateChannel::Stable => "stable".to_string(),
                 etlp_config::UpdateChannel::Nightly => "nightly".to_string(),
             },
+            sync_notify_mode: c.gui.sync_notify_mode.as_str().to_string(),
             trakt_client_id: c.trakt.client_id.clone(),
             trakt_client_secret: c.trakt.client_secret.clone(),
             trakt_user_name: c.trakt.user_name.clone(),
@@ -586,6 +640,9 @@ async fn start_server_locked(state: &GuiState) -> Result<u16, String> {
         .map_err(|e| format!("invalid listen port: {e}"))?;
     let app_state =
         Arc::new(AppState::new(config, dl_manager, http_client, data_dir));
+    if let Ok(tx_guard) = state.sync_notify_tx.lock() {
+        app_state.set_sync_notify_sender(tx_guard.clone());
+    }
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -4267,5 +4324,36 @@ mod tests {
         state.set_pending_about();
         assert!(state.take_pending_about_flag());
         assert!(!state.take_pending_about_flag());
+    }
+
+    #[test]
+    fn push_recent_syncs_caps_buffer_at_max_newest_first() {
+        let history = std::sync::Mutex::new(std::collections::VecDeque::new());
+        for i in 1..=(super::SYNC_HISTORY_MAX as u64 + 5) {
+            let batch = etlp_server::SyncBatchSummary {
+                timestamp_ms: i,
+                items: vec![etlp_server::SyncRecord {
+                    id: i,
+                    timestamp_ms: i,
+                    title: format!("Show {i}"),
+                    results: vec![etlp_server::SyncPlatformResult {
+                        platform: etlp_server::SyncPlatform::Bangumi,
+                        outcome: etlp_server::SyncOutcome::Succeeded {
+                            target_title: format!("Show {i}"),
+                            episodes_summary: "E1".to_owned(),
+                            url: None,
+                        },
+                    }],
+                }],
+            };
+            super::push_recent_syncs(&history, &batch);
+        }
+        let buf = history.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(buf.len(), super::SYNC_HISTORY_MAX);
+        assert_eq!(
+            buf.front().map(|r| r.id),
+            Some(super::SYNC_HISTORY_MAX as u64 + 5)
+        );
+        assert_eq!(buf.back().map(|r| r.id), Some(6));
     }
 }
