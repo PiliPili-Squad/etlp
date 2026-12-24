@@ -3496,10 +3496,10 @@ async fn resolve_bangumi_subject(
             }
         };
 
-        // Use the media server's clean metadata: the localised `Name` and the
-        // native `OriginalTitle`, augmented with TMDB's `original_title`.
+        // Primary localized title first, then native `OriginalTitle`, then
+        // TMDB's `original_title` — aligned with TV resolution order.
         let mut movie_keywords: Vec<String> = Vec::new();
-        for s in [data.original_title.as_str(), data.item_name.as_str()] {
+        for s in [data.item_name.as_str(), data.original_title.as_str()] {
             let s_trimmed = s.trim();
             if !s_trimmed.is_empty()
                 && !movie_keywords
@@ -3543,12 +3543,22 @@ async fn resolve_bangumi_subject(
             // prevents failures when BGM movie episodes lack air dates.
             episode_air_date: None,
         };
-        let mut id = etlp_sync::resolve_by_web_scrape_with_chain(
+        let mut id = match etlp_sync::resolve_by_web_scrape_with_chain_result(
             &req,
             scrape_cache,
             api,
         )
-        .await;
+        .await
+        {
+            Ok(id) => id,
+            Err(e) => {
+                warn!(
+                    title = %data.media_title,
+                    "bangumi: aborting movie resolution due to transient API error: {e}"
+                );
+                return None;
+            }
+        };
 
         if id.is_none() && tmdb_movie_id > 0 {
             match date_preference {
@@ -3566,12 +3576,22 @@ async fn resolve_bangumi_subject(
                         season_premiere_date: ep_premiere_date.as_deref(),
                         ..req
                     };
-                    id = etlp_sync::resolve_by_web_scrape_with_chain(
+                    id = match etlp_sync::resolve_by_web_scrape_with_chain_result(
                         &retry_req,
                         scrape_cache,
                         api,
                     )
-                    .await;
+                    .await
+                    {
+                        Ok(id) => id,
+                        Err(e) => {
+                            warn!(
+                                title = %data.media_title,
+                                "bangumi: aborting movie resolution retry due to transient API error: {e}"
+                            );
+                            return None;
+                        }
+                    };
                 }
                 etlp_config::DatePreference::Emby
                     if ep_premiere_date.is_some() =>
@@ -3593,12 +3613,22 @@ async fn resolve_bangumi_subject(
                             season_premiere_date: Some(tmdb_d),
                             ..req
                         };
-                        id = etlp_sync::resolve_by_web_scrape_with_chain(
+                        id = match etlp_sync::resolve_by_web_scrape_with_chain_result(
                             &retry_req,
                             scrape_cache,
                             api,
                         )
-                        .await;
+                        .await
+                        {
+                            Ok(id) => id,
+                            Err(e) => {
+                                warn!(
+                                    title = %data.media_title,
+                                    "bangumi: aborting movie resolution retry due to transient API error: {e}"
+                                );
+                                return None;
+                            }
+                        };
                     }
                 }
                 _ => {}
@@ -3787,9 +3817,24 @@ async fn resolve_bangumi_subject(
         episode_air_date: premiere_date.as_deref(),
     };
 
-    let mut id =
-        etlp_sync::resolve_by_web_scrape_with_chain(&req, scrape_cache, api)
-            .await;
+    let mut id = match etlp_sync::resolve_by_web_scrape_with_chain_result(
+        &req,
+        scrape_cache,
+        api,
+    )
+    .await
+    {
+        Ok(id) => id,
+        Err(e) => {
+            warn!(
+                series = %data.series_name,
+                season,
+                episode = ep_index,
+                "bangumi: aborting TV resolution due to transient API error: {e}"
+            );
+            return None;
+        }
+    };
 
     if id.is_none() {
         match date_preference {
@@ -3806,12 +3851,24 @@ async fn resolve_bangumi_subject(
                     episode_air_date: ep_premiere_date.as_deref(),
                     ..req
                 };
-                id = etlp_sync::resolve_by_web_scrape_with_chain(
+                id = match etlp_sync::resolve_by_web_scrape_with_chain_result(
                     &retry_req,
                     scrape_cache,
                     api,
                 )
-                .await;
+                .await
+                {
+                    Ok(id) => id,
+                    Err(e) => {
+                        warn!(
+                            series = %data.series_name,
+                            season,
+                            episode = ep_index,
+                            "bangumi: aborting TV resolution retry due to transient API error: {e}"
+                        );
+                        return None;
+                    }
+                };
             }
             etlp_config::DatePreference::Emby
                 if ep_premiere_date.is_some()
@@ -3835,12 +3892,24 @@ async fn resolve_bangumi_subject(
                         episode_air_date: Some(tmdb_d),
                         ..req
                     };
-                    id = etlp_sync::resolve_by_web_scrape_with_chain(
+                    id = match etlp_sync::resolve_by_web_scrape_with_chain_result(
                         &retry_req,
                         scrape_cache,
                         api,
                     )
-                    .await;
+                    .await
+                    {
+                        Ok(id) => id,
+                        Err(e) => {
+                            warn!(
+                                series = %data.series_name,
+                                season,
+                                episode = ep_index,
+                                "bangumi: aborting TV resolution retry due to transient API error: {e}"
+                            );
+                            return None;
+                        }
+                    };
                 }
             }
             _ => {}

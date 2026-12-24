@@ -20,8 +20,8 @@ pub const BANGUMI_DATE_WINDOW_DAYS: i64 = 5;
 /// Keeps obviously unrelated results out of the expensive detail fetch.
 pub(crate) const BANGUMI_CANDIDATE_PRESCREEN_SCORE: f64 = 0.3;
 
-/// Minimum three-way title similarity required to lock `data[0]` as the
-/// primary root subject when resolving TV episodes with an episode air date.
+/// Minimum title similarity (including `title_contains`) required to lock
+/// `data[0]` during unbounded Stage 3 pure-text fallback search.
 pub(crate) const BANGUMI_ROOT_MIN_SCORE: f64 = 0.5;
 
 /// Score assigned when one normalized title contains the other exactly.
@@ -79,6 +79,11 @@ pub struct ScrapeCache {
     /// the relation API — yet the candidate pool is still rebuilt from these
     /// cached edges on every episode instead of collapsing after the first.
     pub chain_relations: HashMap<u64, Vec<u64>>,
+    /// Cached anime relation edges `(id, relation)` per subject, shared across
+    /// directional probing, full-chain fallback, and worldview expansion.
+    /// HTTP 404 responses are cached as an empty `Vec` so they are never
+    /// re-fetched within the same pass.
+    pub(crate) related_edges: HashMap<u64, Vec<(u64, String)>>,
     /// Subject IDs whose "resolved from cache" line has already been logged
     /// this pass, so a multi-episode backfill logs each subject once instead
     /// of once per episode.
