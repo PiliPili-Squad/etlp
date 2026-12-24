@@ -549,8 +549,30 @@ impl BangumiApi {
         .await?;
         let val: serde_json::Value =
             crate::curl::json_logged(DOMAIN, resp).await?;
-        self.cache.insert(cache_key, val.clone()).await;
-        serde_json::from_value(val).map_err(SyncError::Json)
+        let parsed: BangumiSubject =
+            serde_json::from_value(val.clone()).map_err(SyncError::Json)?;
+        self.cache.insert(cache_key, val).await;
+        Ok(parsed)
+    }
+
+    /// Look up a cached subject title from the in-memory read cache without
+    /// issuing any network requests.
+    ///
+    /// Prefers non-empty `name_cn`, falling back to non-empty `name`.
+    pub async fn cached_subject_title(
+        &self,
+        subject_id: u64,
+    ) -> Option<String> {
+        let cache_key: Arc<str> = format!("subject:{subject_id}").into();
+        let cached = self.cache.get(&cache_key).await?;
+        let subject: BangumiSubject = serde_json::from_value(cached).ok()?;
+        if !subject.name_cn.is_empty() {
+            Some(subject.name_cn)
+        } else if !subject.name.is_empty() {
+            Some(subject.name)
+        } else {
+            None
+        }
     }
 
     /// Fetch all main episodes (type=0) for a subject (Moka-cached).
@@ -601,8 +623,11 @@ impl BangumiApi {
             let fetched = items.len() as u64;
             all_data.extend(items.iter().cloned());
             offset += fetched;
-            if fetched == 0 || offset >= total {
+            if offset >= total {
                 break;
+            }
+            if fetched == 0 {
+                return Err(SyncError::MissingField { field: "data" });
             }
         }
 
@@ -633,8 +658,10 @@ impl BangumiApi {
         .await?;
         let val: serde_json::Value =
             crate::curl::json_logged(DOMAIN, resp).await?;
-        self.cache.insert(cache_key, val.clone()).await;
-        serde_json::from_value(val).map_err(SyncError::Json)
+        let parsed: Vec<BangumiRelated> =
+            serde_json::from_value(val.clone()).map_err(SyncError::Json)?;
+        self.cache.insert(cache_key, val).await;
+        Ok(parsed)
     }
 
     /// Fetch [`bangumi_web::SubjectDetail`] for one subject using the JSON API.
@@ -985,86 +1012,70 @@ impl BangumiApi {
             air_date: Option<String>,
         }
 
-        let page_val: serde_json::Value = if let Some(cached) =
-            self.cache.get(&cache_key).await
-        {
-            cached
-        } else {
-            // V0 search path — url() already includes the /v0 prefix.
-            let url = format!(
-                "{}/{PATH_SEARCH_SUBJECTS}?limit={limit}&offset=0",
-                self.base_url.trim_end_matches('/')
-            );
-            // Deliberately omit `sort` — BGM defaults to match ranking.
-            let mut air_date: Vec<String> = Vec::new();
-            if let Some(from) = air_date_from {
-                air_date.push(format!(">={from}"));
-            }
-            if let Some(to) = air_date_to {
-                air_date.push(format!("<={to}"));
-            }
-            let body = if air_date.is_empty() {
-                serde_json::json!({
-                    "keyword": keyword.trim(),
-                    "filter": { "type": [2], "nsfw": true }
-                })
+        let page_val: serde_json::Value =
+            if let Some(cached) = self.cache.get(&cache_key).await {
+                cached
             } else {
-                serde_json::json!({
-                    "keyword": keyword.trim(),
-                    "filter": {
-                        "type": [2],
-                        "nsfw": true,
-                        "air_date": air_date
-                    }
-                })
-            };
-
-            // No auth header: v0 search rejects tokens with 400.
-            // Retry transient failures (429/502/503/504/timeout/connect)
-            // consistently with detail/episode/relation requests.
-            let resp = crate::curl::send_retrying(
-                DOMAIN,
-                self.http
-                    .post(&url)
-                    .headers(self.anon_headers())
-                    .json(&body),
-            )
-            .await
-            .inspect_err(|e| {
-                debug!(keyword, "bangumi: api_search failed: {e}");
-            })?;
-            let status = resp.status();
-            if !status.is_success() {
-                let text = resp.text().await.unwrap_or_default();
-                debug!(
-                    keyword,
-                    status = status.as_u16(),
-                    "bangumi: api_search non-success status"
+                // V0 search path — url() already includes the /v0 prefix.
+                let url = format!(
+                    "{}/{PATH_SEARCH_SUBJECTS}?limit={limit}&offset=0",
+                    self.base_url.trim_end_matches('/')
                 );
-                return Err(SyncError::Api {
-                    status: status.as_u16(),
-                    body: text,
-                });
-            }
-            let val: serde_json::Value =
-                resp.json().await.inspect_err(|e| {
-                    debug!(keyword, "bangumi: api_search parse failed: {e}");
-                })?;
-            // Validate `data` before inserting into the shared cache so a
-            // malformed HTTP 200 payload is never cached as empty.
-            let data_val = val
-                .get("data")
-                .ok_or(SyncError::MissingField { field: "data" })?;
-            let _: Vec<Entry> = serde_json::from_value(data_val.clone())
+                // Deliberately omit `sort` — BGM defaults to match ranking.
+                let mut air_date: Vec<String> = Vec::new();
+                if let Some(from) = air_date_from {
+                    air_date.push(format!(">={from}"));
+                }
+                if let Some(to) = air_date_to {
+                    air_date.push(format!("<={to}"));
+                }
+                let body = if air_date.is_empty() {
+                    serde_json::json!({
+                        "keyword": keyword.trim(),
+                        "filter": { "type": [2], "nsfw": true }
+                    })
+                } else {
+                    serde_json::json!({
+                        "keyword": keyword.trim(),
+                        "filter": {
+                            "type": [2],
+                            "nsfw": true,
+                            "air_date": air_date
+                        }
+                    })
+                };
+
+                // No auth header: v0 search rejects tokens with 400.
+                // Retry transient failures (429/502/503/504/timeout/connect)
+                // consistently with detail/episode/relation requests.
+                let resp = crate::curl::send_logged(
+                    DOMAIN,
+                    self.http
+                        .post(&url)
+                        .headers(self.anon_headers())
+                        .json(&body),
+                )
+                .await
                 .inspect_err(|e| {
-                    debug!(
-                        keyword,
-                        "bangumi: api_search data parse failed: {e}"
-                    );
+                    debug!(keyword, "bangumi: api_search failed: {e}");
                 })?;
-            self.cache.insert(cache_key, val.clone()).await;
-            val
-        };
+                let val: serde_json::Value =
+                    crate::curl::json_logged(DOMAIN, resp).await?;
+                // Validate `data` before inserting into the shared cache so a
+                // malformed HTTP 200 payload is never cached as empty.
+                let data_val = val
+                    .get("data")
+                    .ok_or(SyncError::MissingField { field: "data" })?;
+                let _: Vec<Entry> = serde_json::from_value(data_val.clone())
+                    .inspect_err(|e| {
+                        debug!(
+                            keyword,
+                            "bangumi: api_search data parse failed: {e}"
+                        );
+                    })?;
+                self.cache.insert(cache_key, val.clone()).await;
+                val
+            };
 
         // Today as UNIX-days converted to a YYYY-MM-DD string; used to pass
         // the "rare new anime" exception for entries without rank or score.
@@ -2219,7 +2230,7 @@ pub async fn resolve_by_web_scrape_with_chain_result(
 
     // Stage 3: Unbounded pure-text v0 search fallback — apply lenient `>= 0.5`
     // root similarity gate (including `title_contains`) against current keyword.
-    if collected.details.is_empty() && floor.is_some() {
+    if collected.details.is_empty() && !stage1_unbounded {
         warn!(
             series = req.series,
             "bangumi: no subjects found within date windows; \
@@ -2425,11 +2436,11 @@ pub async fn resolve_by_web_scrape_with_chain_result(
             .copied()
             .chain(req.alt_titles.iter().map(|s| s.as_str()))
             .collect();
-        let existing_ids: std::collections::HashSet<u64> =
+        let mut existing_ids: std::collections::HashSet<u64> =
             details.iter().map(|d| d.subject_id).collect();
         let eligible: Vec<_> = deferred
             .into_iter()
-            .filter(|cand| !existing_ids.contains(&cand.subject_id))
+            .filter(|cand| existing_ids.insert(cand.subject_id))
             .filter(|cand| {
                 let score = all_kws
                     .iter()
@@ -7010,5 +7021,238 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(res, Some(99));
+    }
+
+    #[tokio::test]
+    async fn get_subject_malformed_payload_is_not_cached() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let server = MockServer::start().await;
+        let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+        let attempts_clone = attempts.clone();
+
+        Mock::given(method("GET"))
+            .and(path("/subjects/12345"))
+            .respond_with(move |_req: &wiremock::Request| {
+                let n = attempts_clone.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({ "unexpected": true }),
+                    )
+                } else {
+                    ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({
+                            "id": 12345,
+                            "name": "Original Title",
+                            "name_cn": "中文标题",
+                            "date": "2024-04-01",
+                            "platform": "TV"
+                        }),
+                    )
+                }
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let err = api.get_subject(12345).await.unwrap_err();
+        assert!(matches!(err, SyncError::Json(_)));
+        let cache_key: Arc<str> = "subject:12345".into();
+        assert!(api.cache.get(&cache_key).await.is_none());
+
+        let subj = api.get_subject(12345).await.unwrap();
+        assert_eq!(subj.id, 12345);
+        assert_eq!(subj.name_cn, "中文标题");
+        assert!(api.cache.get(&cache_key).await.is_some());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn get_related_subjects_malformed_payload_is_not_cached() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let server = MockServer::start().await;
+        let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+        let attempts_clone = attempts.clone();
+
+        Mock::given(method("GET"))
+            .and(path("/subjects/23456/subjects"))
+            .respond_with(move |_req: &wiremock::Request| {
+                let n = attempts_clone.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "error": "bad" }))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!([
+                            {
+                                "id": 23457,
+                                "type": 2,
+                                "name": "Sequel",
+                                "name_cn": "续篇",
+                                "relation": "续集"
+                            }
+                        ]),
+                    )
+                }
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let err = api.get_related_subjects(23456).await.unwrap_err();
+        assert!(matches!(err, SyncError::Json(_)));
+        let cache_key: Arc<str> = "related:23456".into();
+        assert!(api.cache.get(&cache_key).await.is_none());
+
+        let rels = api.get_related_subjects(23456).await.unwrap();
+        assert_eq!(rels.len(), 1);
+        assert_eq!(rels.first().map(|r| r.id), Some(23457));
+        assert!(api.cache.get(&cache_key).await.is_some());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn get_episodes_truncated_empty_page_errors_without_caching() {
+        use wiremock::matchers::query_param;
+        let server = MockServer::start().await;
+
+        let first_page: Vec<serde_json::Value> = (1..=100)
+            .map(|i| {
+                serde_json::json!({
+                    "id": 1000 + i,
+                    "sort": i as f64,
+                    "ep": i,
+                    "type": 0,
+                    "name": format!("Ep {i}"),
+                    "name_cn": "",
+                    "airdate": "2024-01-01"
+                })
+            })
+            .collect();
+
+        Mock::given(method("GET"))
+            .and(path("/episodes"))
+            .and(query_param("subject_id", "34567"))
+            .and(query_param("offset", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "total": 101,
+                    "data": first_page
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/episodes"))
+            .and(query_param("subject_id", "34567"))
+            .and(query_param("offset", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "total": 101,
+                    "data": []
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let err = api.get_episodes(34567).await.unwrap_err();
+        assert!(matches!(err, SyncError::MissingField { field: "data" }));
+        let cache_key: Arc<str> = "episodes:34567".into();
+        assert!(api.cache.get(&cache_key).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn cached_subject_title_reads_memory_only_and_prefers_name_cn() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/45678"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        assert_eq!(api.cached_subject_title(45678).await, None);
+
+        api.cache
+            .insert(
+                Arc::from("subject:45678"),
+                serde_json::json!({
+                    "id": 45678,
+                    "name": "Original",
+                    "name_cn": "中文名"
+                }),
+            )
+            .await;
+        assert_eq!(
+            api.cached_subject_title(45678).await,
+            Some("中文名".to_string())
+        );
+
+        api.cache
+            .insert(
+                Arc::from("subject:45679"),
+                serde_json::json!({
+                    "id": 45679,
+                    "name": "Original Only",
+                    "name_cn": ""
+                }),
+            )
+            .await;
+        assert_eq!(
+            api.cached_subject_title(45679).await,
+            Some("Original Only".to_string())
+        );
+
+        api.cache
+            .insert(
+                Arc::from("subject:45680"),
+                serde_json::json!({
+                    "id": 45680,
+                    "name": "",
+                    "name_cn": ""
+                }),
+            )
+            .await;
+        assert_eq!(api.cached_subject_title(45680).await, None);
+    }
+
+    #[tokio::test]
+    async fn unparseable_floor_date_does_not_repeat_stage3_search() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "total": 0,
+                    "data": []
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let mut cache = crate::bangumi_web::ScrapeCache::default();
+        let kws: &[&str] = &["UnparseableDateShow"];
+        let req = WebScrapeReq {
+            series: "UnparseableDateShow",
+            keywords: kws,
+            alt_titles: &[],
+            search_floor_date: Some("invalid-date"),
+            season_premiere_date: None,
+            episode_air_date: Some("2024-01-01"),
+        };
+
+        let res =
+            resolve_by_web_scrape_with_chain_result(&req, &mut cache, &api)
+                .await
+                .unwrap();
+        assert_eq!(res, None);
     }
 }

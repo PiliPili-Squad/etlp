@@ -389,7 +389,9 @@ export default function Overview({
                                             r.outcome.kind === "succeeded"
                                                 ? r.outcome.episodes_summary
                                                 : r.outcome.kind === "partial"
-                                                  ? `${r.outcome.episodes_summary} · ${r.outcome.reason}`
+                                                  ? r.outcome.episodes_summary
+                                                      ? `${r.outcome.episodes_summary} · ${r.outcome.reason}`
+                                                      : r.outcome.reason
                                                   : r.outcome.reason;
                                         const cls = isOk
                                             ? "recent-sync-item is-ok"

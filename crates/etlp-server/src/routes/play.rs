@@ -1786,6 +1786,9 @@ async fn fetch_series_trakt_ids(
     state: &SharedState,
     data: &PlaybackData,
 ) -> Option<etlp_sync::TraktIds> {
+    if !data.server.is_emby_like() || data.series_id.is_empty() {
+        return None;
+    }
     let base_url = format!("{}://{}", data.scheme, data.netloc);
     let emby = EmbyClient::new(
         state.http_client(),
@@ -1995,7 +1998,7 @@ async fn send_primary_history(
 #[derive(Default)]
 struct HistoryBatchOutcome {
     primary_err: Option<&'static str>,
-    retry_err: Option<&'static str>,
+    retry_errors: std::collections::HashMap<usize, &'static str>,
     succeeded_indices: std::collections::HashSet<usize>,
     unmatched_indices: std::collections::HashSet<usize>,
     had_global_unmatched: bool,
@@ -2022,6 +2025,7 @@ fn collect_all_not_found_indices(
             let mut found = false;
             for (idx, item) in items.iter().enumerate() {
                 if item.kind == etlp_sync::TraktItemKind::Episode
+                    && item.episode.is_none()
                     && trakt_ids_overlap(&item.ids, nf_ids)
                 {
                     found = true;
@@ -2117,6 +2121,7 @@ async fn finish_history_with_fallback(
     retry_label: &str,
     resp: &serde_json::Value,
     total_added: u64,
+    primary_nf_matched_empty: bool,
     primary_unattributed: bool,
     unresolved_ep_count: usize,
     fallback_items: &[etlp_sync::TraktHistoryItem],
@@ -2150,7 +2155,10 @@ async fn finish_history_with_fallback(
             outcome.unmatched_indices.insert(idx);
         }
         outcome.had_global_unmatched = true;
-    } else if total_added == 0 && (fallback_items.is_empty() || has_top_nf) {
+    } else if total_added == 0
+        && fallback_items.is_empty()
+        && primary_nf_matched_empty
+    {
         outcome.had_global_unmatched = true;
     } else {
         for idx in primary_ok_indices {
@@ -2211,9 +2219,9 @@ async fn finish_history_with_fallback(
             }
             Err(e) => {
                 warn!("trakt {retry_label} add error: {e}");
-                outcome.retry_err =
-                    Some(crate::sync_notify::classify_sync_error(&e));
+                let reason = crate::sync_notify::classify_sync_error(&e);
                 for &orig in fallback_orig_indices {
+                    outcome.retry_errors.insert(orig, reason);
                     outcome.unmatched_indices.insert(orig);
                 }
             }
@@ -2283,6 +2291,7 @@ async fn add_history_with_fallback_tracked(
         "history fallback",
         &resp,
         total_added,
+        all_nf_set.is_empty(),
         all_nf_unattributed,
         unresolved_ep_count,
         &fallback_items,
@@ -2359,6 +2368,7 @@ async fn add_backfill_history_with_fallback_tracked(
         "backfill fallback",
         &resp,
         total_added,
+        all_nf_set.is_empty(),
         all_nf_unattributed,
         unresolved_ep_count,
         &fallback_items,
@@ -2511,10 +2521,11 @@ async fn backfill_trakt_episodes<'a>(
         Ok(h) => h,
         Err(e) => {
             warn!("trakt: fetch show watch history failed, skip backfill: {e}");
-            report
-                .group_mut(data)
-                .trakt_mut()
-                .push_error(crate::sync_notify::classify_sync_error(&e));
+            let tg = report.group_mut(data).trakt_mut();
+            tg.push_error(crate::sync_notify::classify_sync_error(&e));
+            if tg.url.is_none() {
+                tg.url = crate::sync_notify::trakt_search_url(&show_ids, false);
+            }
             return;
         }
     };
@@ -2862,18 +2873,17 @@ fn sync_group_key(data: &PlaybackData) -> String {
     }
 }
 
-/// Best-effort Bangumi subject title lookup (prefers Chinese `name_cn`).
-/// Only called for actionable results; falls back silently on any error.
+/// Best-effort Bangumi subject title lookup from the in-memory read cache
+/// (prefers Chinese `name_cn`). Never issues extra network requests; falls
+/// back to the media server title on cache miss.
 async fn fetch_bangumi_title(
     api: &etlp_sync::BangumiApi,
     subject_id: u64,
     fallback: &str,
 ) -> String {
-    match api.get_subject(subject_id).await {
-        Ok(sub) if !sub.name_cn.trim().is_empty() => sub.name_cn,
-        Ok(sub) if !sub.name.trim().is_empty() => sub.name,
-        _ => fallback.to_owned(),
-    }
+    api.cached_subject_title(subject_id)
+        .await
+        .unwrap_or_else(|| fallback.to_owned())
 }
 
 /// Run Trakt and Bangumi sync for one settlement batch and emit a single
@@ -2994,6 +3004,7 @@ async fn sync_trakt(
 
     let mut current_items: Vec<(&PlaybackData, TraktHistoryItem)> = Vec::new();
     let mut current_urls: Vec<Option<String>> = Vec::new();
+    let mut current_guards: Vec<crate::state::SyncGuard> = Vec::new();
     let mut backfill_items: Vec<BackfillEntry> = Vec::new();
     let mut backfill_meta: Vec<(&PlaybackData, i64, Option<String>)> =
         Vec::new();
@@ -3020,38 +3031,46 @@ async fn sync_trakt(
         } else {
             std::time::Duration::MAX
         };
-        // Read-only check: only mark done after the request actually succeeds.
-        let throttled =
-            entry.completed && state.is_sync_recently_done(&key, window);
 
-        if throttled {
-            debug!(item = %data.media_title, "trakt: throttled, current skip");
-        } else if entry.completed {
-            if let Some(item) =
-                build_trakt_item(state, kind, data, &mut show_ids_cache).await
-            {
-                let url = if is_movie {
-                    crate::sync_notify::trakt_search_url(&item.ids, true)
-                } else {
-                    fetch_series_trakt_ids_cached(
-                        state,
-                        data,
-                        &mut show_ids_cache,
-                    )
-                    .await
-                    .and_then(|s| {
-                        crate::sync_notify::trakt_search_url(&s, false)
-                    })
-                    .or_else(|| {
-                        crate::sync_notify::trakt_search_url(&item.ids, false)
-                    })
-                };
-                info!(
-                    item = %data.media_title,
-                    "trakt: queued watched item for history"
-                );
-                current_items.push((data, item));
-                current_urls.push(url);
+        if entry.completed {
+            if let Some(guard) = state.try_begin_sync(&key, window) {
+                if let Some(item) =
+                    build_trakt_item(state, kind, data, &mut show_ids_cache)
+                        .await
+                {
+                    let url = if is_movie {
+                        crate::sync_notify::trakt_search_url(&item.ids, true)
+                    } else {
+                        fetch_series_trakt_ids_cached(
+                            state,
+                            data,
+                            &mut show_ids_cache,
+                        )
+                        .await
+                        .and_then(|s| {
+                            crate::sync_notify::trakt_search_url(&s, false)
+                        })
+                        .or_else(|| {
+                            item.episode
+                                .is_some()
+                                .then(|| {
+                                    crate::sync_notify::trakt_search_url(
+                                        &item.ids, false,
+                                    )
+                                })
+                                .flatten()
+                        })
+                    };
+                    info!(
+                        item = %data.media_title,
+                        "trakt: queued watched item for history"
+                    );
+                    current_items.push((data, item));
+                    current_urls.push(url);
+                    current_guards.push(guard);
+                }
+            } else {
+                debug!(item = %data.media_title, "trakt: throttled, current skip");
             }
         } else if let Some(mut item) =
             build_trakt_item(state, kind, data, &mut show_ids_cache).await
@@ -3070,12 +3089,33 @@ async fn sync_trakt(
             )
             .await
             {
+                let url = if is_movie {
+                    crate::sync_notify::trakt_search_url(&item.ids, true)
+                } else {
+                    fetch_series_trakt_ids_cached(
+                        state,
+                        data,
+                        &mut show_ids_cache,
+                    )
+                    .await
+                    .and_then(|s| {
+                        crate::sync_notify::trakt_search_url(&s, false)
+                    })
+                    .or_else(|| {
+                        item.episode
+                            .is_some()
+                            .then(|| {
+                                crate::sync_notify::trakt_search_url(
+                                    &item.ids, false,
+                                )
+                            })
+                            .flatten()
+                    })
+                };
                 let tg = report.group_mut(data).trakt_mut();
                 tg.push_error(reason);
                 if tg.url.is_none() {
-                    tg.url = crate::sync_notify::trakt_search_url(
-                        &item.ids, is_movie,
-                    );
+                    tg.url = url;
                 }
             }
         }
@@ -3108,10 +3148,12 @@ async fn sync_trakt(
         &mut show_ids_cache,
     )
     .await;
-    for (idx, ((data, _), url)) in
-        current_items.iter().zip(current_urls).enumerate()
+    for (idx, (((data, _), url), guard)) in current_items
+        .iter()
+        .zip(current_urls)
+        .zip(current_guards)
+        .enumerate()
     {
-        let key = format!("trakt:{}:{}", data.netloc, data.item_id);
         let is_movie = data.item_type.eq_ignore_ascii_case("movie");
         let tg = report.group_mut(data).trakt_mut();
         if tg.url.is_none() {
@@ -3122,21 +3164,19 @@ async fn sync_trakt(
             continue;
         }
         if cur_outcome.succeeded_indices.contains(&idx) {
-            state.mark_sync_done(&key);
+            guard.commit();
             if is_movie {
                 tg.movie_ok = true;
             } else if let Some(ep_idx) = data.index {
                 tg.current_eps.push(ep_idx);
             }
         }
-        if cur_outcome.unmatched_indices.contains(&idx)
+        if let Some(&reason) = cur_outcome.retry_errors.get(&idx) {
+            tg.push_error(reason);
+        } else if cur_outcome.unmatched_indices.contains(&idx)
             || cur_outcome.had_global_unmatched
         {
-            if let Some(reason) = cur_outcome.retry_err {
-                tg.push_error(reason);
-            } else {
-                tg.unmatched = true;
-            }
+            tg.unmatched = true;
         }
     }
 
@@ -3154,14 +3194,12 @@ async fn sync_trakt(
         if bf_outcome.succeeded_indices.contains(&idx) {
             tg.backfill_eps.push(ep_idx);
         }
-        if bf_outcome.unmatched_indices.contains(&idx)
+        if let Some(&reason) = bf_outcome.retry_errors.get(&idx) {
+            tg.push_error(reason);
+        } else if bf_outcome.unmatched_indices.contains(&idx)
             || bf_outcome.had_global_unmatched
         {
-            if let Some(reason) = bf_outcome.retry_err {
-                tg.push_error(reason);
-            } else {
-                tg.unmatched = true;
-            }
+            tg.unmatched = true;
         }
     }
 }
@@ -3350,18 +3388,6 @@ async fn sync_bangumi(
         // mark it Watching (first-screen activity wake-up), then mark all main episodes
         // Watched in one batch. No backfill needed — a movie is a single unit.
         if is_movie {
-            let key = format!("bangumi:{}:{}", data.netloc, data.item_id);
-            let bangumi_window = if bangumi_allow_dup {
-                bangumi_throttle
-            } else {
-                std::time::Duration::MAX
-            };
-            if entry.completed
-                && state.is_sync_recently_done(&key, bangumi_window)
-            {
-                debug!(item = %data.media_title, "bangumi: throttled, skip");
-                continue;
-            }
             if !entry.completed {
                 info!(
                     item = %data.media_title,
@@ -3372,6 +3398,17 @@ async fn sync_bangumi(
                 );
                 continue;
             }
+            let key = format!("bangumi:{}:{}", data.netloc, data.item_id);
+            let bangumi_window = if bangumi_allow_dup {
+                bangumi_throttle
+            } else {
+                std::time::Duration::MAX
+            };
+            let Some(sync_guard) = state.try_begin_sync(&key, bangumi_window)
+            else {
+                debug!(item = %data.media_title, "bangumi: throttled, skip");
+                continue;
+            };
             let series_provider_ids = std::collections::BTreeMap::new();
             let t = match resolve_bangumi_subject(
                 &api,
@@ -3408,7 +3445,7 @@ async fn sync_bangumi(
             };
             match sync_movie_subject(&api, t.subject_id).await {
                 Ok(ids) => {
-                    state.mark_sync_done(&key);
+                    sync_guard.commit();
                     info!(
                         "bangumi: movie marked {} episode(s) for subject {}",
                         ids.len(),
@@ -3517,6 +3554,10 @@ async fn sync_bangumi(
             .collect();
 
         let mut season_completed: Vec<(&PlaybackData, i64)> = Vec::new();
+        let mut season_completed_guards: std::collections::HashMap<
+            i64,
+            crate::state::SyncGuard,
+        > = std::collections::HashMap::new();
         for e in &season_entries {
             let d = e.data;
             let Some(idx) = d.index else {
@@ -3539,10 +3580,13 @@ async fn sync_bangumi(
                     "bangumi: progress below completion threshold, \
                      current episode not marked"
                 );
-            } else if state.is_sync_recently_done(&key, bangumi_window) {
-                debug!(item = %d.media_title, "bangumi: throttled, skip");
-            } else {
+            } else if let Some(guard) =
+                state.try_begin_sync(&key, bangumi_window)
+            {
                 season_completed.push((d, idx));
+                season_completed_guards.insert(idx, guard);
+            } else {
+                debug!(item = %d.media_title, "bangumi: throttled, skip");
             }
         }
 
@@ -3696,13 +3740,6 @@ async fn sync_bangumi(
 
         let mut touched: std::collections::HashSet<u64> =
             std::collections::HashSet::new();
-        let season_completed_keys: std::collections::HashMap<i64, String> =
-            season_completed
-                .iter()
-                .map(|(d, idx)| {
-                    (*idx, format!("bangumi:{}:{}", d.netloc, d.item_id))
-                })
-                .collect();
         let season_completed_indices: std::collections::HashSet<i64> =
             season_completed.iter().map(|(_, idx)| *idx).collect();
         // Safety bound: a season never splits into this many BGM collections.
@@ -3769,8 +3806,8 @@ async fn sync_bangumi(
                 )
                 .await;
                 for &idx in &bf_res.consumed_indices {
-                    if let Some(k) = season_completed_keys.get(&idx) {
-                        state.mark_sync_done(k);
+                    if let Some(guard) = season_completed_guards.remove(&idx) {
+                        guard.commit();
                     }
                 }
                 if !bf_res.marked_indices.is_empty() || bf_res.error.is_some() {
@@ -3905,8 +3942,8 @@ async fn sync_bangumi(
             )
             .await;
             for &idx in &bf_res.consumed_indices {
-                if let Some(k) = season_completed_keys.get(&idx) {
-                    state.mark_sync_done(k);
+                if let Some(guard) = season_completed_guards.remove(&idx) {
+                    guard.commit();
                 }
             }
             if !bf_res.marked_indices.is_empty() || bf_res.error.is_some() {
@@ -6445,5 +6482,292 @@ mod tests {
         assert!(!matched.contains(&1));
         assert!(matched.contains(&2));
         assert!(unattributed);
+    }
+
+    #[test]
+    fn collect_all_not_found_episodes_ignores_show_plus_episode_items() {
+        let items = vec![
+            // Episode-id item (episode: None) with tvdb=42.
+            etlp_sync::TraktHistoryItem {
+                kind: etlp_sync::TraktItemKind::Episode,
+                ids: etlp_sync::TraktIds {
+                    tvdb: Some(42),
+                    ..Default::default()
+                },
+                episode: None,
+                watched_at: None,
+            },
+            // Show+episode item (episode: Some) whose show also has tvdb=42.
+            etlp_sync::TraktHistoryItem {
+                kind: etlp_sync::TraktItemKind::Episode,
+                ids: etlp_sync::TraktIds {
+                    tvdb: Some(42),
+                    ..Default::default()
+                },
+                episode: Some(etlp_sync::TraktEpisode {
+                    season: 1,
+                    number: 1,
+                }),
+                watched_at: None,
+            },
+        ];
+        let resp = serde_json::json!({
+            "not_found": {
+                "episodes": [{ "ids": { "tvdb": 42 } }]
+            }
+        });
+        let (matched, unattributed) =
+            super::collect_all_not_found_indices(&items, &resp);
+        assert!(matched.contains(&0));
+        assert!(!matched.contains(&1));
+        assert!(!unattributed);
+    }
+
+    #[tokio::test]
+    async fn history_fallback_success_not_polluted_by_attributed_movie_not_found()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // Primary batch: Ep A (idx 0) in not_found.episodes + Movie B (idx 1) in not_found.movies.
+        Mock::given(method("POST"))
+            .and(path("/sync/history"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "episodes": [{ "ids": { "tvdb": 1001 } }],
+                "movies": [{ "ids": { "tmdb": 2002 } }]
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(
+                serde_json::json!({
+                    "added": { "movies": 0, "episodes": 0 },
+                    "not_found": {
+                        "movies": [{ "ids": { "tmdb": 2002 } }],
+                        "shows": [],
+                        "episodes": [{ "ids": { "tvdb": 1001 } }]
+                    }
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Fallback batch: Ep A succeeds via show ids + S1E5.
+        Mock::given(method("POST"))
+            .and(path("/sync/history"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "shows": [{
+                    "ids": { "tvdb": 9001 },
+                    "seasons": [{ "number": 1, "episodes": [{ "number": 5 }] }]
+                }]
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(
+                serde_json::json!({
+                    "added": { "movies": 0, "episodes": 1 },
+                    "not_found": { "movies": [], "shows": [], "episodes": [] }
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (state, dir) = test_state();
+        let token_path = dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+        let api = etlp_sync::TraktApi::new(
+            "cid",
+            "csec",
+            "user",
+            &token_path,
+            server.uri(),
+            etlp_sync::SyncProxy::default(),
+        )?;
+
+        let ep_data = PlaybackData {
+            server: Server::Emby,
+            scheme: "http".into(),
+            netloc: "emby.test".into(),
+            series_id: "99".into(),
+            season_number: Some(1),
+            index: Some(5),
+            item_type: "Episode".into(),
+            media_title: "Show S1E5".into(),
+            ..PlaybackData::default()
+        };
+        let movie_data = PlaybackData {
+            server: Server::Emby,
+            scheme: "http".into(),
+            netloc: "emby.test".into(),
+            item_type: "Movie".into(),
+            media_title: "Missing Movie".into(),
+            ..PlaybackData::default()
+        };
+        let queued = vec![
+            (
+                &ep_data,
+                etlp_sync::TraktHistoryItem {
+                    kind: etlp_sync::TraktItemKind::Episode,
+                    ids: etlp_sync::TraktIds {
+                        tvdb: Some(1001),
+                        ..Default::default()
+                    },
+                    episode: None,
+                    watched_at: None,
+                },
+            ),
+            (
+                &movie_data,
+                etlp_sync::TraktHistoryItem {
+                    kind: etlp_sync::TraktItemKind::Movie,
+                    ids: etlp_sync::TraktIds {
+                        tmdb: Some(2002),
+                        ..Default::default()
+                    },
+                    episode: None,
+                    watched_at: None,
+                },
+            ),
+        ];
+        let mut cache = super::ShowIdsCache::new();
+        cache.insert(
+            ("http".into(), "emby.test".into(), "99".into()),
+            Some(etlp_sync::TraktIds {
+                tvdb: Some(9001),
+                ..Default::default()
+            }),
+        );
+
+        let outcome = super::add_history_with_fallback_tracked(
+            &state, &api, &queued, &mut cache,
+        )
+        .await;
+        assert!(outcome.primary_err.is_none());
+        assert!(outcome.retry_errors.is_empty());
+        assert!(!outcome.had_global_unmatched);
+        assert!(outcome.succeeded_indices.contains(&0));
+        assert!(!outcome.unmatched_indices.contains(&0));
+        assert!(outcome.unmatched_indices.contains(&1));
+        assert!(!outcome.succeeded_indices.contains(&1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_retry_error_is_scoped_to_fallback_indices_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // Primary batch: Movie A (idx 0) not_found.movies + Ep B (idx 1) not_found.episodes.
+        Mock::given(method("POST"))
+            .and(path("/sync/history"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "movies": [{ "ids": { "tmdb": 3001 } }],
+                "episodes": [{ "ids": { "tvdb": 3002 } }]
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(
+                serde_json::json!({
+                    "added": { "movies": 0, "episodes": 0 },
+                    "not_found": {
+                        "movies": [{ "ids": { "tmdb": 3001 } }],
+                        "shows": [],
+                        "episodes": [{ "ids": { "tvdb": 3002 } }]
+                    }
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Fallback batch for Ep B fails with 400 (non-retriable HTTP error).
+        Mock::given(method("POST"))
+            .and(path("/sync/history"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "shows": [{
+                    "ids": { "tvdb": 9002 },
+                    "seasons": [{ "number": 2, "episodes": [{ "number": 3 }] }]
+                }]
+            })))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (state, dir) = test_state();
+        let token_path = dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+        let api = etlp_sync::TraktApi::new(
+            "cid",
+            "csec",
+            "user",
+            &token_path,
+            server.uri(),
+            etlp_sync::SyncProxy::default(),
+        )?;
+
+        let movie_data = PlaybackData {
+            server: Server::Emby,
+            scheme: "http".into(),
+            netloc: "emby.test".into(),
+            item_type: "Movie".into(),
+            media_title: "Missing Movie".into(),
+            ..PlaybackData::default()
+        };
+        let ep_data = PlaybackData {
+            server: Server::Emby,
+            scheme: "http".into(),
+            netloc: "emby.test".into(),
+            series_id: "88".into(),
+            season_number: Some(2),
+            index: Some(3),
+            item_type: "Episode".into(),
+            media_title: "Show S2E3".into(),
+            ..PlaybackData::default()
+        };
+        let queued = vec![
+            (
+                &movie_data,
+                etlp_sync::TraktHistoryItem {
+                    kind: etlp_sync::TraktItemKind::Movie,
+                    ids: etlp_sync::TraktIds {
+                        tmdb: Some(3001),
+                        ..Default::default()
+                    },
+                    episode: None,
+                    watched_at: None,
+                },
+            ),
+            (
+                &ep_data,
+                etlp_sync::TraktHistoryItem {
+                    kind: etlp_sync::TraktItemKind::Episode,
+                    ids: etlp_sync::TraktIds {
+                        tvdb: Some(3002),
+                        ..Default::default()
+                    },
+                    episode: None,
+                    watched_at: None,
+                },
+            ),
+        ];
+        let mut cache = super::ShowIdsCache::new();
+        cache.insert(
+            ("http".into(), "emby.test".into(), "88".into()),
+            Some(etlp_sync::TraktIds {
+                tvdb: Some(9002),
+                ..Default::default()
+            }),
+        );
+
+        let outcome = super::add_history_with_fallback_tracked(
+            &state, &api, &queued, &mut cache,
+        )
+        .await;
+        assert!(outcome.primary_err.is_none());
+        assert!(!outcome.had_global_unmatched);
+        assert!(outcome.succeeded_indices.is_empty());
+        // Movie A (idx 0): unmatched only, no retry_error bleed-over.
+        assert!(outcome.unmatched_indices.contains(&0));
+        assert!(!outcome.retry_errors.contains_key(&0));
+        // Ep B (idx 1): has retry_error attributed specifically to idx 1.
+        assert!(outcome.retry_errors.contains_key(&1));
+        Ok(())
     }
 }

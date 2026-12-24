@@ -186,27 +186,36 @@ fn build_tray_menu(
 
 /// On Windows portable builds, lazily ensure `HKCU\Software\Classes\AppUserModelId\{identifier}`
 /// exists with `DisplayName` and optional `IconUri` once per process before the
-/// first desktop notification is sent. `off` mode never calls `notify()`, so it
-/// performs zero registry operations.
+/// first desktop notification is sent. `notify()` skips this helper when
+/// `sync_notify_mode` is `off`, so `off` mode performs zero registry operations.
 #[cfg(target_os = "windows")]
 fn ensure_portable_aumid(app: &tauri::AppHandle) {
     static INIT: std::sync::Once = std::sync::Once::new();
     if !etlp_server::platform::is_portable() {
         return;
     }
-    let identifier = app.config().identifier.clone();
-    let display_name = app
-        .config()
-        .product_name
-        .clone()
-        .unwrap_or_else(|| "etlp".to_owned());
-    let icon_uri = etlp_server::platform::data_dir()
-        .map(|d| d.join("app_icon.png"))
-        .filter(|p| p.exists())
-        .map(|p| p.to_string_lossy().into_owned());
-    INIT.call_once(move || {
+    INIT.call_once(|| {
+        const EMBEDDED_APP_ICON: &[u8] =
+            include_bytes!("../../public/app-icon.png");
+        let cfg = app.config();
+        let identifier = cfg.identifier.as_str();
+        let display_name = cfg.product_name.as_deref().unwrap_or("etlp");
+        let icon_uri = etlp_server::platform::data_dir().and_then(|dir| {
+            let path = dir.join("app_icon.png");
+            if !path.exists()
+                && let Err(e) = std::fs::create_dir_all(&dir)
+                    .and_then(|()| std::fs::write(&path, EMBEDDED_APP_ICON))
+            {
+                tracing::warn!(
+                    "failed to materialize portable notification icon at {}: {e}",
+                    path.display()
+                );
+                return None;
+            }
+            Some(path.to_string_lossy().into_owned())
+        });
         if let Err(e) =
-            register_hkcu_aumid(&identifier, &display_name, icon_uri.as_deref())
+            register_hkcu_aumid(identifier, display_name, icon_uri.as_deref())
         {
             tracing::warn!("portable AUMID registration failed: {e}");
         }
@@ -375,7 +384,9 @@ fn current_sync_notify_mode(
 /// Show a best-effort system notification. Failures (e.g. permissions denied)
 /// are ignored so notification problems never affect the app.
 fn notify(app: &tauri::AppHandle, title: &str, body: &str) {
-    ensure_portable_aumid(app);
+    if current_sync_notify_mode(app) != etlp_config::SyncNotifyMode::Off {
+        ensure_portable_aumid(app);
+    }
     use tauri_plugin_notification::NotificationExt as _;
     let _ = app.notification().builder().title(title).body(body).show();
 }
@@ -1102,7 +1113,10 @@ pub fn run() {
                         } else {
                             "Sync Result"
                         };
-                        notify(&notify_app, title, &body);
+                        let app_handle = notify_app.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            notify(&app_handle, title, &body);
+                        });
                     }
                 }
             });

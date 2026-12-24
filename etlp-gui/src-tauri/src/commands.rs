@@ -218,7 +218,7 @@ pub(crate) fn push_recent_syncs(
     batch: &etlp_server::SyncBatchSummary,
 ) {
     if let Ok(mut buf) = history.lock() {
-        for item in &batch.items {
+        for item in batch.items.iter().rev() {
             buf.push_front(item.clone());
         }
         while buf.len() > SYNC_HISTORY_MAX {
@@ -4355,5 +4355,66 @@ mod tests {
             Some(super::SYNC_HISTORY_MAX as u64 + 5)
         );
         assert_eq!(buf.back().map(|r| r.id), Some(6));
+    }
+
+    #[test]
+    fn push_recent_syncs_preserves_intra_batch_order_and_keeps_primary_first() {
+        let make_record = |id: u64| etlp_server::SyncRecord {
+            id,
+            timestamp_ms: id,
+            title: format!("Show {id}"),
+            results: vec![etlp_server::SyncPlatformResult {
+                platform: etlp_server::SyncPlatform::Bangumi,
+                outcome: etlp_server::SyncOutcome::Succeeded {
+                    target_title: format!("Show {id}"),
+                    episodes_summary: "E1".to_owned(),
+                    url: None,
+                },
+            }],
+        };
+
+        let history = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+        // First batch with 3 items: order within the batch must be preserved.
+        super::push_recent_syncs(
+            &history,
+            &etlp_server::SyncBatchSummary {
+                timestamp_ms: 100,
+                items: vec![make_record(10), make_record(11), make_record(12)],
+            },
+        );
+        // Second batch: newer batch precedes older batch, each keeping its own order.
+        super::push_recent_syncs(
+            &history,
+            &etlp_server::SyncBatchSummary {
+                timestamp_ms: 200,
+                items: vec![make_record(20), make_record(21)],
+            },
+        );
+        {
+            let buf = history.lock().unwrap_or_else(|e| e.into_inner());
+            let ids: Vec<u64> = buf.iter().map(|r| r.id).collect();
+            assert_eq!(ids, vec![20, 21, 10, 11, 12]);
+        }
+
+        // Oversized single batch: primary item (first in batch) stays at front
+        // and trailing items beyond SYNC_HISTORY_MAX are dropped instead.
+        let large_items: Vec<_> = (1..=(super::SYNC_HISTORY_MAX as u64 + 5))
+            .map(make_record)
+            .collect();
+        super::push_recent_syncs(
+            &history,
+            &etlp_server::SyncBatchSummary {
+                timestamp_ms: 300,
+                items: large_items,
+            },
+        );
+        let buf = history.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(buf.len(), super::SYNC_HISTORY_MAX);
+        assert_eq!(buf.front().map(|r| r.id), Some(1));
+        assert_eq!(
+            buf.back().map(|r| r.id),
+            Some(super::SYNC_HISTORY_MAX as u64)
+        );
     }
 }
