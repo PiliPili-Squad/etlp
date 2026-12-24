@@ -20,6 +20,10 @@ pub const BANGUMI_DATE_WINDOW_DAYS: i64 = 5;
 /// Keeps obviously unrelated results out of the expensive detail fetch.
 pub(crate) const BANGUMI_CANDIDATE_PRESCREEN_SCORE: f64 = 0.3;
 
+/// Minimum three-way title similarity required to lock `data[0]` as the
+/// primary root subject when resolving TV episodes with an episode air date.
+pub(crate) const BANGUMI_ROOT_MIN_SCORE: f64 = 0.5;
+
 /// Score assigned when one normalized title contains the other exactly.
 const TITLE_CONTAINS_MATCH_SCORE: f64 = 0.9;
 
