@@ -2712,16 +2712,6 @@ pub async fn sync_episode_by_bangumi_id(
     sync_episodes(api, subject_id, &eps).await
 }
 
-/// Sync a movie subject to Bangumi by marking all its main episodes as watched.
-///
-/// Implements the Stage 2.5 movie short-circuit path:
-/// 1. If the subject is already `Watched (2)`, return early to avoid redundant
-///    API calls (BGM silently ignores re-marks on completed subjects anyway).
-/// 2. Mark the subject as `Watching (3)` so it surfaces on the user's BGM
-///    timeline — the spec calls this the "first-screen activity wake-up".
-/// 3. Fetch all main episodes (`type=0`, paginated for long films) and mark
-///    them all as `Watched` in one batched call.
-///
 /// Detailed outcome of [`sync_movie_subject_outcome`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MovieSyncOutcome {
@@ -2733,6 +2723,16 @@ pub enum MovieSyncOutcome {
     NoMainEpisodes,
 }
 
+/// Sync a movie subject to Bangumi by marking all its main episodes as watched.
+///
+/// Implements the Stage 2.5 movie short-circuit path:
+/// 1. If the subject is already `Watched (2)`, return early to avoid redundant
+///    API calls (BGM silently ignores re-marks on completed subjects anyway).
+/// 2. Mark the subject as `Watching (3)` so it surfaces on the user's BGM
+///    timeline — the spec calls this the "first-screen activity wake-up".
+/// 3. Fetch all main episodes (`type=0`, paginated for long films) and mark
+///    them all as `Watched` in one batched call.
+///
 /// Stage 7 (`auto_mark_subject_watched`) must be triggered by the **caller**
 /// after this function returns, not here, to keep the movie and TV paths
 /// symmetrical at the call site.
