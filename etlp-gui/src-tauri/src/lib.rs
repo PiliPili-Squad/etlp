@@ -469,19 +469,35 @@ fn store_active_toast(
     id: u64,
     toast: windows::UI::Notifications::ToastNotification,
 ) {
+    let mut evicted = Vec::new();
     if let Ok(mut guard) = active_toasts().lock() {
         while guard.len() >= MAX_ACTIVE_TOASTS {
-            let _ = guard.pop_front();
+            if let Some(old) = guard.pop_front() {
+                evicted.push(old);
+            }
         }
         guard.push_back((id, toast));
     }
+    // Release COM objects outside the mutex so any synchronous teardown
+    // callback cannot re-enter the non-reentrant lock.
+    drop(evicted);
 }
 
 #[cfg(target_os = "windows")]
-fn remove_active_toast(id: u64) {
+fn remove_active_toast(
+    id: u64,
+) -> Vec<windows::UI::Notifications::ToastNotification> {
+    let mut removed = Vec::new();
     if let Ok(mut guard) = active_toasts().lock() {
-        guard.retain(|(entry_id, _)| *entry_id != id);
+        while let Some(pos) =
+            guard.iter().position(|(entry_id, _)| *entry_id == id)
+        {
+            if let Some((_, toast)) = guard.remove(pos) {
+                removed.push(toast);
+            }
+        }
     }
+    removed
 }
 
 #[cfg(target_os = "windows")]
@@ -534,7 +550,9 @@ fn send_windows_clickable_toast(
     let activate_handler =
         TypedEventHandler::<ToastNotification, IInspectable>::new(
             move |_, _| {
-                remove_active_toast(toast_id);
+                // Keep the toast alive until the handler returns; COM release
+                // also happens outside the mutex.
+                let _keep = remove_active_toast(toast_id);
                 let app_on_main = app_for_activate.clone();
                 let _ = app_for_activate.run_on_main_thread(move || {
                     show_overview_page(&app_on_main);
@@ -555,9 +573,7 @@ fn send_windows_clickable_toast(
                 reason == ToastDismissalReason::UserCanceled
                     || reason == ToastDismissalReason::ApplicationHidden
             });
-        if should_remove {
-            remove_active_toast(toast_id);
-        }
+        let _keep = should_remove.then(|| remove_active_toast(toast_id));
         Ok(())
     });
     toast.Dismissed(&dismiss_handler)?;
@@ -566,7 +582,7 @@ fn send_windows_clickable_toast(
         ToastNotification,
         ToastFailedEventArgs,
     >::new(move |_, _| {
-        remove_active_toast(toast_id);
+        let _keep = remove_active_toast(toast_id);
         Ok(())
     });
     toast.Failed(&fail_handler)?;
@@ -577,7 +593,7 @@ fn send_windows_clickable_toast(
     // Store before `Show` so immediate callbacks can cleanly find/remove it.
     store_active_toast(toast_id, toast.clone());
     if let Err(err) = notifier.Show(&toast) {
-        remove_active_toast(toast_id);
+        drop(remove_active_toast(toast_id));
         return Err(err);
     }
     Ok(())

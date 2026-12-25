@@ -94,7 +94,7 @@ pub enum CollectionState {
 }
 
 /// Deserialize a string field where JSON `null` is treated as an empty string
-/// (Bangumi occasionally emits `"name_cn": null` instead of `""`).
+/// (Bangumi occasionally emits `"name_cn": null` or `"name": null` instead of `""`).
 fn deserialize_null_string<'de, D>(
     deserializer: D,
 ) -> std::result::Result<String, D::Error>
@@ -108,6 +108,7 @@ where
 #[derive(Debug, Clone, Deserialize)]
 pub struct BangumiSubject {
     pub id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_string")]
     pub name: String,
     #[serde(default, deserialize_with = "deserialize_null_string")]
     pub name_cn: String,
@@ -131,7 +132,7 @@ pub struct BangumiEpisode {
     #[serde(alias = "airdate")]
     pub date: Option<String>,
     /// Japanese/original episode name.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_string")]
     pub name: String,
     /// Localised (Chinese) episode name.
     #[serde(default, deserialize_with = "deserialize_null_string")]
@@ -150,7 +151,7 @@ pub struct BangumiEpisodeList {
 pub struct BangumiRelated {
     pub id: u64,
     pub relation: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_string")]
     pub name: String,
     #[serde(default, deserialize_with = "deserialize_null_string")]
     pub name_cn: String,
@@ -1014,6 +1015,7 @@ impl BangumiApi {
         #[derive(serde::Deserialize)]
         struct Entry {
             id: u64,
+            #[serde(default, deserialize_with = "deserialize_null_string")]
             name: String,
             #[serde(default, deserialize_with = "deserialize_null_string")]
             name_cn: String,
@@ -3307,6 +3309,71 @@ mod tests {
         let sub = api.get_subject(42).await.unwrap();
         assert_eq!(sub.id, 42);
         assert_eq!(sub.name_cn, "进击的巨人");
+    }
+
+    #[tokio::test]
+    async fn bangumi_null_name_and_name_cn_deserialize_as_empty() {
+        let sub: BangumiSubject = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "name": null,
+            "name_cn": null,
+        }))
+        .unwrap();
+        assert_eq!(sub.name, "");
+        assert_eq!(sub.name_cn, "");
+
+        let ep: BangumiEpisode = serde_json::from_value(serde_json::json!({
+            "id": 2,
+            "sort": 1.0,
+            "name": null,
+            "name_cn": null,
+        }))
+        .unwrap();
+        assert_eq!(ep.name, "");
+        assert_eq!(ep.name_cn, "");
+
+        let rel: BangumiRelated = serde_json::from_value(serde_json::json!({
+            "id": 3,
+            "relation": "续集",
+            "name": null,
+            "name_cn": null,
+        }))
+        .unwrap();
+        assert_eq!(rel.name, "");
+        assert_eq!(rel.name_cn, "");
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "total": 1,
+                    "data": [{
+                        "id": 4,
+                        "name": null,
+                        "name_cn": null,
+                        "rank": 10,
+                        "date": "2024-01-01"
+                    }],
+                }),
+            ))
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let hits = api
+            .search_subjects_api("null-name", &["null-name"], 10, None, None)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits.first().map(|h| (
+                h.subject_id,
+                h.name.as_str(),
+                h.name_jp.as_deref()
+            )),
+            Some((4, "", None))
+        );
     }
 
     // ── get_episodes ──────────────────────────────────────────────────────────

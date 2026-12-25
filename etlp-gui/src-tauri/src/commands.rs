@@ -998,12 +998,30 @@ pub async fn update_config_field(
                     .ok()
                     .and_then(|guard| guard.as_ref().cloned());
                 if let Some(app_state) = app_state {
-                    if let Ok(new_config) = load_or_default_config(&cfg_dir)
-                        && let Ok(mut cfg) = app_state.config.write()
-                    {
+                    let new_config = match Config::load_file(&path) {
+                        Ok(cfg) => cfg,
+                        Err(e) => {
+                            warn!(
+                                path = %path.display(),
+                                "config reload failed; keeping existing in-memory config: {e}"
+                            );
+                            return Err(format!(
+                                "reload config {}: {e}",
+                                path.display()
+                            ));
+                        }
+                    };
+                    let bangumi_or_tmdb_changed = {
+                        let mut cfg = app_state
+                            .config
+                            .write()
+                            .map_err(|e| format!("lock config: {e}"))?;
+                        let changed = cfg.bangumi != new_config.bangumi
+                            || cfg.tmdb != new_config.tmdb;
                         *cfg = new_config;
-                    }
-                    if section == "bangumi" || section == "tmdb" {
+                        changed
+                    };
+                    if bangumi_or_tmdb_changed {
                         app_state.clear_bangumi_unmatched();
                     }
                 }
@@ -1314,7 +1332,18 @@ pub async fn reload_config(state: State<'_, GuiState>) -> Result<(), String> {
 
 async fn reload_config_locked(state: &GuiState) -> Result<(), String> {
     let working_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
-    let new_config = load_or_default_config(&working_dir)?;
+    let path = etlp_config::existing_config_path(&working_dir)
+        .unwrap_or_else(|| working_dir.join("config.toml"));
+    let new_config = match Config::load_file(&path) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            warn!(
+                path = %path.display(),
+                "config reload failed; keeping existing in-memory config: {e}"
+            );
+            return Err(format!("reload config {}: {e}", path.display()));
+        }
+    };
     let new_port = u16::try_from(new_config.server.listen_port)
         .map_err(|e| format!("invalid listen port: {e}"))?;
 
@@ -1385,16 +1414,22 @@ async fn reload_config_locked(state: &GuiState) -> Result<(), String> {
     if let Some(app_state) = app_state {
         let new_speed_limit =
             new_config.gui.speed_limit_mb.saturating_mul(1024 * 1024);
-        {
+        let bangumi_or_tmdb_changed = {
             let mut cfg = app_state
                 .config
                 .write()
                 .map_err(|e| format!("lock config: {e}"))?;
+            let changed = cfg.bangumi != new_config.bangumi
+                || cfg.tmdb != new_config.tmdb;
             *cfg = new_config;
+            changed
+        };
+        // Clear cached Bangumi Unmatched entries only when Bangumi/TMDB config
+        // changed so unrelated reloads (e.g. proxy or speed limit) keep the
+        // 30-minute negative cache intact.
+        if bangumi_or_tmdb_changed {
+            app_state.clear_bangumi_unmatched();
         }
-        // Clear cached Bangumi Unmatched entries so reloaded mappings,
-        // fallback flags, or genre gates take effect immediately.
-        app_state.clear_bangumi_unmatched();
         {
             let mut http = app_state
                 .http_client

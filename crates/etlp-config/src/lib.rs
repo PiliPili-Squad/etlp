@@ -455,7 +455,7 @@ fn default_true() -> bool {
 pub const TMDB_BUILTIN_API_KEY: &str = "f6bd687ffa63cd282b6ff2c6877f2669";
 
 /// `[tmdb]` section — TMDB API key for air-date lookups.
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
 #[serde(default)]
 pub struct TmdbSection {
     /// Personal TMDB API key. When absent or empty, [`TMDB_BUILTIN_API_KEY`]
@@ -504,7 +504,7 @@ pub enum DatePreference {
 }
 
 /// `[bangumi]` section — bgm.tv integration.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct BangumiSection {
     /// Master switch for Bangumi synchronization. Defaults to enabled.

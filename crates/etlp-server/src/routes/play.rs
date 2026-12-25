@@ -92,12 +92,30 @@ pub async fn plex_to_local_player(
 // ── Config reload ─────────────────────────────────────────────────────────────
 
 fn reload_config(state: &SharedState) {
-    match state.config.write() {
-        Ok(mut cfg) => match cfg.reload() {
-            Ok(()) => debug!("config reloaded from {}", cfg.path().display()),
-            Err(e) => warn!("config reload failed: {e}"),
-        },
-        Err(e) => warn!("config write lock poisoned: {e}"),
+    let bangumi_or_tmdb_changed = match state.config.write() {
+        Ok(mut cfg) => {
+            let path = cfg.path().to_path_buf();
+            match etlp_config::Config::load_file(&path) {
+                Ok(new_cfg) => {
+                    let changed = cfg.bangumi != new_cfg.bangumi
+                        || cfg.tmdb != new_cfg.tmdb;
+                    *cfg = new_cfg;
+                    debug!("config reloaded from {}", path.display());
+                    changed
+                }
+                Err(e) => {
+                    warn!("config reload failed: {e}");
+                    false
+                }
+            }
+        }
+        Err(e) => {
+            warn!("config write lock poisoned: {e}");
+            false
+        }
+    };
+    if bangumi_or_tmdb_changed {
+        state.clear_bangumi_unmatched();
     }
 }
 
@@ -1887,8 +1905,9 @@ async fn fetch_series_trakt_ids_cached(
 }
 
 /// Resolve and cache Trakt canonical identifiers (`trakt` numeric ID and web
-/// `slug`) for a TV show. Reuses cached values when already populated so
-/// repeated settlements cost zero extra API calls, and memoizes failed lookups
+/// `slug` when available) for a TV show. Short-circuits whenever `trakt` is
+/// already known (even without `slug`) to avoid redundant `/search/*` calls,
+/// reuses cached values when already populated, and memoizes failed lookups
 /// within the current settlement (`cache.resolve_failed`) to avoid duplicate
 /// search requests across backfill and URL resolution.
 async fn resolve_and_cache_show_target(
@@ -2940,9 +2959,9 @@ async fn backfill_trakt_episodes<'a>(
         return;
     }
 
-    // The show's history on Trakt (one whole-show history query). Resolving
-    // via `resolve_and_cache_show_target` also caches the canonical `slug` for
-    // direct Overview web links with zero extra requests.
+    // The show's history on Trakt (one whole-show history query). Reuses a
+    // known `trakt` ID without extra `/search/*` calls; when resolving from
+    // external IDs, also caches the canonical `slug` if returned.
     let Some(resolved) =
         resolve_and_cache_show_target(state, api, data, &mut show_ids, cache)
             .await
@@ -8355,6 +8374,43 @@ mod tests {
                 trakt: 77777,
                 slug: None,
             })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reload_config_clears_bangumi_unmatched_only_when_bangumi_or_tmdb_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (state, dir) = test_state();
+        let config_path = dir.path().join("config.toml");
+        let original = std::fs::read_to_string(&config_path)?;
+        let key = "bangumi:series:h:1";
+
+        state.mark_bangumi_unmatched(key);
+        super::reload_config(&state);
+        assert!(
+            state.is_bangumi_unmatched(key),
+            "unchanged reload must preserve negative cache"
+        );
+
+        let updated = format!(
+            "{original}\n[bangumi]\nsubject_map = [\"tmdb:1|type:tv -> bgm:2\"]\n"
+        );
+        std::fs::write(&config_path, &updated)?;
+        super::reload_config(&state);
+        assert!(
+            !state.is_bangumi_unmatched(key),
+            "changing [bangumi] must clear negative cache"
+        );
+
+        state.mark_bangumi_unmatched(key);
+        let tmdb_updated =
+            format!("{updated}\n[tmdb]\napi_key = \"test-key\"\n");
+        std::fs::write(&config_path, &tmdb_updated)?;
+        super::reload_config(&state);
+        assert!(
+            !state.is_bangumi_unmatched(key),
+            "changing [tmdb] must clear negative cache"
         );
         Ok(())
     }
