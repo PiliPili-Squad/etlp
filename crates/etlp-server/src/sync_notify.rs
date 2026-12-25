@@ -847,6 +847,13 @@ pub fn format_notification(
     let mut trakt_raw: Vec<(&SyncRecord, &SyncOutcome)> = Vec::new();
 
     for (rec, visible) in &active_records {
+        let same_show_multi_season = !rec.is_movie
+            && rec.season_label.is_some()
+            && active_records.iter().any(|(other, _)| {
+                !other.is_movie
+                    && other.base_title() == rec.base_title()
+                    && other.season_label != rec.season_label
+            });
         for r in visible {
             match r.platform {
                 SyncPlatform::Bangumi => {
@@ -854,6 +861,7 @@ pub fn format_notification(
                         rec,
                         &r.outcome,
                         single_show,
+                        same_show_multi_season,
                         chinese,
                     ) {
                         bgm_entries.push(ToastLineEntry {
@@ -995,6 +1003,7 @@ fn format_bgm_toast_line(
     rec: &SyncRecord,
     outcome: &SyncOutcome,
     single_show: bool,
+    same_show_multi_season: bool,
     chinese: bool,
 ) -> Option<String> {
     let already_label = if chinese {
@@ -1100,20 +1109,39 @@ fn format_bgm_toast_line(
             ..
         } => {
             let show_target = !single_show
+                || same_show_multi_season
                 || (!target_title.is_empty()
                     && target_title.as_str() != rec.title.as_str()
                     && target_title.as_str() != rec.base_title());
             if show_target {
-                let label = if !single_show
-                    && (target_title.is_empty()
-                        || target_title.as_str() == rec.base_title())
-                    && !rec.title.is_empty()
+                let is_generic_title = target_title.is_empty()
+                    || target_title.as_str() == rec.base_title()
+                    || target_title.as_str() == rec.title.as_str();
+                if is_generic_title {
+                    let label = if single_show {
+                        rec.season_label
+                            .as_deref()
+                            .filter(|_| !rec.is_movie)
+                            .unwrap_or(target_title.as_str())
+                    } else if !rec.title.is_empty() {
+                        rec.title.as_str()
+                    } else {
+                        target_title.as_str()
+                    };
+                    if label.is_empty() {
+                        Some(format!("BGM ✗ {reason}"))
+                    } else {
+                        Some(format!("BGM ✗ {label} · {reason}"))
+                    }
+                } else if same_show_multi_season
+                    && let Some(season) =
+                        rec.season_label.as_deref().filter(|_| !rec.is_movie)
+                    && !target_title.split_whitespace().any(|t| t == season)
                 {
-                    rec.title.as_str()
+                    Some(format!("BGM ✗ {target_title} {season} · {reason}"))
                 } else {
-                    target_title.as_str()
-                };
-                Some(format!("BGM ✗ {label} · {reason}"))
+                    Some(format!("BGM ✗ {target_title} · {reason}"))
+                }
             } else {
                 Some(format!("BGM ✗ {reason}"))
             }
@@ -2222,5 +2250,99 @@ mod tests {
         assert!(n2.body.contains("BGM ✗ ShowA S2 · 请求超时"));
         assert!(n2.body.contains("Trakt ⚠ ShowB S1 E1 · 请求超时"));
         assert!(!n2.body.contains('：'));
+
+        // Same-show multi-season batch (single_show=true) preserves distinct seasons.
+        let single_show_multi_season = SyncBatchSummary {
+            timestamp_ms: 3,
+            items: vec![
+                SyncRecord {
+                    id: 1,
+                    timestamp_ms: 3,
+                    title: "ShowA S1".to_owned(),
+                    series_title: "ShowA".to_owned(),
+                    season_label: Some("S1".to_owned()),
+                    watched_summary: String::new(),
+                    backfill_count: 0,
+                    is_movie: false,
+                    results: vec![SyncPlatformResult {
+                        platform: SyncPlatform::Bangumi,
+                        outcome: SyncOutcome::Failed {
+                            target_title: "ShowA".to_owned(),
+                            reason: "请求超时".to_owned(),
+                            url: None,
+                            open_mapping: false,
+                            mapping_hint: None,
+                        },
+                    }],
+                },
+                SyncRecord {
+                    id: 2,
+                    timestamp_ms: 3,
+                    title: "ShowA S2".to_owned(),
+                    series_title: "ShowA".to_owned(),
+                    season_label: Some("S2".to_owned()),
+                    watched_summary: String::new(),
+                    backfill_count: 0,
+                    is_movie: false,
+                    results: vec![SyncPlatformResult {
+                        platform: SyncPlatform::Bangumi,
+                        outcome: SyncOutcome::Failed {
+                            target_title: "ShowA".to_owned(),
+                            reason: "请求超时".to_owned(),
+                            url: None,
+                            open_mapping: false,
+                            mapping_hint: None,
+                        },
+                    }],
+                },
+            ],
+        };
+        let n3 = format_notification(
+            &single_show_multi_season,
+            SyncNotifyMode::FailureOnly,
+            true,
+        )
+        .unwrap();
+        assert_eq!(n3.body, "BGM ✗ S1 · 请求超时\nBGM ✗ S2 · 请求超时");
+
+        // Same-show multi-season sharing a locked root Bangumi title still
+        // distinguishes seasons in both single-show and multi-show batches.
+        let mut shared_root_single = single_show_multi_season.clone();
+        for item in &mut shared_root_single.items {
+            if let Some(res) = item.results.first_mut()
+                && let SyncOutcome::Failed { target_title, .. } =
+                    &mut res.outcome
+            {
+                *target_title = "ShowA JP".to_owned();
+            }
+        }
+        let n4 = format_notification(
+            &shared_root_single,
+            SyncNotifyMode::FailureOnly,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            n4.body,
+            "BGM ✗ ShowA JP S1 · 请求超时\nBGM ✗ ShowA JP S2 · 请求超时"
+        );
+
+        let mut shared_root_multi = multi_show;
+        for item in shared_root_multi.items.iter_mut().take(2) {
+            if let Some(res) = item.results.first_mut()
+                && let SyncOutcome::Failed { target_title, .. } =
+                    &mut res.outcome
+            {
+                *target_title = "ShowA JP".to_owned();
+            }
+        }
+        let n5 = format_notification(
+            &shared_root_multi,
+            SyncNotifyMode::FailureOnly,
+            true,
+        )
+        .unwrap();
+        assert!(n5.body.contains("BGM ✗ ShowA JP S1 · 请求超时"));
+        assert!(n5.body.contains("BGM ✗ ShowA JP S2 · 请求超时"));
     }
 }

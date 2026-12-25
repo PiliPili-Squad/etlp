@@ -9178,6 +9178,54 @@ mod tests {
         };
         assert_eq!(e3.locked_subject, expected_hint);
 
+        // Case 3b: Step 4b worldview expansion fails loading a same-worldview detail
+        let s3b = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "total": 1,
+                    "data": [{ "id": 100, "name": "RootShow", "name_cn": "RootShow", "air_date": "2024-01-01", "rank": 10 }]
+                }),
+            ))
+            .mount(&s3b)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "id": 100, "name": "RootShow", "name_cn": "RootShow", "date": "2024-01-01" }),
+            ))
+            .mount(&s3b)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/episodes"))
+            .and(query_param("subject_id", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "total": 1, "data": [{ "id": 1, "sort": 1.0, "ep": 1.0, "name": "E1", "name_cn": "", "airdate": "2024-01-01" }] }),
+            ))
+            .mount(&s3b)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/100/subjects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!([{ "id": 350, "type": 2, "relation": "相同世界观" }]),
+            ))
+            .mount(&s3b)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/350"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&s3b)
+            .await;
+        let a3b = make_api(&s3b).await;
+        let mut c3b = crate::bangumi_web::ScrapeCache::default();
+        let Err(e3b) =
+            resolve_by_web_scrape_with_context(&req, &mut c3b, &a3b).await
+        else {
+            return Err("case 3b expected err".into());
+        };
+        assert_eq!(e3b.locked_subject, expected_hint);
+
         // Case 4: Step 4c deferred candidate lookup fails
         let s4 = MockServer::start().await;
         Mock::given(method("POST"))

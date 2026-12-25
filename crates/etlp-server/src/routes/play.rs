@@ -3352,6 +3352,10 @@ impl SyncGroupReport {
         season_number: Option<i64>,
     ) {
         let reason = crate::sync_notify::classify_sync_error(&err.error);
+        if reason == crate::sync_notify::REASON_UNMATCHED {
+            self.push_bangumi_unmatched(provider_ids, season_number);
+            return;
+        }
         if let Some(hint) = &err.locked_subject {
             let fallback_title = self.series_title.clone();
             let hint_title = hint.title.trim().to_owned();
@@ -3945,6 +3949,23 @@ async fn sync_bangumi(
     entries: &[SyncEntry<'_>],
     report: &mut SyncBatchReport,
 ) {
+    sync_bangumi_with_base_urls(
+        state,
+        entries,
+        report,
+        etlp_sync::BangumiApi::DEFAULT_BASE_URL,
+        etlp_sync::TmdbClient::DEFAULT_BASE_URL,
+    )
+    .await;
+}
+
+async fn sync_bangumi_with_base_urls(
+    state: &SharedState,
+    entries: &[SyncEntry<'_>],
+    report: &mut SyncBatchReport,
+    bgm_base_url: &str,
+    tmdb_base_url: &str,
+) {
     use etlp_sync::{
         BangumiApi, MovieSyncOutcome, SubjectCache, SyncError,
         sync_movie_subject_outcome,
@@ -4032,7 +4053,7 @@ async fn sync_bangumi(
         &username,
         &access_token,
         private,
-        BangumiApi::DEFAULT_BASE_URL,
+        bgm_base_url,
         bgm_read_cache,
         sync_proxy.clone(),
     ) else {
@@ -4066,11 +4087,9 @@ async fn sync_bangumi(
 
     // TMDB client used to look up episode air dates when Emby does not supply
     // PremiereDate. Constructed once and shared across all entries in this pass.
-    let Ok(tmdb) = etlp_sync::TmdbClient::new(
-        &tmdb_api_key,
-        etlp_sync::TmdbClient::DEFAULT_BASE_URL,
-        sync_proxy,
-    ) else {
+    let Ok(tmdb) =
+        etlp_sync::TmdbClient::new(&tmdb_api_key, tmdb_base_url, sync_proxy)
+    else {
         warn!("bangumi: failed to build TMDB client, air-date lookup disabled");
         return;
     };
@@ -8584,6 +8603,251 @@ mod tests {
                 if target_title == "已有中文标题"
                     && reason == "请求超时"
                     && url.as_deref() == Some("https://bgm.tv/subject/590553")
+        ));
+
+        // Blank hint title falls back to memory-only cache lookup (zero network I/O)
+        // and ultimately keeps series_title alongside the direct subject URL.
+        let mut r3 = super::SyncBatchReport::default();
+        let err3 = etlp_sync::BangumiResolveError {
+            error: etlp_sync::SyncError::Api {
+                status: 408,
+                body: String::new(),
+            },
+            locked_subject: Some(etlp_sync::LockedSubjectHint {
+                subject_id: 590553,
+                title: "   ".to_owned(),
+            }),
+        };
+        r3.group_mut(&data)
+            .record_bangumi_resolve_error(&api, &err3, &empty_ids, Some(1))
+            .await;
+        let s3 = r3.into_summary();
+        assert!(matches!(
+            s3.items.first().and_then(|i| i.results.first()).map(|r| &r.outcome),
+            Some(crate::sync_notify::SyncOutcome::Failed { target_title, reason, url, open_mapping, .. })
+                if target_title == "铁旅！邂逅铁道少女"
+                    && reason == "请求超时"
+                    && !open_mapping
+                    && url.as_deref() == Some("https://bgm.tv/subject/590553")
+        ));
+
+        // HTTP 404 after locking a subject routes to open_mapping (url=None)
+        // instead of emitting a "可加 ID 映射" label pointing at a dead subject link.
+        let mut provider_ids = std::collections::BTreeMap::new();
+        provider_ids.insert("Tmdb".to_owned(), "12345".to_owned());
+        let mut r4 = super::SyncBatchReport::default();
+        let err4 = etlp_sync::BangumiResolveError {
+            error: etlp_sync::SyncError::Api {
+                status: 404,
+                body: String::new(),
+            },
+            locked_subject: Some(etlp_sync::LockedSubjectHint {
+                subject_id: 590553,
+                title: "铁旅！meet with 铁道少女".to_owned(),
+            }),
+        };
+        r4.group_mut(&data)
+            .record_bangumi_resolve_error(&api, &err4, &provider_ids, Some(1))
+            .await;
+        let s4 = r4.into_summary();
+        assert!(matches!(
+            s4.items.first().and_then(|i| i.results.first()).map(|r| &r.outcome),
+            Some(crate::sync_notify::SyncOutcome::Failed {
+                target_title,
+                reason,
+                url: None,
+                open_mapping: true,
+                ..
+            }) if target_title == "铁旅！邂逅铁道少女"
+                && reason == crate::sync_notify::REASON_UNMATCHED
+        ));
+        Ok(())
+    }
+
+    async fn spawn_sync_bangumi_mock(
+        phase2_mode: bool,
+    ) -> Result<
+        (
+            String,
+            std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        ),
+        std::io::Error,
+    > {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let search_calls = Arc::new(AtomicUsize::new(0));
+        let related_calls = Arc::new(AtomicUsize::new(0));
+        let search_bg = Arc::clone(&search_calls);
+        let related_bg = Arc::clone(&related_calls);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let search_c = Arc::clone(&search_bg);
+                let related_c = Arc::clone(&related_bg);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(
+                        buf.get(..n).unwrap_or_default(),
+                    );
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (status, body) = if first_line.starts_with("GET /me") {
+                        (200, r#"{"username":"u"}"#.to_owned())
+                    } else if first_line.contains("/search/subjects") {
+                        search_c.fetch_add(1, Ordering::SeqCst);
+                        if phase2_mode {
+                            (
+                                200,
+                                r#"{"total":1,"data":[{"id":100,"name":"Show","name_cn":"Show","date":"2024-05-01","rank":10}]}"#.to_owned(),
+                            )
+                        } else {
+                            (400, r#"{"title":"Bad Request"}"#.to_owned())
+                        }
+                    } else if first_line.contains("/subjects/100/subjects") {
+                        related_c.fetch_add(1, Ordering::SeqCst);
+                        (400, r#"{"title":"Bad Request"}"#.to_owned())
+                    } else if first_line.contains("/subjects/100") {
+                        (
+                            200,
+                            r#"{"id":100,"name":"Show","name_cn":"Show","date":"2024-05-01"}"#.to_owned(),
+                        )
+                    } else if first_line.contains("/collections/100/episodes") {
+                        (
+                            200,
+                            r#"{"total":1,"data":[{"episode":{"id":3003,"sort":3.0,"ep":3.0,"type":0},"type":2}]}"#.to_owned(),
+                        )
+                    } else if first_line.contains("/collections/100") {
+                        (200, r#"{"type":3}"#.to_owned())
+                    } else if first_line.contains("/episodes") {
+                        (
+                            200,
+                            r#"{"total":1,"data":[{"id":3003,"sort":3.0,"ep":3.0,"name":"E3","name_cn":"","airdate":"2024-05-15"}]}"#.to_owned(),
+                        )
+                    } else {
+                        (200, r#"{}"#.to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        Ok((format!("http://{addr}"), search_calls, related_calls))
+    }
+
+    #[tokio::test]
+    async fn sync_bangumi_phase1_and_phase2_abort_on_resolve_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::Ordering;
+
+        let make_ep = |idx: i64, date: &str| {
+            let mut d = PlaybackData {
+                server: etlp_core::Server::Plex,
+                netloc: "plex.local:32400".into(),
+                item_type: "Episode".into(),
+                item_id: format!("ep-{idx}"),
+                series_id: "series-1".into(),
+                series_name: "AbortShow".into(),
+                media_title: format!("AbortShow E{idx}"),
+                season_number: Some(1),
+                index: Some(idx),
+                premiere_date: Some(date.to_owned()),
+                ..Default::default()
+            };
+            d.genres.push("Animation".into());
+            d
+        };
+
+        let configure = |state: &crate::state::SharedState| {
+            if let Ok(mut cfg) = state.config.write() {
+                cfg.bangumi.enabled = true;
+                cfg.bangumi.username = "u".into();
+                cfg.bangumi.access_token = "t".into();
+                cfg.bangumi.enable_host = "plex.local:32400".into();
+                cfg.bangumi.title_search_fallback = true;
+                cfg.bangumi.history_follow_media_server = true;
+                cfg.bangumi.mark_watching = false;
+                cfg.bangumi.auto_mark_subject_watched = false;
+                cfg.bangumi.genres = String::new();
+            }
+        };
+
+        // Phase 1: anchor episode 3 fails on search -> `continue` skips Phase 2
+        // so episodes 1 and 2 never re-hit `/search/subjects`.
+        let (url1, search1, related1) = spawn_sync_bangumi_mock(false).await?;
+        let (state1, _dir1) = crate::state::test_helpers::test_state();
+        configure(&state1);
+        let d1 = make_ep(1, "2024-05-01");
+        let d2 = make_ep(2, "2024-05-08");
+        let d3 = make_ep(3, "2024-05-15");
+        let entries1 = [
+            super::SyncEntry {
+                stop_sec: 1200,
+                progress: 100.0,
+                completed: true,
+                data: &d1,
+            },
+            super::SyncEntry {
+                stop_sec: 1200,
+                progress: 100.0,
+                completed: true,
+                data: &d2,
+            },
+            super::SyncEntry {
+                stop_sec: 1200,
+                progress: 100.0,
+                completed: true,
+                data: &d3,
+            },
+        ];
+        let mut r1 = super::SyncBatchReport::default();
+        super::sync_bangumi_with_base_urls(
+            &state1, &entries1, &mut r1, &url1, &url1,
+        )
+        .await;
+        assert_eq!(search1.load(Ordering::SeqCst), 1);
+        assert_eq!(related1.load(Ordering::SeqCst), 0);
+        let s1 = r1.into_summary();
+        assert_eq!(
+            s1.items.first().map(|i| i.results.len()),
+            Some(1),
+            "phase 1 abort should record one failed Bangumi result"
+        );
+
+        // Phase 2: anchor episode 3 matches subject 100; remaining episodes 1
+        // and 2 miss subject 100's episode dates, episode 1 fails on related
+        // probe -> `break` stops Phase 2 so episode 2 is never probed.
+        let (url2, search2, related2) = spawn_sync_bangumi_mock(true).await?;
+        let (state2, _dir2) = crate::state::test_helpers::test_state();
+        configure(&state2);
+        let mut r2 = super::SyncBatchReport::default();
+        super::sync_bangumi_with_base_urls(
+            &state2, &entries1, &mut r2, &url2, &url2,
+        )
+        .await;
+        // Plex has no series-level premiere floor, so Phase 1 searches ep 3's
+        // window and Phase 2 searches ep 1's window (2 total); ep 2 is skipped.
+        assert_eq!(search2.load(Ordering::SeqCst), 2);
+        assert_eq!(related2.load(Ordering::SeqCst), 1);
+        let s2 = r2.into_summary();
+        assert!(matches!(
+            s2.items.first().and_then(|i| i.results.first()).map(|r| &r.outcome),
+            Some(crate::sync_notify::SyncOutcome::Failed { url, .. })
+                if url.as_deref() == Some("https://bgm.tv/subject/100")
         ));
         Ok(())
     }
