@@ -175,6 +175,18 @@ pub(crate) async fn send_logged(
     label: &str,
     builder: reqwest::RequestBuilder,
 ) -> Result<LoggedResponse> {
+    send_logged_with_retries(label, builder, MAX_RETRIES).await
+}
+
+/// Same as [`send_logged`], but caps transient retry attempts at `max_retries`.
+///
+/// Pass `0` for read endpoints that have an immediate fallback (e.g. Bangumi
+/// v0 reads switching to legacy endpoints after a single 30s timeout or 5xx).
+pub(crate) async fn send_logged_with_retries(
+    label: &str,
+    builder: reqwest::RequestBuilder,
+    max_retries: usize,
+) -> Result<LoggedResponse> {
     // Capture the method now: the response will not carry it, yet read_logged
     // needs it to decide whether to dump the JSON body. Building a clone is the
     // only way to read the verb off a RequestBuilder; a non-cloneable
@@ -189,7 +201,7 @@ pub(crate) async fn send_logged(
     {
         tracing::debug!("{}", curl_command(req));
     }
-    let resp = send_retrying(label, builder).await?;
+    let resp = send_retrying_with_max(label, builder, max_retries).await?;
     Ok(LoggedResponse { method, resp })
 }
 
@@ -202,9 +214,18 @@ pub(crate) async fn send_logged(
 /// transient blip. A non-transient response (any other status) and a body that
 /// cannot be cloned are returned on the first attempt. Use for idempotent
 /// requests only.
+#[allow(dead_code)]
 pub(crate) async fn send_retrying(
     label: &str,
     builder: reqwest::RequestBuilder,
+) -> Result<reqwest::Response> {
+    send_retrying_with_max(label, builder, MAX_RETRIES).await
+}
+
+async fn send_retrying_with_max(
+    label: &str,
+    builder: reqwest::RequestBuilder,
+    max_retries: usize,
 ) -> Result<reqwest::Response> {
     let mut retries = 0usize;
     loop {
@@ -218,14 +239,14 @@ pub(crate) async fn send_retrying(
             Ok(resp) => is_transient_status(resp.status().as_u16()),
             Err(e) => e.is_timeout() || e.is_connect(),
         };
-        if transient && retries < MAX_RETRIES {
+        if transient && retries < max_retries {
             retries += 1;
             let reason = match &result {
                 Ok(resp) => format!("HTTP {}", resp.status().as_u16()),
                 Err(e) => e.to_string(),
             };
             tracing::debug!(
-                "{label}: attempt to retry {retries}/{MAX_RETRIES} \
+                "{label}: attempt to retry {retries}/{max_retries} \
                  after {reason}"
             );
             tokio::time::sleep(RETRY_INTERVAL).await;
@@ -362,5 +383,37 @@ mod tests {
         assert_eq!(status.as_u16(), 200);
         // The body is still available so error paths can include it.
         assert!(body.contains("private@example.com"));
+    }
+
+    #[tokio::test]
+    async fn send_logged_with_zero_retries_sends_once_on_503() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        Mock::given(method("GET"))
+            .and(path("/flaky"))
+            .respond_with(move |_req: &wiremock::Request| {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(503)
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let logged = send_logged_with_retries(
+            "bangumi",
+            client.get(format!("{}/flaky", server.uri())),
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(logged.resp.status().as_u16(), 503);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }
