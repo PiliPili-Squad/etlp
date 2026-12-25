@@ -10,6 +10,8 @@ export const zhTW: typeof zhCN = {
     ov_recent_sync_completed: "完播同步",
     ov_recent_sync_backfill: "歷史回填",
     ov_recent_sync_already: "已看過",
+    ov_recent_sync_failed: "同步異常",
+    ov_recent_sync_open_mapping_tip: "前往 Bangumi ID 對應新增規則",
     ov_recent_sync_multi_bgm: "命中 {count} 個 Bangumi 條目",
     ov_recent_sync_movie: "電影",
     ov_recent_sync_plus_eps: "+{count} 集",

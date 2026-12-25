@@ -10,6 +10,8 @@ export const th: typeof zhCN = {
     ov_recent_sync_completed: "ซิงค์การรับชมแล้ว",
     ov_recent_sync_backfill: "ซิงค์ประวัติย้อนหลัง",
     ov_recent_sync_already: "ดูแล้ว",
+    ov_recent_sync_failed: "ซิงค์ผิดพลาด",
+    ov_recent_sync_open_mapping_tip: "เปิดการจับคู่ ID ของ Bangumi เพื่อเพิ่มกฎ",
     ov_recent_sync_multi_bgm: "{count} รายการ Bangumi",
     ov_recent_sync_movie: "ภาพยนตร์",
     ov_recent_sync_plus_eps: "+{count} ตอน",

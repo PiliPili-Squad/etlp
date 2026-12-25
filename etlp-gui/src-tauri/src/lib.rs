@@ -381,6 +381,208 @@ fn current_sync_notify_mode(
         .unwrap_or_default()
 }
 
+/// Maximum number of active WinRT toast handles retained in memory so clicks
+/// in Windows Notification Center remain responsive without unbounded growth.
+#[cfg(target_os = "windows")]
+const MAX_ACTIVE_TOASTS: usize = 10;
+
+#[cfg(target_os = "windows")]
+struct MtaUsageGuard;
+
+#[cfg(target_os = "windows")]
+fn ensure_mta_alive() {
+    use std::sync::OnceLock;
+    use windows::Win32::System::Com::CoIncrementMTAUsage;
+
+    static MTA_KEEPALIVE: OnceLock<MtaUsageGuard> = OnceLock::new();
+    let _ = MTA_KEEPALIVE.get_or_init(|| {
+        // SAFETY: Process-lifetime MTA keepalive so WinRT toast callbacks
+        // continue firing after `spawn_blocking` workers return.
+        let _ = unsafe { CoIncrementMTAUsage() };
+        MtaUsageGuard
+    });
+}
+
+#[cfg(target_os = "windows")]
+struct RoInitGuard(bool);
+
+#[cfg(target_os = "windows")]
+impl RoInitGuard {
+    fn init_mta() -> Result<Self, windows::core::Error> {
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows::Win32::System::WinRT::{
+            RO_INIT_MULTITHREADED, RoInitialize,
+        };
+
+        // SAFETY: Initializes WinRT on the current thread; `Ok(())` covers
+        // both `S_OK` and `S_FALSE`, each requiring a matching `RoUninitialize`.
+        match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
+            Ok(()) => Ok(Self(true)),
+            Err(err) if err.code() == RPC_E_CHANGED_MODE => Ok(Self(false)),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for RoInitGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: Balances the `RoInitialize` call on this thread; the
+            // process MTA stays alive via `ensure_mta_alive()`.
+            unsafe {
+                windows::Win32::System::WinRT::RoUninitialize();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn active_toasts() -> &'static std::sync::Mutex<
+    std::collections::VecDeque<(
+        u64,
+        windows::UI::Notifications::ToastNotification,
+    )>,
+> {
+    static STORE: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::VecDeque<(
+                u64,
+                windows::UI::Notifications::ToastNotification,
+            )>,
+        >,
+    > = std::sync::OnceLock::new();
+    STORE.get_or_init(|| {
+        std::sync::Mutex::new(std::collections::VecDeque::new())
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn next_toast_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(target_os = "windows")]
+fn store_active_toast(
+    id: u64,
+    toast: windows::UI::Notifications::ToastNotification,
+) {
+    if let Ok(mut guard) = active_toasts().lock() {
+        while guard.len() >= MAX_ACTIVE_TOASTS {
+            let _ = guard.pop_front();
+        }
+        guard.push_back((id, toast));
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn remove_active_toast(id: u64) {
+    if let Ok(mut guard) = active_toasts().lock() {
+        guard.retain(|(entry_id, _)| *entry_id != id);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn escape_toast_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            // Strip XML 1.0 illegal control characters while preserving tabs/newlines.
+            c if c < '\u{20}' && c != '\t' && c != '\n' && c != '\r' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn send_windows_clickable_toast(
+    app: &tauri::AppHandle,
+    title: &str,
+    body: &str,
+) -> windows::core::Result<()> {
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::Foundation::TypedEventHandler;
+    use windows::UI::Notifications::{
+        ToastDismissalReason, ToastDismissedEventArgs, ToastFailedEventArgs,
+        ToastNotification, ToastNotificationManager,
+    };
+    use windows::core::{HSTRING, IInspectable};
+
+    ensure_mta_alive();
+    let _ro_guard = RoInitGuard::init_mta()?;
+
+    let xml = format!(
+        "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+        escape_toast_xml(title),
+        escape_toast_xml(body),
+    );
+    let doc = XmlDocument::new()?;
+    doc.LoadXml(&HSTRING::from(xml))?;
+
+    let toast = ToastNotification::CreateToastNotification(&doc)?;
+    let toast_id = next_toast_id();
+
+    let app_for_activate = app.clone();
+    let activate_handler =
+        TypedEventHandler::<ToastNotification, IInspectable>::new(
+            move |_, _| {
+                remove_active_toast(toast_id);
+                let app_on_main = app_for_activate.clone();
+                let _ = app_for_activate.run_on_main_thread(move || {
+                    show_overview_page(&app_on_main);
+                });
+                Ok(())
+            },
+        );
+    toast.Activated(&activate_handler)?;
+
+    let dismiss_handler = TypedEventHandler::<
+        ToastNotification,
+        ToastDismissedEventArgs,
+    >::new(move |_, args| {
+        let should_remove = args
+            .as_ref()
+            .and_then(|a| a.Reason().ok())
+            .is_some_and(|reason| {
+                reason == ToastDismissalReason::UserCanceled
+                    || reason == ToastDismissalReason::ApplicationHidden
+            });
+        if should_remove {
+            remove_active_toast(toast_id);
+        }
+        Ok(())
+    });
+    toast.Dismissed(&dismiss_handler)?;
+
+    let fail_handler = TypedEventHandler::<
+        ToastNotification,
+        ToastFailedEventArgs,
+    >::new(move |_, _| {
+        remove_active_toast(toast_id);
+        Ok(())
+    });
+    toast.Failed(&fail_handler)?;
+
+    let aumid = HSTRING::from(app.config().identifier.as_str());
+    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&aumid)?;
+
+    // Store before `Show` so immediate callbacks can cleanly find/remove it.
+    store_active_toast(toast_id, toast.clone());
+    if let Err(err) = notifier.Show(&toast) {
+        remove_active_toast(toast_id);
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Show a best-effort system notification using an already-read mode, so the
 /// AUMID-registration decision and the sync-body formatting observe the same
 /// mode snapshot. Failures are ignored so notification problems never affect
@@ -393,6 +595,10 @@ fn notify_with_mode(
 ) {
     if mode != etlp_config::SyncNotifyMode::Off {
         ensure_portable_aumid(app);
+    }
+    #[cfg(target_os = "windows")]
+    if send_windows_clickable_toast(app, title, body).is_ok() {
+        return;
     }
     use tauri_plugin_notification::NotificationExt as _;
     let _ = app.notification().builder().title(title).body(body).show();
@@ -559,6 +765,8 @@ fn create_main_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
         return Some(existing);
     }
 
+    app.state::<GuiState>().mark_main_window_not_ready();
+
     let builder = tauri::WebviewWindowBuilder::new(
         app,
         MAIN_WINDOW_LABEL,
@@ -673,6 +881,7 @@ fn schedule_window_destroy(app: &tauri::AppHandle) {
                             "[etlp] destroy idle main window failed: {e}"
                         );
                     } else {
+                        state.mark_main_window_not_ready();
                         tracing::info!(
                             "destroyed idle main window to release WebView memory"
                         );
@@ -696,6 +905,20 @@ fn show_about_modal(app: &tauri::AppHandle) {
     show_main_window(app);
     if existed {
         let _ = app.emit("show-about", ());
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn show_overview_page(app: &tauri::AppHandle) {
+    use tauri::Emitter as _;
+
+    let window_exists = app.get_webview_window(MAIN_WINDOW_LABEL).is_some();
+    let emit_live = app
+        .state::<GuiState>()
+        .request_overview_navigation(window_exists);
+    show_main_window(app);
+    if emit_live {
+        let _ = app.emit("navigate-overview", ());
     }
 }
 
@@ -1283,6 +1506,7 @@ pub fn run() {
             commands::import_bangumi_map_url,
             commands::validate_regex,
             commands::take_pending_about,
+            commands::take_pending_overview,
             commands::get_recent_syncs,
             commands::clear_recent_syncs,
             set_window_visual_style,
@@ -1304,6 +1528,13 @@ pub fn run() {
                     set_dock_visible(window.app_handle(), false);
                     api.prevent_close();
                     schedule_window_destroy(window.app_handle());
+                }
+
+                WindowEvent::Destroyed => {
+                    window
+                        .app_handle()
+                        .state::<GuiState>()
+                        .mark_main_window_not_ready();
                 }
 
                 _ => {}

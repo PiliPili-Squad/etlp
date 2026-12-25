@@ -10,6 +10,8 @@ export const ko: typeof zhCN = {
     ov_recent_sync_completed: "시청 완료 동기화",
     ov_recent_sync_backfill: "기록 백필",
     ov_recent_sync_already: "시청 완료됨",
+    ov_recent_sync_failed: "동기화 오류",
+    ov_recent_sync_open_mapping_tip: "Bangumi ID 매핑을 열어 규칙 추가",
     ov_recent_sync_multi_bgm: "Bangumi 항목 {count}개",
     ov_recent_sync_movie: "영화",
     ov_recent_sync_plus_eps: "+{count}화",

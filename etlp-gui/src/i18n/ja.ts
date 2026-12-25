@@ -10,6 +10,8 @@ export const ja: typeof zhCN = {
     ov_recent_sync_completed: "視聴完了同期",
     ov_recent_sync_backfill: "履歴バックフィル",
     ov_recent_sync_already: "視聴済み",
+    ov_recent_sync_failed: "同期エラー",
+    ov_recent_sync_open_mapping_tip: "Bangumi ID マッピングを開いてルールを追加",
     ov_recent_sync_multi_bgm: "{count} 件の Bangumi 項目",
     ov_recent_sync_movie: "映画",
     ov_recent_sync_plus_eps: "+{count} 話",

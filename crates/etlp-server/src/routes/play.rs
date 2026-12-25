@@ -3038,6 +3038,8 @@ impl TraktGroupReport {
                 target_title: self.target_title,
                 reason,
                 url: self.url,
+                open_mapping: false,
+                mapping_hint: None,
             }
         } else {
             SyncOutcome::NoOp
@@ -3130,6 +3132,8 @@ impl BangumiSubjectReport {
                 target_title: self.target_title,
                 reason: self.errors.join(" / "),
                 url,
+                open_mapping: false,
+                mapping_hint: None,
             }
         } else if self.has_already_watched() {
             let parts = crate::sync_notify::build_episode_summary_parts(
@@ -3149,6 +3153,48 @@ impl BangumiSubjectReport {
     }
 }
 
+/// Build an optional Bangumi ID Mapping prefill prefix from media-server
+/// provider IDs (stored under PascalCase keys `"Tmdb"`, `"Tvdb"`, `"Imdb"`).
+///
+/// Returns `None` when no usable provider ID is present or when a TV season is
+/// `<= 0` (e.g. `S0` specials, which `bangumi_map` rejects).
+fn build_bangumi_mapping_hint(
+    provider_ids: &std::collections::BTreeMap<String, String>,
+    season_number: Option<i64>,
+    is_movie: bool,
+) -> Option<String> {
+    const PROVIDERS: [(&str, &str); 3] =
+        [("Tmdb", "tmdb"), ("Tvdb", "tvdb"), ("Imdb", "imdb")];
+
+    if !is_movie && matches!(season_number, Some(s) if s <= 0) {
+        return None;
+    }
+
+    for &(key, dsl) in &PROVIDERS {
+        let Some(raw_id) = provider_ids.get(key).map(|v| v.trim()) else {
+            continue;
+        };
+        if raw_id.is_empty() {
+            continue;
+        }
+        let prefix = if is_movie {
+            format!("{dsl}:{raw_id}|type:movie -> bgm:")
+        } else if let Some(s) = season_number {
+            format!("{dsl}:{raw_id}|type:tv|S{s} -> bgm:")
+        } else {
+            format!("{dsl}:{raw_id}|type:tv -> bgm:")
+        };
+        // Validate against the authoritative `bangumi_map` parser so malformed
+        // provider IDs (e.g. non-numeric TMDB or IMDb without `tt`) fall back
+        // to the next valid provider or `None`.
+        let probe = format!("{prefix}1");
+        if etlp_sync::parse_mapping(&probe).is_ok() {
+            return Some(prefix);
+        }
+    }
+    None
+}
+
 struct SyncGroupReport {
     title: String,
     series_title: String,
@@ -3157,6 +3203,8 @@ struct SyncGroupReport {
     trakt: Option<TraktGroupReport>,
     bangumi_subjects: std::collections::BTreeMap<u64, BangumiSubjectReport>,
     bangumi_errors: Vec<&'static str>,
+    open_mapping: bool,
+    mapping_hint: Option<String>,
 }
 
 impl SyncGroupReport {
@@ -3185,6 +3233,8 @@ impl SyncGroupReport {
             trakt: None,
             bangumi_subjects: std::collections::BTreeMap::new(),
             bangumi_errors: Vec::new(),
+            open_mapping: false,
+            mapping_hint: None,
         }
     }
 
@@ -3199,7 +3249,7 @@ impl SyncGroupReport {
         &mut self,
         subject_id: u64,
     ) -> &mut BangumiSubjectReport {
-        let title = self.title.clone();
+        let title = self.series_title.clone();
         self.bangumi_subjects
             .entry(subject_id)
             .or_insert_with(|| BangumiSubjectReport::new(subject_id, &title))
@@ -3208,6 +3258,22 @@ impl SyncGroupReport {
     fn push_bangumi_error(&mut self, reason: &'static str) {
         if !self.bangumi_errors.contains(&reason) {
             self.bangumi_errors.push(reason);
+        }
+    }
+
+    fn push_bangumi_unmatched(
+        &mut self,
+        provider_ids: &std::collections::BTreeMap<String, String>,
+        season_number: Option<i64>,
+    ) {
+        self.push_bangumi_error(crate::sync_notify::REASON_UNMATCHED);
+        self.open_mapping = true;
+        if self.mapping_hint.is_none() {
+            self.mapping_hint = build_bangumi_mapping_hint(
+                provider_ids,
+                season_number,
+                self.is_movie,
+            );
         }
     }
 }
@@ -3263,7 +3329,7 @@ impl SyncBatchReport {
                 crate::sync_notify::format_episode_ranges(&watched_eps)
             };
 
-            let mut results: Vec<SyncPlatformResult> = Vec::new();
+            let mut bgm_results: Vec<SyncPlatformResult> = Vec::new();
             let mut bgm_backfill_total: usize = 0;
 
             for sr in g.bangumi_subjects.into_values() {
@@ -3274,22 +3340,30 @@ impl SyncBatchReport {
                 if outcome.is_actionable() {
                     bgm_backfill_total = bgm_backfill_total
                         .saturating_add(outcome.backfill_count());
-                    results.push(SyncPlatformResult {
+                    bgm_results.push(SyncPlatformResult {
                         platform: SyncPlatform::Bangumi,
                         outcome,
                     });
                 }
             }
             if !g.bangumi_errors.is_empty() {
-                results.push(SyncPlatformResult {
+                bgm_results.push(SyncPlatformResult {
                     platform: SyncPlatform::Bangumi,
                     outcome: SyncOutcome::Failed {
                         target_title: base_title.clone(),
                         reason: g.bangumi_errors.join(" / "),
                         url: None,
+                        open_mapping: g.open_mapping,
+                        mapping_hint: g.mapping_hint,
                     },
                 });
             }
+            // Prioritize failures and current-session watched subjects ahead of
+            // backfill-only entries while preserving subject_id order within
+            // each tier.
+            bgm_results.sort_by_key(|r| r.outcome.display_priority());
+
+            let mut results = bgm_results;
 
             let trakt_outcome = g
                 .trakt
@@ -3318,6 +3392,7 @@ impl SyncBatchReport {
                 });
             }
         }
+        items.sort_by_key(SyncRecord::display_priority);
         SyncBatchSummary {
             timestamp_ms,
             items,
@@ -3939,9 +4014,9 @@ async fn sync_bangumi(
             {
                 Ok(ResolveBangumiOutcome::Matched(t)) => t,
                 Ok(ResolveBangumiOutcome::Unmatched) => {
-                    report.group_mut(data).push_bangumi_error(
-                        crate::sync_notify::REASON_UNMATCHED,
-                    );
+                    report
+                        .group_mut(data)
+                        .push_bangumi_unmatched(&data.provider_ids, None);
                     continue;
                 }
                 Ok(ResolveBangumiOutcome::Skipped) => continue,
@@ -4224,13 +4299,10 @@ async fn sync_bangumi(
                                 "bangumi watching mark failed for {}: {e}",
                                 t.subject_id
                             );
-                            let fallback =
-                                crate::sync_notify::media_entry_title(
-                                    &data.series_name,
-                                    &data.media_title,
-                                    data.season_number,
-                                    false,
-                                );
+                            let fallback = crate::sync_notify::media_base_title(
+                                &data.series_name,
+                                &data.media_title,
+                            );
                             let title = fetch_bangumi_title(
                                 &api,
                                 t.subject_id,
@@ -4248,8 +4320,9 @@ async fn sync_bangumi(
                     }
                 }
                 Ok(ResolveBangumiOutcome::Unmatched) => {
-                    report.group_mut(data).push_bangumi_error(
-                        crate::sync_notify::REASON_UNMATCHED,
+                    report.group_mut(data).push_bangumi_unmatched(
+                        &series_provider_ids,
+                        data.season_number,
                     );
                 }
                 Ok(ResolveBangumiOutcome::Skipped) => {}
@@ -4300,8 +4373,9 @@ async fn sync_bangumi(
             {
                 Ok(ResolveBangumiOutcome::Matched(t)) => Some(t),
                 Ok(ResolveBangumiOutcome::Unmatched) => {
-                    report.group_mut(anchor_data).push_bangumi_error(
-                        crate::sync_notify::REASON_UNMATCHED,
+                    report.group_mut(anchor_data).push_bangumi_unmatched(
+                        &series_provider_ids,
+                        anchor_data.season_number,
                     );
                     None
                 }
@@ -4347,11 +4421,9 @@ async fn sync_bangumi(
                     || !already_watched_current.is_empty()
                     || bf_res.error.is_some()
                 {
-                    let fallback = crate::sync_notify::media_entry_title(
+                    let fallback = crate::sync_notify::media_base_title(
                         &anchor_data.series_name,
                         &anchor_data.media_title,
-                        anchor_data.season_number,
-                        false,
                     );
                     let title =
                         fetch_bangumi_title(&api, t.subject_id, &fallback)
@@ -4390,13 +4462,10 @@ async fn sync_bangumi(
                                 "bangumi watching mark failed for {}: {e}",
                                 t.subject_id
                             );
-                            let fallback =
-                                crate::sync_notify::media_entry_title(
-                                    &anchor_data.series_name,
-                                    &anchor_data.media_title,
-                                    anchor_data.season_number,
-                                    false,
-                                );
+                            let fallback = crate::sync_notify::media_base_title(
+                                &anchor_data.series_name,
+                                &anchor_data.media_title,
+                            );
                             let title = fetch_bangumi_title(
                                 &api,
                                 t.subject_id,
@@ -4446,8 +4515,9 @@ async fn sync_bangumi(
             {
                 Ok(ResolveBangumiOutcome::Matched(t)) => t,
                 Ok(ResolveBangumiOutcome::Unmatched) => {
-                    report.group_mut(anchor_data).push_bangumi_error(
-                        crate::sync_notify::REASON_UNMATCHED,
+                    report.group_mut(anchor_data).push_bangumi_unmatched(
+                        &series_provider_ids,
+                        anchor_data.season_number,
                     );
                     let _ = pending.remove(&rem_index);
                     continue;
@@ -4496,11 +4566,9 @@ async fn sync_bangumi(
                 || !already_watched_current.is_empty()
                 || bf_res.error.is_some()
             {
-                let fallback = crate::sync_notify::media_entry_title(
+                let fallback = crate::sync_notify::media_base_title(
                     &anchor_data.series_name,
                     &anchor_data.media_title,
-                    anchor_data.season_number,
-                    false,
                 );
                 let title =
                     fetch_bangumi_title(&api, t.subject_id, &fallback).await;
@@ -4535,11 +4603,9 @@ async fn sync_bangumi(
                         "bangumi: Stage7 check failed for subject \
                          {subject_id}: {e}"
                     );
-                    let fallback = crate::sync_notify::media_entry_title(
+                    let fallback = crate::sync_notify::media_base_title(
                         &anchor_data.series_name,
                         &anchor_data.media_title,
-                        anchor_data.season_number,
-                        false,
                     );
                     let title =
                         fetch_bangumi_title(&api, *subject_id, &fallback).await;
@@ -7830,5 +7896,155 @@ mod tests {
         );
         assert!(super::shared_show_ids_get(&state, &shared_key).is_none());
         Ok(())
+    }
+
+    #[test]
+    fn build_bangumi_mapping_hint_handles_providers_seasons_and_movies() {
+        let mut ids = std::collections::BTreeMap::new();
+        ids.insert("Imdb".to_owned(), "tt1234567".to_owned());
+        ids.insert("Tvdb".to_owned(), "98765".to_owned());
+        ids.insert("Tmdb".to_owned(), "12345".to_owned());
+
+        // Prefers Tmdb over Tvdb/Imdb for TV with season >= 1.
+        assert_eq!(
+            super::build_bangumi_mapping_hint(&ids, Some(1), false).as_deref(),
+            Some("tmdb:12345|type:tv|S1 -> bgm:")
+        );
+        // Movie uses type:movie without season suffix.
+        assert_eq!(
+            super::build_bangumi_mapping_hint(&ids, Some(1), true).as_deref(),
+            Some("tmdb:12345|type:movie -> bgm:")
+        );
+        // S0 special is rejected by bangumi_map, so no invalid hint is emitted.
+        assert_eq!(
+            super::build_bangumi_mapping_hint(&ids, Some(0), false),
+            None
+        );
+        // Missing season on TV falls back to default season syntax.
+        assert_eq!(
+            super::build_bangumi_mapping_hint(&ids, None, false).as_deref(),
+            Some("tmdb:12345|type:tv -> bgm:")
+        );
+        // Falls back to Tvdb then Imdb when Tmdb is absent.
+        ids.remove("Tmdb");
+        assert_eq!(
+            super::build_bangumi_mapping_hint(&ids, Some(2), false).as_deref(),
+            Some("tvdb:98765|type:tv|S2 -> bgm:")
+        );
+        ids.remove("Tvdb");
+        assert_eq!(
+            super::build_bangumi_mapping_hint(&ids, Some(3), false).as_deref(),
+            Some("imdb:tt1234567|type:tv|S3 -> bgm:")
+        );
+        // Malformed Tmdb (non-numeric) is skipped in favour of valid Tvdb.
+        ids.insert("Tmdb".to_owned(), "abc?lang=zh".to_owned());
+        ids.insert("Tvdb".to_owned(), "98765".to_owned());
+        assert_eq!(
+            super::build_bangumi_mapping_hint(&ids, Some(2), false).as_deref(),
+            Some("tvdb:98765|type:tv|S2 -> bgm:")
+        );
+        // Malformed Imdb (missing `tt`) yields None when no other valid ID exists.
+        ids.clear();
+        ids.insert("Imdb".to_owned(), "1234567".to_owned());
+        assert_eq!(
+            super::build_bangumi_mapping_hint(&ids, Some(1), false),
+            None
+        );
+        // Empty map yields None.
+        ids.clear();
+        assert_eq!(
+            super::build_bangumi_mapping_hint(&ids, Some(1), false),
+            None
+        );
+    }
+
+    #[test]
+    fn sync_batch_report_orders_failures_and_current_ahead_of_backfill() {
+        use crate::sync_notify::{SyncOutcome, SyncPlatform};
+
+        let mut report = super::SyncBatchReport::default();
+
+        // Alphabetically earlier group: backfill-only.
+        let backfill_only_data = PlaybackData {
+            item_type: "Episode".into(),
+            series_id: "series-aaa".into(),
+            series_name: "AAA 旧剧".into(),
+            media_title: "第1集".into(),
+            season_number: Some(1),
+            ..PlaybackData::default()
+        };
+        {
+            let sr = report
+                .group_mut(&backfill_only_data)
+                .bangumi_subject_mut(10);
+            sr.target_title = "AAA 旧剧".to_owned();
+            sr.backfill_eps.extend([1, 2, 3]);
+        }
+
+        // Alphabetically later group: has backfill subject (id=100), current
+        // subject (id=200), and group-level unmatched error with mapping hint.
+        let current_data = PlaybackData {
+            item_type: "Episode".into(),
+            series_id: "series-zzz".into(),
+            series_name: "ZZZ 凡人修仙传".into(),
+            media_title: "第204集".into(),
+            season_number: Some(1),
+            ..PlaybackData::default()
+        };
+        {
+            let g = report.group_mut(&current_data);
+            let sr_old = g.bangumi_subject_mut(100);
+            sr_old.target_title = "凡人修仙传 第一部".to_owned();
+            sr_old.backfill_eps.extend([1, 2]);
+
+            let sr_cur = g.bangumi_subject_mut(200);
+            sr_cur.target_title = "凡人修仙传 第五季".to_owned();
+            sr_cur.current_eps.push(204);
+
+            let mut provider_ids = std::collections::BTreeMap::new();
+            provider_ids.insert("Tmdb".to_owned(), "4242".to_owned());
+            g.push_bangumi_unmatched(&provider_ids, Some(1));
+        }
+
+        let summary = report.into_summary();
+        assert_eq!(summary.items.len(), 2);
+
+        // Current/error record is promoted ahead of backfill-only record.
+        let first = summary.items.first();
+        assert_eq!(
+            first.map(|r| r.series_title.as_str()),
+            Some("ZZZ 凡人修仙传")
+        );
+        let results = first.map(|r| r.results.as_slice()).unwrap_or(&[]);
+        assert_eq!(results.len(), 3);
+
+        // Within the record: group-level Failed (priority 0) -> current subject (priority 1) -> backfill subject (priority 2).
+        assert!(matches!(
+            results.first(),
+            Some(r) if r.platform == SyncPlatform::Bangumi
+                && matches!(
+                    &r.outcome,
+                    SyncOutcome::Failed {
+                        open_mapping: true,
+                        mapping_hint: Some(hint),
+                        url: None,
+                        ..
+                    } if hint == "tmdb:4242|type:tv|S1 -> bgm:"
+                )
+        ));
+        assert!(matches!(
+            results.get(1),
+            Some(r) if matches!(
+                &r.outcome,
+                SyncOutcome::Succeeded { target_title, .. } if target_title == "凡人修仙传 第五季"
+            )
+        ));
+        assert!(matches!(
+            results.get(2),
+            Some(r) if matches!(
+                &r.outcome,
+                SyncOutcome::Succeeded { target_title, .. } if target_title == "凡人修仙传 第一部"
+            )
+        ));
     }
 }

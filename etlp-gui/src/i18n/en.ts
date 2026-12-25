@@ -58,6 +58,8 @@ export const en: typeof zhCN = {
     ov_recent_sync_completed: "Watched sync",
     ov_recent_sync_backfill: "History backfill",
     ov_recent_sync_already: "Already watched",
+    ov_recent_sync_failed: "Sync error",
+    ov_recent_sync_open_mapping_tip: "Open Bangumi ID Mapping to add a rule",
     ov_recent_sync_multi_bgm: "{count} Bangumi subjects",
     ov_recent_sync_movie: "Movie",
     ov_recent_sync_plus_eps: "+{count} eps",

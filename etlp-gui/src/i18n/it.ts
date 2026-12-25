@@ -10,6 +10,9 @@ export const it: typeof zhCN = {
     ov_recent_sync_completed: "Sincronizzazione completata",
     ov_recent_sync_backfill: "Recupero cronologia",
     ov_recent_sync_already: "Già visto",
+    ov_recent_sync_failed: "Errore di sincronizzazione",
+    ov_recent_sync_open_mapping_tip:
+        "Apri la mappatura ID di Bangumi per aggiungere una regola",
     ov_recent_sync_multi_bgm: "{count} schede Bangumi",
     ov_recent_sync_movie: "Film",
     ov_recent_sync_plus_eps: "+{count} ep.",

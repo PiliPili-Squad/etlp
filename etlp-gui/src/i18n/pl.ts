@@ -10,6 +10,8 @@ export const pl: typeof zhCN = {
     ov_recent_sync_completed: "Synchronizacja obejrzanych",
     ov_recent_sync_backfill: "Uzupełnienie historii",
     ov_recent_sync_already: "Już obejrzane",
+    ov_recent_sync_failed: "Błąd synchronizacji",
+    ov_recent_sync_open_mapping_tip: "Otwórz mapowanie ID Bangumi, aby dodać regułę",
     ov_recent_sync_multi_bgm: "{count} pozycji Bangumi",
     ov_recent_sync_movie: "Film",
     ov_recent_sync_plus_eps: "+{count} odc.",

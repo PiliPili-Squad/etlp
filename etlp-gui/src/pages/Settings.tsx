@@ -20,7 +20,7 @@ import type {
 import { ACCENT_PALETTES, THEME_ACCENT_SWATCHES } from "../display";
 import { useI18n } from "../i18n";
 import type { I18nKey } from "../i18n";
-import type { UpdateInstallState } from "../App";
+import type { MappingJumpIntent, UpdateInstallState } from "../App";
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -102,6 +102,8 @@ interface Props {
     onCustomIconChange: (url: string | null) => void;
     onAbout: () => void;
     updateInstall: UpdateInstallState;
+    pendingMappingJump?: MappingJumpIntent | null;
+    onConsumeMappingJump?: (seq: number) => void;
 }
 
 interface CustomIconInfo {
@@ -1349,6 +1351,8 @@ export default function Settings({
     onCustomIconChange,
     onAbout,
     updateInstall,
+    pendingMappingJump,
+    onConsumeMappingJump,
 }: Props) {
     const t = useI18n();
     const [cfg, setCfg] = useState<ConfigDto | null>(null);
@@ -1433,7 +1437,15 @@ export default function Settings({
     if (section === "config")
         return <ConfigSection addToast={addToast} onConfigRestored={loadConfig} />;
     if (section === "bangumi")
-        return <BangumiSection cfg={cfg} update={update} addToast={addToast} />;
+        return (
+            <BangumiSection
+                cfg={cfg}
+                update={update}
+                addToast={addToast}
+                pendingMappingJump={pendingMappingJump}
+                onConsumeMappingJump={onConsumeMappingJump}
+            />
+        );
     if (section === "trakt")
         return <TraktSection cfg={cfg} update={update} addToast={addToast} />;
     if (section === "download") return <DownloadSection cfg={cfg} update={update} />;
@@ -3028,14 +3040,45 @@ function parseGroups(items: string[]): GroupEntry[] {
 function GroupAddRow({
     allExisting,
     onAdd,
+    pendingJump,
+    onConsumeJump,
 }: {
     allExisting: string[];
     onAdd: (canonical: string) => void;
+    pendingJump?: MappingJumpIntent | null;
+    onConsumeJump?: (seq: number) => void;
 }) {
     const t = useI18n();
-    const [input, setInput] = useState("");
+    const [input, setInput] = useState(() => pendingJump?.prefill ?? "");
     const [error, setError] = useState<string | null>(null);
     const [checking, setChecking] = useState(false);
+    const [lastJumpSeq, setLastJumpSeq] = useState<number | null>(
+        () => pendingJump?.seq ?? null,
+    );
+    const inputRef = useRef<HTMLInputElement | null>(null);
+
+    if (pendingJump && pendingJump.seq !== lastJumpSeq) {
+        setLastJumpSeq(pendingJump.seq);
+        if (pendingJump.prefill) {
+            setInput(pendingJump.prefill);
+            setError(null);
+        }
+    }
+
+    useEffect(() => {
+        if (!pendingJump) return;
+        const { seq, prefill } = pendingJump;
+        const rafId = requestAnimationFrame(() => {
+            const el = inputRef.current;
+            if (el) {
+                el.focus({ preventScroll: true });
+                const len = prefill ? prefill.length : el.value.length;
+                el.setSelectionRange(len, len);
+            }
+            onConsumeJump?.(seq);
+        });
+        return () => cancelAnimationFrame(rafId);
+    }, [pendingJump, onConsumeJump]);
 
     const handleAdd = async () => {
         const line = input.trim();
@@ -3064,6 +3107,7 @@ function GroupAddRow({
         <>
             <div className="map-add" style={{ marginTop: 4 }}>
                 <input
+                    ref={inputRef}
                     className="input code"
                     value={input}
                     placeholder={t("map_placeholder")}
@@ -3095,14 +3139,19 @@ function GroupedSubjectMap({
     items,
     onUpdate,
     addToast,
+    pendingMappingJump,
+    onConsumeMappingJump,
 }: {
     label: string;
     desc?: string;
     items: string[];
     onUpdate: (newItems: string[]) => void;
     addToast: (msg: string, err?: boolean) => void;
+    pendingMappingJump?: MappingJumpIntent | null;
+    onConsumeMappingJump?: (seq: number) => void;
 }) {
     const t = useI18n();
+    const containerRef = useRef<HTMLDivElement | null>(null);
     const groups = useMemo(() => parseGroups(items), [items]);
 
     // Extra groups created by the user but not yet containing any mappings.
@@ -3115,7 +3164,29 @@ function GroupedSubjectMap({
     const [showUrlInput, setShowUrlInput] = useState(false);
     const [urlInput, setUrlInput] = useState("");
     const [urlBusy, setUrlBusy] = useState(false);
-    const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
+    const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() =>
+        pendingMappingJump ? new Set(["#"]) : new Set(),
+    );
+    const [lastJumpSeq, setLastJumpSeq] = useState<number | null>(
+        () => pendingMappingJump?.seq ?? null,
+    );
+
+    if (pendingMappingJump && pendingMappingJump.seq !== lastJumpSeq) {
+        setLastJumpSeq(pendingMappingJump.seq);
+        if (!expandedGroups.has("#")) {
+            const next = new Set(expandedGroups);
+            next.add("#");
+            setExpandedGroups(next);
+        }
+    }
+
+    useEffect(() => {
+        if (!pendingMappingJump) return;
+        containerRef.current?.scrollIntoView({
+            behavior: "smooth",
+            block: "center",
+        });
+    }, [pendingMappingJump]);
     const [deleteGroupTarget, setDeleteGroupTarget] = useState<string | null>(null);
     const [deleteItemTarget, setDeleteItemTarget] = useState<{
         groupName: string;
@@ -3395,7 +3466,7 @@ function GroupedSubjectMap({
     };
 
     return (
-        <div className="row row-block">
+        <div ref={containerRef} className="row row-block">
             <div className="row-label">
                 <div>{label}</div>
                 {desc && <div className="row-desc">{desc}</div>}
@@ -3622,6 +3693,12 @@ function GroupedSubjectMap({
                                         onAdd={(canonical) =>
                                             handleAddToGroup(groupName, canonical)
                                         }
+                                        pendingJump={
+                                            isDefault ? pendingMappingJump : null
+                                        }
+                                        onConsumeJump={
+                                            isDefault ? onConsumeMappingJump : undefined
+                                        }
                                     />
                                 )}
                             </div>
@@ -3713,10 +3790,14 @@ function BangumiSection({
     cfg,
     update,
     addToast,
+    pendingMappingJump,
+    onConsumeMappingJump,
 }: {
     cfg: ConfigDto;
     update: (s: string, k: string, v: unknown) => void;
     addToast: (msg: string, err?: boolean) => void;
+    pendingMappingJump?: MappingJumpIntent | null;
+    onConsumeMappingJump?: (seq: number) => void;
 }) {
     const t = useI18n();
     const complete =
@@ -3855,6 +3936,8 @@ function BangumiSection({
                     items={cfg.bangumi_subject_map}
                     onUpdate={(newItems) => update("bangumi", "subject_map", newItems)}
                     addToast={addToast}
+                    pendingMappingJump={pendingMappingJump}
+                    onConsumeMappingJump={onConsumeMappingJump}
                 />
                 <ToggleRow
                     label={t("sys_bangumi_dup")}

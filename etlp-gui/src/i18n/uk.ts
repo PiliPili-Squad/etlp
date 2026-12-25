@@ -10,6 +10,9 @@ export const uk: typeof zhCN = {
     ov_recent_sync_completed: "Синхронізація перегляду",
     ov_recent_sync_backfill: "Доповнення історії",
     ov_recent_sync_already: "Вже переглянуто",
+    ov_recent_sync_failed: "Помилка синхронізації",
+    ov_recent_sync_open_mapping_tip:
+        "Відкрити зіставлення ID Bangumi, щоб додати правило",
     ov_recent_sync_multi_bgm: "{count} записів Bangumi",
     ov_recent_sync_movie: "Фільм",
     ov_recent_sync_plus_eps: "+{count} сер.",

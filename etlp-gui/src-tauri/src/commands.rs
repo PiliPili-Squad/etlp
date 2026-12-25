@@ -227,6 +227,12 @@ pub(crate) fn push_recent_syncs(
     }
 }
 
+/// Overview-navigation handshake state shared between native notification
+/// activation and the main WebView mount lifecycle.
+const OVERVIEW_NAV_NOT_READY: u8 = 0;
+const OVERVIEW_NAV_PENDING: u8 = 1;
+const OVERVIEW_NAV_READY: u8 = 2;
+
 pub struct GuiState {
     pub running: AtomicBool,
     pub app_state: Mutex<Option<SharedState>>,
@@ -256,6 +262,10 @@ pub struct GuiState {
     /// Set when the user triggers "About" from the tray while the main window
     /// does not exist yet; consumed once by the frontend on mount.
     pub pending_about: AtomicBool,
+    /// Atomic 3-state handshake (`OVERVIEW_NAV_NOT_READY` / `_PENDING` /
+    /// `_READY`) coordinating notification-click Overview navigation with
+    /// frontend `"navigate-overview"` listener readiness without TOCTOU races.
+    pub overview_nav_state: std::sync::atomic::AtomicU8,
     /// In-memory ring buffer of recent actionable sync outcomes (newest first).
     /// Lives on `GuiState` so restarting/reloading the embedded server does not
     /// wipe history.
@@ -297,6 +307,9 @@ impl Default for GuiState {
             update_in_progress: AtomicBool::new(false),
             window_hide_epoch: AtomicU64::new(0),
             pending_about: AtomicBool::new(false),
+            overview_nav_state: std::sync::atomic::AtomicU8::new(
+                OVERVIEW_NAV_NOT_READY,
+            ),
             sync_history: Arc::new(Mutex::new(
                 std::collections::VecDeque::new(),
             )),
@@ -356,10 +369,58 @@ impl GuiState {
     pub fn take_pending_about_flag(&self) -> bool {
         self.pending_about.swap(false, Ordering::AcqRel)
     }
+
+    /// Coordinate an Overview navigation request with frontend readiness.
+    ///
+    /// Returns `true` when the main window exists and its frontend listener is
+    /// already ready (caller should emit `"navigate-overview"`). Otherwise
+    /// atomically records `OVERVIEW_NAV_PENDING` so the upcoming frontend mount
+    /// consumes it via [`Self::mark_main_window_ready_and_take_pending_overview`]
+    /// without any TOCTOU window.
+    #[cfg(target_os = "windows")]
+    pub fn request_overview_navigation(&self, window_exists: bool) -> bool {
+        if !window_exists {
+            self.overview_nav_state
+                .store(OVERVIEW_NAV_PENDING, Ordering::Release);
+            return false;
+        }
+        let mut cur = self.overview_nav_state.load(Ordering::Acquire);
+        loop {
+            if cur == OVERVIEW_NAV_READY {
+                return true;
+            }
+            match self.overview_nav_state.compare_exchange_weak(
+                cur,
+                OVERVIEW_NAV_PENDING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return false,
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    /// Clear `OVERVIEW_NAV_READY` when the main window is being created or
+    /// destroyed, while preserving any already-queued `OVERVIEW_NAV_PENDING`.
+    pub fn mark_main_window_not_ready(&self) {
+        let _ = self.overview_nav_state.compare_exchange(
+            OVERVIEW_NAV_READY,
+            OVERVIEW_NAV_NOT_READY,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Atomically mark the main frontend ready for live navigation events and
+    /// return whether an Overview navigation request was queued before mount.
+    pub fn mark_main_window_ready_and_take_pending_overview(&self) -> bool {
+        self.overview_nav_state
+            .swap(OVERVIEW_NAV_READY, Ordering::AcqRel)
+            == OVERVIEW_NAV_PENDING
+    }
 }
 
-/// Consume whether the tray "About" action was triggered before the frontend
-/// finished mounting.
 /// Return recent actionable sync records (newest first) from in-memory state.
 #[tauri::command]
 pub fn get_recent_syncs(
@@ -380,9 +441,18 @@ pub fn clear_recent_syncs(state: State<'_, GuiState>) {
     }
 }
 
+/// Consume whether the tray "About" action was triggered before the frontend
+/// finished mounting.
 #[tauri::command]
 pub fn take_pending_about(state: State<'_, GuiState>) -> bool {
     state.take_pending_about_flag()
+}
+
+/// Mark the main frontend as ready for live navigation events and return
+/// whether a desktop notification click requested opening Overview before mount.
+#[tauri::command]
+pub fn take_pending_overview(state: State<'_, GuiState>) -> bool {
+    state.mark_main_window_ready_and_take_pending_overview()
 }
 
 // ── Config DTO ─────────────────────────────────────────────────────────────────

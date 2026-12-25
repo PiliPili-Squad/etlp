@@ -20,7 +20,13 @@ import Logs from "./pages/Logs";
 
 export type { ThemeMode, LangMode, AccentColor, DisplaySettings } from "./display";
 
+export interface MappingJumpIntent {
+    seq: number;
+    prefill?: string;
+}
+
 let pendingAboutPromise: Promise<boolean> | null = null;
+let pendingOverviewPromise: Promise<boolean> | null = null;
 
 // ── Icons (clean line-art, no background box) ──────────────────────────────────
 
@@ -552,6 +558,8 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     });
     const [toasts, setToasts] = useState<Toast[]>([]);
     const [showAbout, setShowAbout] = useState(false);
+    const [mappingJump, setMappingJump] = useState<MappingJumpIntent | null>(null);
+    const mappingJumpSeqRef = useRef(0);
     const [update, setUpdate] = useState<UpdateInfo | null>(null);
     const [downloadingUpdate, setDownloadingUpdate] = useState(false);
     const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(
@@ -789,7 +797,58 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     const handleTabChange = useCallback((id: TabId) => {
         setTab(id);
         localStorage.setItem(LAST_TAB_KEY, id);
+        if (id !== "bangumi") {
+            setMappingJump(null);
+        }
     }, []);
+
+    const handleOpenBangumiMapping = useCallback((prefill?: string) => {
+        setTab("bangumi");
+        localStorage.setItem(LAST_TAB_KEY, "bangumi");
+        const seq = ++mappingJumpSeqRef.current;
+        setMappingJump({ seq, prefill });
+    }, []);
+
+    const handleConsumeMappingJump = useCallback((seq: number) => {
+        setMappingJump((prev) => (prev && prev.seq === seq ? null : prev));
+    }, []);
+
+    useEffect(() => {
+        let cancelled = false;
+        let unlisten: (() => void) | undefined;
+        const goOverview = () => {
+            handleTabChange("overview");
+        };
+
+        listen("navigate-overview", goOverview)
+            .then((fn) => {
+                if (cancelled) {
+                    fn();
+                    return;
+                }
+                unlisten = fn;
+                // Register the live listener before signaling backend readiness
+                // and share the one-shot IPC promise across React.StrictMode
+                // double-mounts so cold-start notification clicks never drop.
+                if (!pendingOverviewPromise) {
+                    pendingOverviewPromise = invoke<boolean>(
+                        "take_pending_overview",
+                    ).catch(() => false);
+                }
+                return pendingOverviewPromise.then((pending) => {
+                    if (!cancelled && pending) {
+                        pendingOverviewPromise = Promise.resolve(false);
+                        goOverview();
+                    }
+                });
+            })
+            .catch(() => {});
+
+        return () => {
+            cancelled = true;
+            unlisten?.();
+        };
+    }, [handleTabChange]);
 
     const isMac = platform === "macos";
     const isWindows = platform === "windows";
@@ -905,6 +964,7 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                             update={update}
                             onDismissUpdate={dismissUpdate}
                             updateInstall={updateInstall}
+                            onOpenBangumiMapping={handleOpenBangumiMapping}
                         />
                     )}
                     {SETTINGS_TABS.has(tab) && (
@@ -917,6 +977,8 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                             onCustomIconChange={setCustomIconUrl}
                             onAbout={() => setShowAbout(true)}
                             updateInstall={updateInstall}
+                            pendingMappingJump={mappingJump}
+                            onConsumeMappingJump={handleConsumeMappingJump}
                         />
                     )}
                     {/* Logs stays mounted so its buffer survives tab switches;

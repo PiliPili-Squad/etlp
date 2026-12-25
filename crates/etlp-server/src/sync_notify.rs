@@ -94,6 +94,12 @@ pub enum SyncOutcome {
         target_title: String,
         reason: String,
         url: Option<String>,
+        /// Whether the Overview failure badge should jump to Bangumi ID Mapping.
+        #[serde(default)]
+        open_mapping: bool,
+        /// Optional provider prefix to prefill in Bangumi ID Mapping.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mapping_hint: Option<String>,
     },
     /// Intentional no-op (disabled, unconfigured, skipped).
     NoOp,
@@ -130,6 +136,32 @@ impl SyncOutcome {
             Self::Succeeded { backfill_count, .. }
             | Self::Partial { backfill_count, .. } => *backfill_count,
             Self::AlreadyWatched { .. } | Self::Failed { .. } | Self::NoOp => 0,
+        }
+    }
+
+    /// Display priority tier for ordering multi-subject results and 4-line
+    /// toast truncation (lower value means higher priority):
+    /// - `0`: failure or partial failure
+    /// - `1`: current-session watched progress or already-watched
+    /// - `2`: backfill-only success
+    /// - `3`: no-op
+    #[must_use]
+    pub fn display_priority(&self) -> u8 {
+        match self {
+            Self::Failed { .. } | Self::Partial { .. } => 0,
+            Self::AlreadyWatched { .. } => 1,
+            Self::Succeeded {
+                current_summary,
+                backfill_count,
+                ..
+            } => {
+                if !current_summary.is_empty() || *backfill_count == 0 {
+                    1
+                } else {
+                    2
+                }
+            }
+            Self::NoOp => 3,
         }
     }
 }
@@ -189,6 +221,16 @@ impl SyncRecord {
         } else {
             self.title.trim()
         }
+    }
+
+    /// Highest display priority across this record's platform results.
+    #[must_use]
+    pub fn display_priority(&self) -> u8 {
+        self.results
+            .iter()
+            .map(|r| r.outcome.display_priority())
+            .min()
+            .unwrap_or(3)
     }
 }
 
@@ -546,6 +588,134 @@ fn outcome_visible_under_mode(
     }
 }
 
+/// Maximum body lines rendered in a Windows desktop toast without truncation.
+const MAX_TOAST_BODY_LINES: usize = 4;
+
+struct ToastLineEntry {
+    line: String,
+    priority: u8,
+    is_failure: bool,
+    backfill_count: usize,
+}
+
+fn format_collapsed_bgm_summary(
+    collapsed: &[ToastLineEntry],
+    all_collapsed: bool,
+    chinese: bool,
+) -> String {
+    let count = collapsed.len();
+    let has_error = collapsed.iter().any(|e| e.is_failure);
+    let total_eps: usize = collapsed
+        .iter()
+        .fold(0usize, |acc, e| acc.saturating_add(e.backfill_count));
+    if has_error {
+        if chinese {
+            if all_collapsed {
+                format!("BGM ⚠ {count} 个条目（含异常）")
+            } else {
+                format!("BGM ⚠ 另有 {count} 个条目（含异常）")
+            }
+        } else if all_collapsed {
+            format!("BGM ⚠ {count} subjects (with errors)")
+        } else {
+            format!("BGM ⚠ {count} more subjects (with errors)")
+        }
+    } else if total_eps > 0 {
+        if chinese {
+            if all_collapsed {
+                format!("BGM ✓ {count} 个条目 +{total_eps}集")
+            } else {
+                format!("BGM ✓ 另有 {count} 个条目 +{total_eps}集")
+            }
+        } else if all_collapsed {
+            format!("BGM ✓ {count} subjects +{total_eps} eps")
+        } else {
+            format!("BGM ✓ {count} more subjects +{total_eps} eps")
+        }
+    } else if chinese {
+        if all_collapsed {
+            format!("BGM ✓ {count} 个条目")
+        } else {
+            format!("BGM ✓ 另有 {count} 个条目")
+        }
+    } else if all_collapsed {
+        format!("BGM ✓ {count} subjects")
+    } else {
+        format!("BGM ✓ {count} more subjects")
+    }
+}
+
+fn format_collapsed_trakt_summary(
+    collapsed: &[ToastLineEntry],
+    all_collapsed: bool,
+    chinese: bool,
+) -> String {
+    let count = collapsed.len();
+    let has_error = collapsed.iter().any(|e| e.is_failure);
+    if has_error {
+        if chinese {
+            if all_collapsed {
+                format!("Trakt ⚠ {count} 项（含异常）")
+            } else {
+                format!("Trakt ⚠ 另有 {count} 项（含异常）")
+            }
+        } else if all_collapsed {
+            format!("Trakt ⚠ {count} items (with errors)")
+        } else {
+            format!("Trakt ⚠ {count} more items (with errors)")
+        }
+    } else if chinese {
+        if all_collapsed {
+            format!("Trakt ✓ {count} 项")
+        } else {
+            format!("Trakt ✓ 另有 {count} 项")
+        }
+    } else if all_collapsed {
+        format!("Trakt ✓ {count} items")
+    } else {
+        format!("Trakt ✓ {count} more items")
+    }
+}
+
+fn push_budgeted_lines(
+    out: &mut Vec<String>,
+    entries: &[ToastLineEntry],
+    budget: usize,
+    is_bgm: bool,
+    chinese: bool,
+) {
+    if budget == 0 || entries.is_empty() {
+        return;
+    }
+    if entries.len() <= budget {
+        for e in entries {
+            out.push(e.line.clone());
+        }
+        return;
+    }
+    if budget == 1 {
+        let summary = if is_bgm {
+            format_collapsed_bgm_summary(entries, true, chinese)
+        } else {
+            format_collapsed_trakt_summary(entries, true, chinese)
+        };
+        out.push(summary);
+        return;
+    }
+    let keep = budget - 1;
+    for e in entries.iter().take(keep) {
+        out.push(e.line.clone());
+    }
+    if let Some(rest) = entries.get(keep..) {
+        let summary = if is_bgm {
+            format_collapsed_bgm_summary(rest, false, chinese)
+        } else {
+            format_collapsed_trakt_summary(rest, false, chinese)
+        };
+        out.push(summary);
+    }
+}
+
 /// Format a concise plain-text desktop notification (title + body) for `batch`
 /// under `mode`, or return `None` when no desktop notification should be emitted.
 ///
@@ -556,7 +726,9 @@ fn outcome_visible_under_mode(
 /// - Body lists `BGM` lines first (always retaining subject title and current
 ///   episode number(s)), then `Trakt` (merging same-show multi-season success
 ///   into a single compact line), using `+E2–E5` / `+N集` for backfill with no
-///   parenthesized "补标" labels or inline semicolons.
+///   parenthesized "补标" labels or inline semicolons, and strictly caps total
+///   body lines at `MAX_TOAST_BODY_LINES` (4) while preserving high-priority
+///   BGM and Trakt results.
 #[must_use]
 pub fn format_notification(
     batch: &SyncBatchSummary,
@@ -642,8 +814,8 @@ pub fn format_notification(
         }
     };
 
-    let mut bgm_lines: Vec<String> = Vec::new();
-    let mut trakt_entries: Vec<(&SyncRecord, &SyncOutcome)> = Vec::new();
+    let mut bgm_entries: Vec<ToastLineEntry> = Vec::new();
+    let mut trakt_raw: Vec<(&SyncRecord, &SyncOutcome)> = Vec::new();
 
     for (rec, visible) in &active_records {
         for r in visible {
@@ -655,29 +827,37 @@ pub fn format_notification(
                         single_show,
                         chinese,
                     ) {
-                        bgm_lines.push(line);
+                        bgm_entries.push(ToastLineEntry {
+                            line,
+                            priority: r.outcome.display_priority(),
+                            is_failure: r.outcome.is_failure_like(),
+                            backfill_count: r.outcome.backfill_count(),
+                        });
                     }
                 }
                 SyncPlatform::Trakt => {
-                    trakt_entries.push((rec, &r.outcome));
+                    trakt_raw.push((rec, &r.outcome));
                 }
             }
         }
     }
 
-    let mut lines = bgm_lines;
+    bgm_entries.sort_by_key(|e| e.priority);
 
     let can_merge_trakt = single_show
-        && !trakt_entries.is_empty()
-        && trakt_entries.iter().all(|(rec, o)| {
+        && !trakt_raw.is_empty()
+        && trakt_raw.iter().all(|(rec, o)| {
             !rec.is_movie
                 && rec.season_label.is_some()
                 && matches!(o, SyncOutcome::Succeeded { .. })
         });
 
+    let mut trakt_entries: Vec<ToastLineEntry> = Vec::new();
     if can_merge_trakt {
         let mut parts: Vec<String> = Vec::new();
-        for (rec, outcome) in &trakt_entries {
+        let mut min_prio = 3u8;
+        for (rec, outcome) in &trakt_raw {
+            min_prio = min_prio.min(outcome.display_priority());
             if let SyncOutcome::Succeeded {
                 current_summary,
                 backfill_summary,
@@ -712,17 +892,56 @@ pub fn format_notification(
             }
         }
         if !parts.is_empty() {
-            lines.push(format!("Trakt ✓ {}", parts.join(" · ")));
+            trakt_entries.push(ToastLineEntry {
+                line: format!("Trakt ✓ {}", parts.join(" · ")),
+                priority: min_prio,
+                is_failure: false,
+                backfill_count: 0,
+            });
         }
     } else {
-        for (rec, outcome) in trakt_entries {
+        for (rec, outcome) in trakt_raw {
             if let Some(line) =
                 format_trakt_toast_line(rec, outcome, single_show, chinese)
             {
-                lines.push(line);
+                trakt_entries.push(ToastLineEntry {
+                    line,
+                    priority: outcome.display_priority(),
+                    is_failure: outcome.is_failure_like(),
+                    backfill_count: outcome.backfill_count(),
+                });
             }
         }
+        trakt_entries.sort_by_key(|e| e.priority);
     }
+
+    let b = bgm_entries.len();
+    let t = trakt_entries.len();
+    let (bgm_budget, trakt_budget) = if b + t <= MAX_TOAST_BODY_LINES {
+        (b, t)
+    } else if b == 0 {
+        (0, MAX_TOAST_BODY_LINES.min(t))
+    } else if t == 0 {
+        (MAX_TOAST_BODY_LINES.min(b), 0)
+    } else {
+        let tb = if b == 1 {
+            t.min(MAX_TOAST_BODY_LINES - 1)
+        } else {
+            t.min(2)
+        };
+        let bb = (MAX_TOAST_BODY_LINES - tb).min(b);
+        (bb, tb)
+    };
+
+    let mut lines: Vec<String> = Vec::with_capacity(MAX_TOAST_BODY_LINES);
+    push_budgeted_lines(&mut lines, &bgm_entries, bgm_budget, true, chinese);
+    push_budgeted_lines(
+        &mut lines,
+        &trakt_entries,
+        trakt_budget,
+        false,
+        chinese,
+    );
 
     if lines.is_empty() {
         None
@@ -757,25 +976,27 @@ fn format_bgm_toast_line(
             ..
         } => {
             let mut text = format!("BGM ✓ {target_title}");
-            let cur = format_display_current(current_summary, chinese);
-            if !cur.is_empty() {
-                text.push(' ');
-                text.push_str(&cur);
-            } else if backfill_count == &0 && !episodes_summary.is_empty() {
-                text.push(' ');
-                text.push_str(&format_display_current(
-                    episodes_summary,
+            if !rec.is_movie {
+                let cur = format_display_current(current_summary, chinese);
+                if !cur.is_empty() {
+                    text.push(' ');
+                    text.push_str(&cur);
+                } else if backfill_count == &0 && !episodes_summary.is_empty() {
+                    text.push(' ');
+                    text.push_str(&format_display_current(
+                        episodes_summary,
+                        chinese,
+                    ));
+                }
+                if let Some(bf) = format_toast_backfill(
+                    backfill_summary,
+                    *backfill_count,
+                    *backfill_single_segment,
                     chinese,
-                ));
-            }
-            if let Some(bf) = format_toast_backfill(
-                backfill_summary,
-                *backfill_count,
-                *backfill_single_segment,
-                chinese,
-            ) {
-                text.push(' ');
-                text.push_str(&bf);
+                ) {
+                    text.push(' ');
+                    text.push_str(&bf);
+                }
             }
             Some(text)
         }
@@ -785,7 +1006,9 @@ fn format_bgm_toast_line(
             episodes_summary,
             ..
         } => {
-            let cur = if !current_summary.is_empty() {
+            let cur = if rec.is_movie {
+                String::new()
+            } else if !current_summary.is_empty() {
                 format_display_current(current_summary, chinese)
             } else {
                 format_display_current(episodes_summary, chinese)
@@ -807,25 +1030,27 @@ fn format_bgm_toast_line(
             ..
         } => {
             let mut text = format!("BGM ⚠ {target_title}");
-            let cur = format_display_current(current_summary, chinese);
-            if !cur.is_empty() {
-                text.push(' ');
-                text.push_str(&cur);
-            } else if backfill_count == &0 && !episodes_summary.is_empty() {
-                text.push(' ');
-                text.push_str(&format_display_current(
-                    episodes_summary,
+            if !rec.is_movie {
+                let cur = format_display_current(current_summary, chinese);
+                if !cur.is_empty() {
+                    text.push(' ');
+                    text.push_str(&cur);
+                } else if backfill_count == &0 && !episodes_summary.is_empty() {
+                    text.push(' ');
+                    text.push_str(&format_display_current(
+                        episodes_summary,
+                        chinese,
+                    ));
+                }
+                if let Some(bf) = format_toast_backfill(
+                    backfill_summary,
+                    *backfill_count,
+                    *backfill_single_segment,
                     chinese,
-                ));
-            }
-            if let Some(bf) = format_toast_backfill(
-                backfill_summary,
-                *backfill_count,
-                *backfill_single_segment,
-                chinese,
-            ) {
-                text.push(' ');
-                text.push_str(&bf);
+                ) {
+                    text.push(' ');
+                    text.push_str(&bf);
+                }
             }
             text.push('：');
             text.push_str(reason);
@@ -985,21 +1210,6 @@ fn format_trakt_toast_line(
             }
         }
     }
-}
-
-/// Format only the desktop notification body in Chinese (convenience helper).
-#[must_use]
-pub fn format_notification_body(
-    batch: &SyncBatchSummary,
-    mode: SyncNotifyMode,
-) -> Option<String> {
-    format_notification(batch, mode, true).map(|n| n.body)
-}
-
-/// Whether `batch` should emit a desktop notification under `mode`.
-#[must_use]
-pub fn should_notify(batch: &SyncBatchSummary, mode: SyncNotifyMode) -> bool {
-    format_notification(batch, mode, true).is_some()
 }
 
 /// Extract clean base media title without season suffix.
@@ -1270,6 +1480,51 @@ mod tests {
             format_notification(&already_only, SyncNotifyMode::All, true),
             None
         );
+
+        // 4. Movie omits redundant trailing "电影" on the BGM line while keeping
+        //    title "片名 · 电影" and Trakt "Trakt ✓ 电影".
+        let movie_batch = SyncBatchSummary {
+            timestamp_ms: 1,
+            items: vec![SyncRecord {
+                id: 3,
+                timestamp_ms: 1,
+                title: "疯狂动物城2".to_owned(),
+                series_title: "疯狂动物城2".to_owned(),
+                season_label: None,
+                watched_summary: "电影".to_owned(),
+                backfill_count: 0,
+                is_movie: true,
+                results: vec![
+                    SyncPlatformResult {
+                        platform: SyncPlatform::Bangumi,
+                        outcome: mk_succeeded(
+                            "疯狂动物城2",
+                            &[],
+                            &[],
+                            true,
+                            Some("https://bgm.tv/subject/1"),
+                        ),
+                    },
+                    SyncPlatformResult {
+                        platform: SyncPlatform::Trakt,
+                        outcome: mk_succeeded(
+                            "疯狂动物城2",
+                            &[],
+                            &[],
+                            true,
+                            Some("https://app.trakt.tv/movies/1"),
+                        ),
+                    },
+                ],
+            }],
+        };
+        assert_eq!(
+            format_notification(&movie_batch, SyncNotifyMode::All, true),
+            Some(FormattedNotification {
+                title: "疯狂动物城2 · 电影".to_owned(),
+                body: "BGM ✓ 疯狂动物城2\nTrakt ✓ 电影".to_owned(),
+            })
+        );
     }
 
     #[test]
@@ -1404,6 +1659,8 @@ mod tests {
             target_title: "药屋少女的呢喃 S1".to_owned(),
             reason: "请求超时".to_owned(),
             url: None,
+            open_mapping: false,
+            mapping_hint: None,
         };
 
         let mixed = sample_batch(ok.clone(), fail.clone());
@@ -1434,7 +1691,9 @@ mod tests {
             format_notification(&all_ok, SyncNotifyMode::FailureOnly, true),
             None
         );
-        assert!(should_notify(&all_ok, SyncNotifyMode::All));
+        assert!(
+            format_notification(&all_ok, SyncNotifyMode::All, true).is_some()
+        );
 
         let noop_only = sample_batch(SyncOutcome::NoOp, SyncOutcome::NoOp);
         assert_eq!(
@@ -1442,5 +1701,258 @@ mod tests {
             None
         );
         assert!(noop_only.is_empty());
+    }
+
+    #[test]
+    fn notification_4_line_budget_keeps_current_bgm_and_trakt_over_large_backfill()
+     {
+        let mut results = Vec::new();
+        for i in 1..=7 {
+            let eps: Vec<i64> = (1..=25).collect();
+            results.push(SyncPlatformResult {
+                platform: SyncPlatform::Bangumi,
+                outcome: mk_succeeded(
+                    &format!("凡人修仙传 第{i}部"),
+                    &[],
+                    &eps,
+                    false,
+                    Some(&format!("https://bgm.tv/subject/{i}")),
+                ),
+            });
+        }
+        results.push(SyncPlatformResult {
+            platform: SyncPlatform::Bangumi,
+            outcome: mk_succeeded(
+                "凡人修仙传 第五季",
+                &[204, 205],
+                &[],
+                false,
+                Some("https://bgm.tv/subject/999"),
+            ),
+        });
+        results.push(SyncPlatformResult {
+            platform: SyncPlatform::Trakt,
+            outcome: mk_succeeded(
+                "凡人修仙传 S1",
+                &[204, 205],
+                &(1..=175).collect::<Vec<_>>(),
+                false,
+                Some("https://trakt.tv/shows/fanren"),
+            ),
+        });
+        let batch = SyncBatchSummary {
+            timestamp_ms: 0,
+            items: vec![SyncRecord {
+                id: 1,
+                timestamp_ms: 0,
+                title: "凡人修仙传 S1".to_owned(),
+                series_title: "凡人修仙传".to_owned(),
+                season_label: Some("S1".to_owned()),
+                watched_summary: "E204–E205".to_owned(),
+                backfill_count: 175,
+                is_movie: false,
+                results,
+            }],
+        };
+
+        let zh = format_notification(&batch, SyncNotifyMode::All, true);
+        assert_eq!(
+            zh.as_ref().map(|n| n.body.as_str()),
+            Some(concat!(
+                "BGM ✓ 凡人修仙传 第五季 E204–E205\n",
+                "BGM ✓ 凡人修仙传 第1部 +E1–E25\n",
+                "BGM ✓ 另有 6 个条目 +150集\n",
+                "Trakt ✓ S1 E204–E205 +E1–E175"
+            ))
+        );
+
+        let en = format_notification(&batch, SyncNotifyMode::All, false);
+        assert_eq!(
+            en.as_ref().map(|n| n.body.as_str()),
+            Some(concat!(
+                "BGM ✓ 凡人修仙传 第五季 E204–E205\n",
+                "BGM ✓ 凡人修仙传 第1部 +E1–E25\n",
+                "BGM ✓ 6 more subjects +150 eps\n",
+                "Trakt ✓ S1 E204–E205 +E1–E175"
+            ))
+        );
+    }
+
+    #[test]
+    fn notification_4_line_budget_handles_bgm_only_errors_and_multi_trakt() {
+        let results = vec![
+            SyncPlatformResult {
+                platform: SyncPlatform::Bangumi,
+                outcome: mk_succeeded("剧A S1", &[], &[1, 2], false, None),
+            },
+            SyncPlatformResult {
+                platform: SyncPlatform::Bangumi,
+                outcome: SyncOutcome::Failed {
+                    target_title: "剧A S2".to_owned(),
+                    reason: "网络异常".to_owned(),
+                    url: None,
+                    open_mapping: false,
+                    mapping_hint: None,
+                },
+            },
+            SyncPlatformResult {
+                platform: SyncPlatform::Bangumi,
+                outcome: mk_succeeded("剧A S3", &[3], &[], false, None),
+            },
+            SyncPlatformResult {
+                platform: SyncPlatform::Bangumi,
+                outcome: SyncOutcome::Failed {
+                    target_title: "剧A S4".to_owned(),
+                    reason: "请求超时".to_owned(),
+                    url: None,
+                    open_mapping: false,
+                    mapping_hint: None,
+                },
+            },
+            SyncPlatformResult {
+                platform: SyncPlatform::Bangumi,
+                outcome: SyncOutcome::Failed {
+                    target_title: "剧A S5".to_owned(),
+                    reason: "请求超时".to_owned(),
+                    url: None,
+                    open_mapping: false,
+                    mapping_hint: None,
+                },
+            },
+            SyncPlatformResult {
+                platform: SyncPlatform::Bangumi,
+                outcome: SyncOutcome::Failed {
+                    target_title: "剧A S6".to_owned(),
+                    reason: "认证失败".to_owned(),
+                    url: None,
+                    open_mapping: false,
+                    mapping_hint: None,
+                },
+            },
+        ];
+        let bgm_err_batch = SyncBatchSummary {
+            timestamp_ms: 0,
+            items: vec![SyncRecord {
+                id: 1,
+                timestamp_ms: 0,
+                title: "剧A".to_owned(),
+                series_title: "剧A".to_owned(),
+                season_label: None,
+                watched_summary: "E3".to_owned(),
+                backfill_count: 2,
+                is_movie: false,
+                results,
+            }],
+        };
+        let n = format_notification(&bgm_err_batch, SyncNotifyMode::All, true);
+        let lines: Vec<&str> = n
+            .as_ref()
+            .map(|f| f.body.lines().collect())
+            .unwrap_or_default();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(
+            lines.get(3).copied(),
+            Some("BGM ⚠ 另有 3 个条目（含异常）")
+        );
+
+        let multi_items: Vec<SyncRecord> = (1..=5)
+            .map(|i| {
+                let mut res = vec![SyncPlatformResult {
+                    platform: SyncPlatform::Trakt,
+                    outcome: mk_succeeded(
+                        &format!("剧{i} S1"),
+                        &[i],
+                        &[],
+                        false,
+                        None,
+                    ),
+                }];
+                if i <= 2 {
+                    res.push(SyncPlatformResult {
+                        platform: SyncPlatform::Bangumi,
+                        outcome: mk_succeeded(
+                            &format!("剧{i}"),
+                            &[i],
+                            &[],
+                            false,
+                            None,
+                        ),
+                    });
+                }
+                SyncRecord {
+                    id: u64::try_from(i).unwrap_or(0),
+                    timestamp_ms: 0,
+                    title: format!("剧{i} S1"),
+                    series_title: format!("剧{i}"),
+                    season_label: Some("S1".to_owned()),
+                    watched_summary: format!("E{i}"),
+                    backfill_count: 0,
+                    is_movie: false,
+                    results: res,
+                }
+            })
+            .collect();
+        let multi_batch = SyncBatchSummary {
+            timestamp_ms: 0,
+            items: multi_items,
+        };
+        let m = format_notification(&multi_batch, SyncNotifyMode::All, true);
+        let m_lines: Vec<&str> = m
+            .as_ref()
+            .map(|f| f.body.lines().collect())
+            .unwrap_or_default();
+        assert_eq!(m_lines.len(), 4);
+        assert_eq!(m_lines.get(3).copied(), Some("Trakt ✓ 另有 4 项"));
+
+        // Cross-record priority: backfill-only record 1 vs current-watched record 2 (5 BGM total).
+        let cross_batch = SyncBatchSummary {
+            timestamp_ms: 0,
+            items: vec![
+                SyncRecord {
+                    id: 1,
+                    timestamp_ms: 0,
+                    title: "旧剧 S1".to_owned(),
+                    series_title: "旧剧".to_owned(),
+                    season_label: Some("S1".to_owned()),
+                    watched_summary: String::new(),
+                    backfill_count: 40,
+                    is_movie: false,
+                    results: (1..=4)
+                        .map(|i| SyncPlatformResult {
+                            platform: SyncPlatform::Bangumi,
+                            outcome: mk_succeeded(
+                                &format!("旧剧 第{i}部"),
+                                &[],
+                                &(1..=10).collect::<Vec<_>>(),
+                                false,
+                                None,
+                            ),
+                        })
+                        .collect(),
+                },
+                SyncRecord {
+                    id: 2,
+                    timestamp_ms: 0,
+                    title: "新剧 S1".to_owned(),
+                    series_title: "新剧".to_owned(),
+                    season_label: Some("S1".to_owned()),
+                    watched_summary: "E12".to_owned(),
+                    backfill_count: 0,
+                    is_movie: false,
+                    results: vec![SyncPlatformResult {
+                        platform: SyncPlatform::Bangumi,
+                        outcome: mk_succeeded("新剧", &[12], &[], false, None),
+                    }],
+                },
+            ],
+        };
+        let cross =
+            format_notification(&cross_batch, SyncNotifyMode::All, true);
+        let cross_lines: Vec<&str> = cross
+            .as_ref()
+            .map(|f| f.body.lines().collect())
+            .unwrap_or_default();
+        assert_eq!(cross_lines.len(), 4);
+        assert_eq!(cross_lines.first().copied(), Some("BGM ✓ 新剧 E12"));
     }
 }
