@@ -199,7 +199,11 @@ impl LegacySubjectLarge {
             })
             .collect();
         let total = data.len() as u64;
-        BangumiEpisodeList { total, data }
+        BangumiEpisodeList {
+            total,
+            data,
+            from_legacy: true,
+        }
     }
 }
 
@@ -296,6 +300,11 @@ pub struct BangumiEpisode {
 pub struct BangumiEpisodeList {
     pub total: u64,
     pub data: Vec<BangumiEpisode>,
+    /// True when served from the legacy `GET /subject/{id}?responseGroup=large`
+    /// fallback, which truncates long-running series (~1000 main episodes) and
+    /// may omit unaired main episodes.
+    #[serde(skip)]
+    pub(crate) from_legacy: bool,
 }
 
 /// A related-subject entry (sequel, prequel, etc.).
@@ -1208,6 +1217,14 @@ impl BangumiApi {
         subject_id: u64,
     ) -> Result<()> {
         let ep_list = self.get_episodes(subject_id).await?;
+        if ep_list.from_legacy {
+            debug!(
+                subject_id,
+                "bangumi: Stage7 — legacy episode list fallback may be \
+                 incomplete, skip"
+            );
+            return Ok(());
+        }
         let total_main = ep_list.data.len();
         if total_main == 0 {
             debug!(subject_id, "bangumi: Stage7 — no main episodes, skip");
@@ -8510,6 +8527,7 @@ mod tests {
 
         // Second fallback (`get_episodes`) must hit shared legacy cache.
         let eps = api.get_episodes(486347).await.unwrap();
+        assert!(eps.from_legacy);
         assert_eq!(eps.total, 2);
         let main_ep = eps.data.first().unwrap();
         assert_eq!(main_ep.id, 1415053);
@@ -8525,6 +8543,141 @@ mod tests {
         assert_eq!(frac_ep.ep, 0.0);
         assert_eq!(frac_ep.date, None);
         assert!(is_special_or_recap(frac_ep));
+    }
+
+    #[tokio::test]
+    async fn maybe_mark_subject_watched_skips_on_legacy_fallback() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/episodes"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subject/975"))
+            .and(query_param("responseGroup", "large"))
+            .and(NoAuthHeader)
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "id": 975,
+                    "name": "ONE PIECE",
+                    "name_cn": "航海王",
+                    "air_date": "1999-10-20",
+                    "eps": [
+                        {
+                            "id": 1001, "type": 0, "sort": 1,
+                            "name": "ep1", "name_cn": "第1话",
+                            "airdate": "1999-10-20"
+                        }
+                    ]
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // Must exit before querying user eps or marking the subject Watched.
+        Mock::given(method("GET"))
+            .and(path("/users/-/collections/975/episodes"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/users/-/collections/975"))
+            .respond_with(ResponseTemplate::new(202))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        api.maybe_mark_subject_watched(975).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_episode_fallback_preserves_same_day_rank_and_tier2_guard() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/episodes"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subject/6001"))
+            .and(query_param("responseGroup", "large"))
+            .and(NoAuthHeader)
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "id": 6001,
+                    "name": "SameDay",
+                    "name_cn": "同日番",
+                    "air_date": "2025-01-10",
+                    "eps": [
+                        {
+                            "id": 2001, "type": 0, "sort": 25,
+                            "name": "ep25", "name_cn": "",
+                            "airdate": "2025-01-10"
+                        },
+                        {
+                            "id": 2002, "type": 0, "sort": 25.5,
+                            "name": "SP", "name_cn": "",
+                            "airdate": "2025-01-10"
+                        },
+                        {
+                            "id": 2003, "type": 0, "sort": 26,
+                            "name": "ep26", "name_cn": "",
+                            "airdate": "2025-01-10"
+                        }
+                    ]
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subject/6002"))
+            .and(query_param("responseGroup", "large"))
+            .and(NoAuthHeader)
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "id": 6002,
+                    "name": "DriftGuard",
+                    "name_cn": "防漂移",
+                    "air_date": "2025-02-01",
+                    "eps": [
+                        {
+                            "id": 3001, "type": 0, "sort": 1,
+                            "name": "ep1", "name_cn": "",
+                            "airdate": "2025-02-01"
+                        },
+                        {
+                            "id": 3002, "type": 0, "sort": 2,
+                            "name": "ep2", "name_cn": "",
+                            "airdate": "2025-02-08"
+                        }
+                    ]
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+
+        // same_day_rank=Some(1) must skip the fractional special (25.5) and
+        // select the second regular episode (id=2003, sort=26).
+        let same_day = api.get_episodes(6001).await.unwrap();
+        let picked_rank =
+            pick_episode(&same_day.data, 2, Some("2025-01-10"), 2, Some(1))
+                .unwrap();
+        assert_eq!(picked_rank.id, 2003);
+
+        // Tier 2 drift guard must keep exact sort=1 (id=3001) when the shifted
+        // air date hits sort=2 (id=3002) within the 7-day weekly tolerance.
+        let drift = api.get_episodes(6002).await.unwrap();
+        let picked_drift =
+            pick_episode(&drift.data, 1, Some("2025-02-08"), 2, None).unwrap();
+        assert_eq!(picked_drift.id, 3001);
     }
 
     #[tokio::test]
