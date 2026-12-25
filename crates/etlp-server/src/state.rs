@@ -147,6 +147,11 @@ pub struct AppState {
     /// Bangumi mapping/matching settings change; transient errors are never
     /// inserted here.
     bangumi_unmatched: RwLock<HashMap<String, Instant>>,
+    /// Shared read-only Bangumi API cache (10-minute TTL, public endpoints
+    /// only) cloned into each per-settlement `BangumiApi` so consecutive
+    /// episode syncs reuse cached `subject:{id}` titles and `episodes:{id}`
+    /// lists instead of discarding the cache after every playback.
+    pub bgm_read_cache: etlp_sync::BgmReadCache,
     /// Optional host channel receiving aggregated Bangumi / Trakt sync batch
     /// outcomes. `None` in headless CLI mode.
     pub sync_notify_tx: RwLock<Option<crate::sync_notify::SyncNotifySender>>,
@@ -179,6 +184,7 @@ impl AppState {
             active_sessions: std::sync::Mutex::new(initial_sessions),
             alt_media_sources_support: RwLock::new(HashMap::new()),
             bangumi_unmatched: RwLock::new(HashMap::new()),
+            bgm_read_cache: etlp_sync::new_bgm_read_cache(),
             sync_notify_tx: RwLock::new(None),
         }
     }
@@ -559,5 +565,47 @@ mod tests {
             Some(true)
         );
         assert_eq!(state.alt_media_sources_supported("emby.c:8096"), None);
+    }
+
+    #[tokio::test]
+    async fn bgm_read_cache_shares_entries_across_api_instances()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (state, _dir) = test_state();
+        let proxy = etlp_sync::SyncProxy::default();
+        let api1 = etlp_sync::BangumiApi::new(
+            "u",
+            "t",
+            false,
+            etlp_sync::BangumiApi::DEFAULT_BASE_URL,
+            state.bgm_read_cache.clone(),
+            proxy.clone(),
+        )?;
+        let api2 = etlp_sync::BangumiApi::new(
+            "u",
+            "t",
+            false,
+            etlp_sync::BangumiApi::DEFAULT_BASE_URL,
+            state.bgm_read_cache.clone(),
+            proxy,
+        )?;
+
+        assert_eq!(api1.cached_subject_title(420628).await, None);
+        state
+            .bgm_read_cache
+            .insert(
+                std::sync::Arc::from("subject:420628"),
+                serde_json::json!({
+                    "id": 420628,
+                    "name": "Kusuriya no Hitorigoto",
+                    "name_cn": "药屋少女的呢喃",
+                }),
+            )
+            .await;
+
+        assert_eq!(
+            api2.cached_subject_title(420628).await.as_deref(),
+            Some("药屋少女的呢喃")
+        );
+        Ok(())
     }
 }

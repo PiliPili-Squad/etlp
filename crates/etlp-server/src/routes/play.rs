@@ -3869,7 +3869,7 @@ async fn sync_bangumi(
 ) {
     use etlp_sync::{
         BangumiApi, MovieSyncOutcome, SubjectCache, SyncError,
-        new_bgm_read_cache, sync_movie_subject_outcome,
+        sync_movie_subject_outcome,
     };
 
     if entries.is_empty() {
@@ -3951,7 +3951,7 @@ async fn sync_bangumi(
         &access_token,
         private,
         BangumiApi::DEFAULT_BASE_URL,
-        new_bgm_read_cache(),
+        state.bgm_read_cache.clone(),
         sync_proxy.clone(),
     ) else {
         return;
