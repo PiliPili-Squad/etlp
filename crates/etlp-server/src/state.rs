@@ -147,14 +147,12 @@ pub struct AppState {
     /// Bangumi mapping/matching settings change; transient errors are never
     /// inserted here.
     bangumi_unmatched: RwLock<HashMap<String, Instant>>,
-    /// Shared read-only Bangumi API cache (10-minute TTL) cloned into each
-    /// per-settlement `BangumiApi` so consecutive episode syncs reuse cached
-    /// `subject:{id}` titles, `episodes:{id}` lists, relations, and search
-    /// results instead of discarding the cache after every playback. Holds no
-    /// `/users/` private collection data, but subject/episode/relation reads
-    /// carry auth headers so entries are invalidated when `bangumi.username`
-    /// or `bangumi.access_token` changes.
-    pub bgm_read_cache: etlp_sync::BgmReadCache,
+    /// Shared read-only Bangumi API cache (10-minute TTL) swapped atomically
+    /// when `bangumi.username` or `bangumi.access_token` changes so in-flight
+    /// requests from a previous account cannot backfill the new account's
+    /// cache. Holds no `/users/` private collection data, only subject,
+    /// episode, relation, and search responses.
+    bgm_read_cache: RwLock<etlp_sync::BgmReadCache>,
     /// Optional host channel receiving aggregated Bangumi / Trakt sync batch
     /// outcomes. `None` in headless CLI mode.
     pub sync_notify_tx: RwLock<Option<crate::sync_notify::SyncNotifySender>>,
@@ -187,7 +185,7 @@ impl AppState {
             active_sessions: std::sync::Mutex::new(initial_sessions),
             alt_media_sources_support: RwLock::new(HashMap::new()),
             bangumi_unmatched: RwLock::new(HashMap::new()),
-            bgm_read_cache: etlp_sync::new_bgm_read_cache(),
+            bgm_read_cache: RwLock::new(etlp_sync::new_bgm_read_cache()),
             sync_notify_tx: RwLock::new(None),
         }
     }
@@ -337,10 +335,35 @@ impl AppState {
         }
     }
 
-    /// Invalidate all entries in the shared Bangumi API read cache (e.g.
-    /// after switching `bangumi.username` or `bangumi.access_token`).
+    /// Return a cloned handle to the current shared Bangumi API read cache.
+    #[must_use]
+    pub fn bgm_read_cache(&self) -> etlp_sync::BgmReadCache {
+        self.bgm_read_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replace the shared Bangumi API read cache with a fresh instance and
+    /// return the previous handle so callers holding a `config` write lock
+    /// can call `invalidate_all()` after releasing that lock.
+    ///
+    /// Lock order: acquire `config` before `bgm_read_cache` so auth updates
+    /// pair credentials and cache handles atomically.
+    #[must_use]
+    pub fn replace_bgm_read_cache(&self) -> etlp_sync::BgmReadCache {
+        let fresh = etlp_sync::new_bgm_read_cache();
+        let mut guard = self
+            .bgm_read_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::replace(&mut *guard, fresh)
+    }
+
+    /// Replace the shared Bangumi API read cache with a fresh instance and
+    /// invalidate the previous handle immediately.
     pub fn clear_bgm_read_cache(&self) {
-        self.bgm_read_cache.invalidate_all();
+        self.replace_bgm_read_cache().invalidate_all();
     }
 
     /// Look up whether `netloc` is known to support `AlternateMediaSources`.
@@ -582,12 +605,13 @@ mod tests {
         let (state, _dir) = test_state();
         let (other_state, _other_dir) = test_state();
         let proxy = etlp_sync::SyncProxy::default();
+        let old_cache = state.bgm_read_cache();
         let api1 = etlp_sync::BangumiApi::new(
             "u",
             "t",
             false,
             etlp_sync::BangumiApi::DEFAULT_BASE_URL,
-            state.bgm_read_cache.clone(),
+            old_cache.clone(),
             proxy.clone(),
         )?;
         let api2 = etlp_sync::BangumiApi::new(
@@ -595,7 +619,7 @@ mod tests {
             "t",
             false,
             etlp_sync::BangumiApi::DEFAULT_BASE_URL,
-            state.bgm_read_cache.clone(),
+            state.bgm_read_cache(),
             proxy.clone(),
         )?;
         let other_api = etlp_sync::BangumiApi::new(
@@ -603,13 +627,12 @@ mod tests {
             "t",
             false,
             etlp_sync::BangumiApi::DEFAULT_BASE_URL,
-            other_state.bgm_read_cache.clone(),
-            proxy,
+            other_state.bgm_read_cache(),
+            proxy.clone(),
         )?;
 
         assert_eq!(api1.cached_subject_title(420628).await, None);
-        state
-            .bgm_read_cache
+        old_cache
             .insert(
                 std::sync::Arc::from("subject:420628"),
                 serde_json::json!({
@@ -631,9 +654,49 @@ mod tests {
         // Separate AppState instances must not share cache entries.
         assert_eq!(other_api.cached_subject_title(420628).await, None);
 
+        // Swapping replaces the handle with a fresh cache instance, avoiding
+        // both late backfills from old handles and moka same-tick edge cases.
         state.clear_bgm_read_cache();
-        assert_eq!(api1.cached_subject_title(420628).await, None);
-        assert_eq!(api2.cached_subject_title(420628).await, None);
+        let new_cache = state.bgm_read_cache();
+        let api_after = etlp_sync::BangumiApi::new(
+            "u2",
+            "t2",
+            false,
+            etlp_sync::BangumiApi::DEFAULT_BASE_URL,
+            new_cache.clone(),
+            proxy,
+        )?;
+        assert_eq!(api_after.cached_subject_title(420628).await, None);
+
+        // A late insert into the previous handle must not appear in the new one.
+        old_cache
+            .insert(
+                std::sync::Arc::from("subject:999999"),
+                serde_json::json!({
+                    "id": 999999,
+                    "name": "OldAccountOnly",
+                    "name_cn": "旧账号条目",
+                }),
+            )
+            .await;
+        assert_eq!(api_after.cached_subject_title(999999).await, None);
+
+        // New entries inserted into the swapped handle are isolated from old_cache.
+        new_cache
+            .insert(
+                std::sync::Arc::from("subject:888888"),
+                serde_json::json!({
+                    "id": 888888,
+                    "name": "NewAccountEntry",
+                    "name_cn": "新账号条目",
+                }),
+            )
+            .await;
+        assert_eq!(
+            api_after.cached_subject_title(888888).await.as_deref(),
+            Some("新账号条目")
+        );
+        assert_eq!(api1.cached_subject_title(888888).await, None);
         Ok(())
     }
 }

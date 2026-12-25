@@ -205,7 +205,8 @@ impl LegacySubjectLarge {
 
 /// Raw JSON cache for BGM read-only API responses.
 ///
-/// Keyed by an opaque string (`"search:{kw}:{from}"`, `"subject:{id}"`, …).
+/// Keyed by an opaque string (`"search:{kw}:{limit}:{from}:{to}"`,
+/// `"subject:{id}"`, …).
 /// Values are the raw JSON bytes already proven decodable. User-private
 /// endpoints (anything containing `/users/`) must never be cached here.
 pub type BgmReadCache = Arc<MokaCache<Arc<str>, serde_json::Value>>;
@@ -1563,7 +1564,12 @@ impl BangumiApi {
             let parsed: Vec<LegacySearchEntry> =
                 serde_json::from_value(list_val.clone())
                     .map_err(SyncError::Json)?;
-            self.cache.insert(cache_key, val).await;
+            // Skip caching valid empty lists, matching v0 `search_subjects_api`,
+            // so a transient empty response cannot poison consecutive episode
+            // syncs for the full 10-minute TTL.
+            if !parsed.is_empty() {
+                self.cache.insert(cache_key, val).await;
+            }
             parsed
         };
 
@@ -8393,6 +8399,51 @@ mod tests {
             api2.search_subjects_api(
                 "MalformedLegacy",
                 &["MalformedLegacy"],
+                50,
+                None,
+                None,
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_search_does_not_cache_empty_list() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/search/subject/EmptyLegacy"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "results": 0, "list": [] }),
+                ),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        assert!(matches!(
+            api.search_subjects_api(
+                "EmptyLegacy",
+                &["EmptyLegacy"],
+                50,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err(),
+            SyncError::Api { status: 503, .. }
+        ));
+        assert!(
+            api.search_subjects_api(
+                "EmptyLegacy",
+                &["EmptyLegacy"],
                 50,
                 None,
                 None,

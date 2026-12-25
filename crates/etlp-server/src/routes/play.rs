@@ -92,38 +92,42 @@ pub async fn plex_to_local_player(
 // ── Config reload ─────────────────────────────────────────────────────────────
 
 fn reload_config(state: &SharedState) {
-    let (bangumi_or_tmdb_changed, bangumi_auth_changed) =
-        match state.config.write() {
-            Ok(mut cfg) => {
-                let path = cfg.path().to_path_buf();
-                match etlp_config::Config::load_file(&path) {
-                    Ok(new_cfg) => {
-                        let changed = cfg.bangumi != new_cfg.bangumi
-                            || cfg.tmdb != new_cfg.tmdb;
-                        let auth_changed = cfg.bangumi.username
-                            != new_cfg.bangumi.username
-                            || cfg.bangumi.access_token
-                                != new_cfg.bangumi.access_token;
-                        *cfg = new_cfg;
-                        debug!("config reloaded from {}", path.display());
-                        (changed, auth_changed)
-                    }
-                    Err(e) => {
-                        warn!("config reload failed: {e}");
-                        (false, false)
-                    }
+    let (bangumi_or_tmdb_changed, old_bgm_cache) = match state.config.write() {
+        Ok(mut cfg) => {
+            let path = cfg.path().to_path_buf();
+            match etlp_config::Config::load_file(&path) {
+                Ok(new_cfg) => {
+                    let changed = cfg.bangumi != new_cfg.bangumi
+                        || cfg.tmdb != new_cfg.tmdb;
+                    let auth_changed = cfg.bangumi.username
+                        != new_cfg.bangumi.username
+                        || cfg.bangumi.access_token
+                            != new_cfg.bangumi.access_token;
+                    *cfg = new_cfg;
+                    let old_cache = if auth_changed {
+                        Some(state.replace_bgm_read_cache())
+                    } else {
+                        None
+                    };
+                    debug!("config reloaded from {}", path.display());
+                    (changed, old_cache)
+                }
+                Err(e) => {
+                    warn!("config reload failed: {e}");
+                    (false, None)
                 }
             }
-            Err(e) => {
-                warn!("config write lock poisoned: {e}");
-                (false, false)
-            }
-        };
+        }
+        Err(e) => {
+            warn!("config write lock poisoned: {e}");
+            (false, None)
+        }
+    };
     if bangumi_or_tmdb_changed {
         state.clear_bangumi_unmatched();
     }
-    if bangumi_auth_changed {
-        state.clear_bgm_read_cache();
+    if let Some(old) = old_bgm_cache {
+        old.invalidate_all();
     }
 }
 
@@ -3900,6 +3904,7 @@ async fn sync_bangumi(
         date_preference,
         tmdb_api_key,
         sync_proxy,
+        bgm_read_cache,
     ) = {
         let Ok(cfg) = state.config.read() else {
             return;
@@ -3931,6 +3936,9 @@ async fn sync_bangumi(
                 cfg.dev.proxy_https.clone(),
                 cfg.dev.proxy_enabled,
             ),
+            // Lock order: config -> bgm_read_cache so credentials and cache
+            // handle are always observed as a matching pair.
+            state.bgm_read_cache(),
         )
     };
     // User-pinned subject mappings take priority over auto-resolution.
@@ -3959,7 +3967,7 @@ async fn sync_bangumi(
         &access_token,
         private,
         BangumiApi::DEFAULT_BASE_URL,
-        state.bgm_read_cache.clone(),
+        bgm_read_cache,
         sync_proxy.clone(),
     ) else {
         return;

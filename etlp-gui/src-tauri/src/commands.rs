@@ -1011,7 +1011,7 @@ pub async fn update_config_field(
                             ));
                         }
                     };
-                    let (bangumi_or_tmdb_changed, bangumi_auth_changed) = {
+                    let (bangumi_or_tmdb_changed, old_bgm_cache) = {
                         let mut cfg = app_state
                             .config
                             .write()
@@ -1023,13 +1023,18 @@ pub async fn update_config_field(
                             || cfg.bangumi.access_token
                                 != new_config.bangumi.access_token;
                         *cfg = new_config;
-                        (changed, auth_changed)
+                        let old_cache = if auth_changed {
+                            Some(app_state.replace_bgm_read_cache())
+                        } else {
+                            None
+                        };
+                        (changed, old_cache)
                     };
                     if bangumi_or_tmdb_changed {
                         app_state.clear_bangumi_unmatched();
                     }
-                    if bangumi_auth_changed {
-                        app_state.clear_bgm_read_cache();
+                    if let Some(old) = old_bgm_cache {
+                        old.invalidate_all();
                     }
                 }
             }
@@ -1421,7 +1426,7 @@ async fn reload_config_locked(state: &GuiState) -> Result<(), String> {
     if let Some(app_state) = app_state {
         let new_speed_limit =
             new_config.gui.speed_limit_mb.saturating_mul(1024 * 1024);
-        let (bangumi_or_tmdb_changed, bangumi_auth_changed) = {
+        let (bangumi_or_tmdb_changed, old_bgm_cache) = {
             let mut cfg = app_state
                 .config
                 .write()
@@ -1432,7 +1437,12 @@ async fn reload_config_locked(state: &GuiState) -> Result<(), String> {
                 != new_config.bangumi.username
                 || cfg.bangumi.access_token != new_config.bangumi.access_token;
             *cfg = new_config;
-            (changed, auth_changed)
+            let old_cache = if auth_changed {
+                Some(app_state.replace_bgm_read_cache())
+            } else {
+                None
+            };
+            (changed, old_cache)
         };
         // Clear cached Bangumi Unmatched entries only when Bangumi/TMDB config
         // changed so unrelated reloads (e.g. proxy or speed limit) keep the
@@ -1440,8 +1450,8 @@ async fn reload_config_locked(state: &GuiState) -> Result<(), String> {
         if bangumi_or_tmdb_changed {
             app_state.clear_bangumi_unmatched();
         }
-        if bangumi_auth_changed {
-            app_state.clear_bgm_read_cache();
+        if let Some(old) = old_bgm_cache {
+            old.invalidate_all();
         }
         {
             let mut http = app_state
