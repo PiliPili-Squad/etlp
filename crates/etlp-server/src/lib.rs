@@ -18,6 +18,6 @@ pub use error::{Result, ServerError};
 pub use router::build_router;
 pub use state::{AppState, SharedState};
 pub use sync_notify::{
-    SyncBatchSummary, SyncNotifySender, SyncOutcome, SyncPlatform,
-    SyncPlatformResult, SyncRecord,
+    FormattedNotification, SyncBatchSummary, SyncNotifySender, SyncOutcome,
+    SyncPlatform, SyncPlatformResult, SyncRecord,
 };

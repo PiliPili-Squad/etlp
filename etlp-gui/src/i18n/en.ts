@@ -53,6 +53,14 @@ export const en: typeof zhCN = {
     ov_recent_sync: "Recent Sync",
     ov_recent_sync_clear: "Clear",
     ov_recent_sync_empty: "No recent sync activity",
+    ov_recent_sync_hint: "Click badge to open page",
+    ov_recent_sync_errors: "{count} error(s)",
+    ov_recent_sync_completed: "Watched sync",
+    ov_recent_sync_backfill: "History backfill",
+    ov_recent_sync_already: "Already watched",
+    ov_recent_sync_multi_bgm: "{count} Bangumi subjects",
+    ov_recent_sync_movie: "Movie",
+    ov_recent_sync_plus_eps: "+{count} eps",
 
     // Toasts
     toast_started: "Service started on port {port}",

@@ -1,5 +1,5 @@
-//! Structured sync-result events, episode range formatting, and notification
-//! filtering helpers shared between `etlp-server` and GUI hosts.
+//! Structured sync outcome reporting, range formatting, and desktop
+//! notification text formatting for Bangumi and Trakt.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -7,14 +7,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use etlp_config::SyncNotifyMode;
 use serde::{Deserialize, Serialize};
 
-/// Channel sender used by `etlp-server` to emit aggregated sync batch events
-/// to an optional host (e.g. `etlp-gui`). CLI mode leaves this unset (`None`).
+/// Channel sender used by `etlp-server` to emit aggregated sync batch
+/// summaries to an optional GUI host. `None` in headless CLI mode.
 pub type SyncNotifySender =
     tokio::sync::mpsc::UnboundedSender<SyncBatchSummary>;
 
 static NEXT_RECORD_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Next monotonic record ID within the current process.
+/// Allocate a monotonically increasing in-memory identifier for a [`SyncRecord`].
 #[must_use]
 pub fn next_record_id() -> u64 {
     NEXT_RECORD_ID.fetch_add(1, Ordering::Relaxed)
@@ -29,7 +29,7 @@ pub fn now_timestamp_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// External sync platform reported in a notification or Overview record.
+/// Supported external watch-history sync platforms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncPlatform {
@@ -38,11 +38,11 @@ pub enum SyncPlatform {
 }
 
 impl SyncPlatform {
-    /// Display name used in notifications.
+    /// Short display label used in notifications and Overview details.
     #[must_use]
     pub const fn display_name(self) -> &'static str {
         match self {
-            Self::Bangumi => "Bangumi",
+            Self::Bangumi => "BGM",
             Self::Trakt => "Trakt",
         }
     }
@@ -55,12 +55,36 @@ pub enum SyncOutcome {
     /// Actual progress was marked with no errors.
     Succeeded {
         target_title: String,
+        #[serde(default)]
+        current_summary: String,
+        #[serde(default)]
+        backfill_summary: String,
+        #[serde(default)]
+        backfill_count: usize,
+        #[serde(default)]
+        backfill_single_segment: bool,
+        episodes_summary: String,
+        url: Option<String>,
+    },
+    /// Completed episode(s) or movie were already marked watched on this platform.
+    AlreadyWatched {
+        target_title: String,
+        #[serde(default)]
+        current_summary: String,
         episodes_summary: String,
         url: Option<String>,
     },
     /// Some items succeeded while others failed or remained unmatched.
     Partial {
         target_title: String,
+        #[serde(default)]
+        current_summary: String,
+        #[serde(default)]
+        backfill_summary: String,
+        #[serde(default)]
+        backfill_count: usize,
+        #[serde(default)]
+        backfill_single_segment: bool,
         episodes_summary: String,
         url: Option<String>,
         reason: String,
@@ -71,7 +95,7 @@ pub enum SyncOutcome {
         reason: String,
         url: Option<String>,
     },
-    /// Intentional no-op (disabled, unconfigured, skipped, or already watched).
+    /// Intentional no-op (disabled, unconfigured, skipped).
     NoOp,
 }
 
@@ -82,11 +106,31 @@ impl SyncOutcome {
         matches!(self, Self::Partial { .. } | Self::Failed { .. })
     }
 
-    /// Whether this outcome is worth storing in Overview or considering for
-    /// notifications.
+    /// Whether this outcome represents newly marked progress or a failure
+    /// (i.e. eligible to trigger a desktop notification). `AlreadyWatched`
+    /// alone does not wake desktop notifications.
+    #[must_use]
+    pub const fn is_progress_or_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded { .. } | Self::Partial { .. } | Self::Failed { .. }
+        )
+    }
+
+    /// Whether this outcome is worth storing in Overview.
     #[must_use]
     pub const fn is_actionable(&self) -> bool {
         !matches!(self, Self::NoOp)
+    }
+
+    /// Backfilled episode count recorded on this platform outcome.
+    #[must_use]
+    pub const fn backfill_count(&self) -> usize {
+        match self {
+            Self::Succeeded { backfill_count, .. }
+            | Self::Partial { backfill_count, .. } => *backfill_count,
+            Self::AlreadyWatched { .. } | Self::Failed { .. } | Self::NoOp => 0,
+        }
     }
 }
 
@@ -97,12 +141,22 @@ pub struct SyncPlatformResult {
     pub outcome: SyncOutcome,
 }
 
-/// One media/subject entry shown in the Overview recent-sync list.
+/// One media/season entry shown in the Overview recent-sync list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncRecord {
     pub id: u64,
     pub timestamp_ms: u64,
     pub title: String,
+    #[serde(default)]
+    pub series_title: String,
+    #[serde(default)]
+    pub season_label: Option<String>,
+    #[serde(default)]
+    pub watched_summary: String,
+    #[serde(default)]
+    pub backfill_count: usize,
+    #[serde(default)]
+    pub is_movie: bool,
     pub results: Vec<SyncPlatformResult>,
 }
 
@@ -118,11 +172,29 @@ impl SyncRecord {
     pub fn is_actionable(&self) -> bool {
         self.results.iter().any(|r| r.outcome.is_actionable())
     }
+
+    /// Whether this record contains at least one newly marked or failed result.
+    #[must_use]
+    pub fn has_progress_or_failure(&self) -> bool {
+        self.results
+            .iter()
+            .any(|r| r.outcome.is_progress_or_failure())
+    }
+
+    /// Base show/movie title without trailing season label.
+    #[must_use]
+    pub fn base_title(&self) -> &str {
+        if !self.series_title.trim().is_empty() {
+            self.series_title.trim()
+        } else {
+            self.title.trim()
+        }
+    }
 }
 
 /// Aggregated results from a single playback settlement batch (regular stop or
 /// orphan session recovery). May contain multiple [`SyncRecord`] items when a
-/// session spans multiple shows, seasons, or Bangumi split-arc subjects.
+/// session spans multiple shows or seasons.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncBatchSummary {
     pub timestamp_ms: u64,
@@ -151,6 +223,30 @@ impl SyncBatchSummary {
     pub fn is_empty(&self) -> bool {
         !self.items.iter().any(SyncRecord::is_actionable)
     }
+
+    /// Whether this batch has at least one newly marked progress or failure
+    /// result (batches with only `AlreadyWatched` / `NoOp` return `false`).
+    #[must_use]
+    pub fn has_progress_or_failure(&self) -> bool {
+        self.items.iter().any(SyncRecord::has_progress_or_failure)
+    }
+}
+
+/// Rendered plain-text desktop notification (title + body).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormattedNotification {
+    pub title: String,
+    pub body: String,
+}
+
+/// Structured breakdown of newly watched vs. backfilled episodes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EpisodeSummaryParts {
+    pub current_summary: String,
+    pub backfill_summary: String,
+    pub backfill_count: usize,
+    pub backfill_single_segment: bool,
+    pub combined_summary: String,
 }
 
 /// Build the Bangumi web page URL for a subject ID.
@@ -159,31 +255,24 @@ pub fn bangumi_subject_url(subject_id: u64) -> String {
     format!("https://bgm.tv/subject/{subject_id}")
 }
 
-/// Build a Trakt web search URL, falling back `tmdb` → `tvdb` → `imdb`.
+/// Build a direct Trakt web page URL using canonical `slug` (preferred) or
+/// numeric `trakt` ID: `https://app.trakt.tv/{shows|movies}/{slug_or_id}`.
+///
+/// Returns `None` when neither canonical identifier is available — legacy
+/// `/search/{provider}/{id}` web URLs 404 on `app.trakt.tv`.
 #[must_use]
-pub fn trakt_search_url(
+pub fn trakt_direct_url(
     ids: &etlp_sync::TraktIds,
     is_movie: bool,
 ) -> Option<String> {
-    let media_type = if is_movie { "movie" } else { "show" };
-    if let Some(tmdb) = ids.tmdb {
-        return Some(format!(
-            "https://trakt.tv/search/tmdb/{tmdb}?id_type={media_type}"
-        ));
-    }
-    if let Some(tvdb) = ids.tvdb {
-        return Some(format!(
-            "https://trakt.tv/search/tvdb/{tvdb}?id_type={media_type}"
-        ));
-    }
-    if let Some(imdb) = ids.imdb.as_deref()
-        && !imdb.is_empty()
+    let section = if is_movie { "movies" } else { "shows" };
+    if let Some(slug) =
+        ids.slug.as_deref().map(str::trim).filter(|s| !s.is_empty())
     {
-        return Some(format!(
-            "https://trakt.tv/search/imdb/{imdb}?id_type={media_type}"
-        ));
+        return Some(format!("https://app.trakt.tv/{section}/{slug}"));
     }
-    None
+    ids.trakt
+        .map(|id| format!("https://app.trakt.tv/{section}/{id}"))
 }
 
 /// Classify a [`etlp_sync::SyncError`] into a concise user-facing reason.
@@ -299,33 +388,34 @@ pub fn format_episode_ranges(indices: &[i64]) -> String {
     segments.join(", ")
 }
 
-/// Format the backfill segment list, truncating only when there are more than
-/// 3 segments AND the truncated form is strictly shorter.
-fn format_backfill_part(backfilled: &[i64]) -> String {
+/// Format the backfill segment list for Overview details, truncating only when
+/// there are more than 3 segments AND the truncated form is strictly shorter.
+fn format_backfill_part(backfilled: &[i64]) -> (String, usize, bool) {
     let (segments, total) = episode_range_segments(backfilled);
     if segments.is_empty() {
-        return String::new();
+        return (String::new(), 0, false);
     }
+    let single_segment = segments.len() == 1;
     let full = segments.join(", ");
     if segments.len() > 3
         && let Some(first_seg) = segments.first()
     {
         let short = format!("{first_seg} 等 {total} 集");
         if short.chars().count() < full.chars().count() {
-            return short;
+            return (short, total, false);
         }
     }
-    full
+    (full, total, single_segment)
 }
 
-/// Format newly watched and backfilled episodes separately using range
-/// compression (e.g. `E5–E6 (补标 E2, E4)`).
+/// Build structured current/backfill episode summaries using `+` notation
+/// without parenthesized "补标" labels.
 #[must_use]
-pub fn format_episode_summary(
+pub fn build_episode_summary_parts(
     current: &[i64],
     backfilled: &[i64],
     is_movie: bool,
-) -> String {
+) -> EpisodeSummaryParts {
     let mut cur_nums: Vec<i64> =
         current.iter().copied().filter(|&n| n > 0).collect();
     cur_nums.sort_unstable();
@@ -338,16 +428,106 @@ pub fn format_episode_summary(
         .filter(|&n| n > 0 && cur_nums.binary_search(&n).is_err())
         .collect();
 
-    let cur_str = format_episode_ranges(&cur_nums);
-    let bf_str = format_backfill_part(&bf_filtered);
+    let mut current_summary = format_episode_ranges(&cur_nums);
+    let (backfill_summary, backfill_count, backfill_single_segment) =
+        format_backfill_part(&bf_filtered);
 
-    match (cur_str.is_empty(), bf_str.is_empty()) {
-        (false, false) => format!("{cur_str} (补标 {bf_str})"),
-        (false, true) => cur_str,
-        (true, false) => format!("补标 {bf_str}"),
-        (true, true) => {
-            if is_movie {
+    if current_summary.is_empty() && backfill_summary.is_empty() && is_movie {
+        current_summary = "电影".to_owned();
+    }
+
+    let combined_summary =
+        match (current_summary.is_empty(), backfill_summary.is_empty()) {
+            (false, false) => format!("{current_summary} +{backfill_summary}"),
+            (false, true) => current_summary.clone(),
+            (true, false) => format!("+{backfill_summary}"),
+            (true, true) => String::new(),
+        };
+
+    EpisodeSummaryParts {
+        current_summary,
+        backfill_summary,
+        backfill_count,
+        backfill_single_segment,
+        combined_summary,
+    }
+}
+
+/// Format newly watched and backfilled episodes separately using `+` notation
+/// (e.g. `E5–E6 +E2, E4`).
+#[must_use]
+pub fn format_episode_summary(
+    current: &[i64],
+    backfilled: &[i64],
+    is_movie: bool,
+) -> String {
+    build_episode_summary_parts(current, backfilled, is_movie).combined_summary
+}
+
+fn format_toast_backfill(
+    backfill_summary: &str,
+    backfill_count: usize,
+    backfill_single_segment: bool,
+    chinese: bool,
+) -> Option<String> {
+    if backfill_count == 0 && backfill_summary.is_empty() {
+        return None;
+    }
+    if backfill_single_segment && !backfill_summary.is_empty() {
+        return Some(format!("+{backfill_summary}"));
+    }
+    if backfill_count > 0 {
+        return Some(if chinese {
+            format!("+{backfill_count}集")
+        } else {
+            format!("+{backfill_count} eps")
+        });
+    }
+    Some(format!("+{backfill_summary}"))
+}
+
+fn format_display_current(current_summary: &str, chinese: bool) -> String {
+    if !chinese && current_summary == "电影" {
+        "Movie".to_owned()
+    } else {
+        current_summary.to_owned()
+    }
+}
+
+fn record_progress_segment(rec: &SyncRecord, chinese: bool) -> String {
+    let watched = format_display_current(rec.watched_summary.trim(), chinese);
+    if rec.is_movie {
+        return if watched.is_empty() {
+            if chinese {
                 "电影".to_owned()
+            } else {
+                "Movie".to_owned()
+            }
+        } else {
+            watched
+        };
+    }
+    match (rec.season_label.as_deref(), watched.is_empty()) {
+        (Some(season), false) => format!("{season} {watched}"),
+        (Some(season), true) => {
+            if rec.backfill_count > 0 && !rec.has_failure() {
+                if chinese {
+                    format!("{season}（历史回填）")
+                } else {
+                    format!("{season} (Backfill)")
+                }
+            } else {
+                season.to_owned()
+            }
+        }
+        (None, false) => watched,
+        (None, true) => {
+            if rec.backfill_count > 0 && !rec.has_failure() {
+                if chinese {
+                    "历史回填".to_owned()
+                } else {
+                    "Backfill".to_owned()
+                }
             } else {
                 String::new()
             }
@@ -355,74 +535,191 @@ pub fn format_episode_summary(
     }
 }
 
-/// Format a concise desktop notification body for `batch` under `mode`, or
-/// return `None` when no desktop notification should be emitted.
+fn outcome_visible_under_mode(
+    outcome: &SyncOutcome,
+    mode: SyncNotifyMode,
+) -> bool {
+    match mode {
+        SyncNotifyMode::Off => false,
+        SyncNotifyMode::FailureOnly => outcome.is_failure_like(),
+        SyncNotifyMode::All => outcome.is_actionable(),
+    }
+}
+
+/// Format a concise plain-text desktop notification (title + body) for `batch`
+/// under `mode`, or return `None` when no desktop notification should be emitted.
+///
+/// Layout rules:
+/// - Batches with only `NoOp` / `AlreadyWatched` outcomes stay silent (`None`).
+/// - Title highlights what was just watched (merging same-show multi-season
+///   progress as `Show · S1 E25 / S2 E1`; prefixing `同步异常 · ` on errors).
+/// - Body lists `BGM` lines first (always retaining subject title and current
+///   episode number(s)), then `Trakt` (merging same-show multi-season success
+///   into a single compact line), using `+E2–E5` / `+N集` for backfill with no
+///   parenthesized "补标" labels or inline semicolons.
 #[must_use]
-pub fn format_notification_body(
+pub fn format_notification(
     batch: &SyncBatchSummary,
     mode: SyncNotifyMode,
-) -> Option<String> {
-    if mode == SyncNotifyMode::Off {
+    chinese: bool,
+) -> Option<FormattedNotification> {
+    if mode == SyncNotifyMode::Off || !batch.has_progress_or_failure() {
         return None;
     }
 
-    let mut lines = Vec::new();
-    for item in &batch.items {
-        for result in &item.results {
-            let platform = result.platform.display_name();
-            match (&result.outcome, mode) {
-                (SyncOutcome::NoOp, _) => {}
-                (
-                    SyncOutcome::Succeeded {
-                        target_title,
-                        episodes_summary,
-                        ..
-                    },
-                    SyncNotifyMode::All,
-                ) => {
-                    if episodes_summary.is_empty() {
-                        lines.push(format!("{platform} ✓ {target_title}"));
-                    } else {
-                        lines.push(format!(
-                            "{platform} ✓ {target_title} {episodes_summary}"
-                        ));
+    let active_records: Vec<(&SyncRecord, Vec<&SyncPlatformResult>)> = batch
+        .items
+        .iter()
+        .filter_map(|rec| {
+            let visible: Vec<&SyncPlatformResult> = rec
+                .results
+                .iter()
+                .filter(|r| outcome_visible_under_mode(&r.outcome, mode))
+                .collect();
+            if visible.is_empty() {
+                None
+            } else {
+                Some((rec, visible))
+            }
+        })
+        .collect();
+
+    if active_records.is_empty() {
+        return None;
+    }
+
+    let is_error = active_records
+        .iter()
+        .any(|(_, res)| res.iter().any(|r| r.outcome.is_failure_like()));
+
+    let mut distinct_titles: Vec<&str> = Vec::new();
+    for (rec, _) in &active_records {
+        let base = rec.base_title();
+        if !base.is_empty() && !distinct_titles.contains(&base) {
+            distinct_titles.push(base);
+        }
+    }
+    let single_show = distinct_titles.len() == 1;
+
+    let title = if single_show {
+        let show = distinct_titles.first().copied().unwrap_or_default();
+        let mut progress_segments: Vec<String> = Vec::new();
+        for (rec, _) in &active_records {
+            let seg = record_progress_segment(rec, chinese);
+            if !seg.is_empty() && !progress_segments.contains(&seg) {
+                progress_segments.push(seg);
+            }
+        }
+        let progress = progress_segments.join(" / ");
+        if is_error {
+            let prefix = if chinese {
+                "同步异常"
+            } else {
+                "Sync Error"
+            };
+            if progress.is_empty() {
+                format!("{prefix} · {show}")
+            } else {
+                format!("{prefix} · {show} {progress}")
+            }
+        } else if progress.is_empty() {
+            show.to_owned()
+        } else {
+            format!("{show} · {progress}")
+        }
+    } else {
+        let count = active_records.len();
+        if is_error {
+            if chinese {
+                format!("同步异常 ({count} 项)")
+            } else {
+                format!("Sync Error ({count} items)")
+            }
+        } else if chinese {
+            format!("同步完成 ({count} 项)")
+        } else {
+            format!("Sync Complete ({count} items)")
+        }
+    };
+
+    let mut bgm_lines: Vec<String> = Vec::new();
+    let mut trakt_entries: Vec<(&SyncRecord, &SyncOutcome)> = Vec::new();
+
+    for (rec, visible) in &active_records {
+        for r in visible {
+            match r.platform {
+                SyncPlatform::Bangumi => {
+                    if let Some(line) = format_bgm_toast_line(
+                        rec,
+                        &r.outcome,
+                        single_show,
+                        chinese,
+                    ) {
+                        bgm_lines.push(line);
                     }
                 }
-                (
-                    SyncOutcome::Succeeded { .. },
-                    SyncNotifyMode::FailureOnly,
-                ) => {}
-                (
-                    SyncOutcome::Partial {
-                        target_title,
-                        episodes_summary,
-                        reason,
-                        ..
-                    },
-                    _,
-                ) => {
-                    if episodes_summary.is_empty() {
-                        lines.push(format!(
-                            "{platform} ⚠ {target_title}：{reason}"
-                        ));
-                    } else {
-                        lines.push(format!(
-                            "{platform} ⚠ {target_title} {episodes_summary}：{reason}"
-                        ));
+                SyncPlatform::Trakt => {
+                    trakt_entries.push((rec, &r.outcome));
+                }
+            }
+        }
+    }
+
+    let mut lines = bgm_lines;
+
+    let can_merge_trakt = single_show
+        && !trakt_entries.is_empty()
+        && trakt_entries.iter().all(|(rec, o)| {
+            !rec.is_movie
+                && rec.season_label.is_some()
+                && matches!(o, SyncOutcome::Succeeded { .. })
+        });
+
+    if can_merge_trakt {
+        let mut parts: Vec<String> = Vec::new();
+        for (rec, outcome) in &trakt_entries {
+            if let SyncOutcome::Succeeded {
+                current_summary,
+                backfill_summary,
+                backfill_count,
+                backfill_single_segment,
+                ..
+            } = outcome
+            {
+                let season = rec.season_label.as_deref().unwrap_or_default();
+                let mut seg = season.to_owned();
+                let cur = format_display_current(current_summary, chinese);
+                if !cur.is_empty() {
+                    if !seg.is_empty() {
+                        seg.push(' ');
                     }
+                    seg.push_str(&cur);
                 }
-                (
-                    SyncOutcome::Failed {
-                        target_title,
-                        reason,
-                        ..
-                    },
-                    _,
-                ) => {
-                    lines
-                        .push(format!("{platform} ✗ {target_title}：{reason}"));
+                if let Some(bf) = format_toast_backfill(
+                    backfill_summary,
+                    *backfill_count,
+                    *backfill_single_segment,
+                    chinese,
+                ) {
+                    if !seg.is_empty() {
+                        seg.push(' ');
+                    }
+                    seg.push_str(&bf);
                 }
-                (_, SyncNotifyMode::Off) => {}
+                if !seg.is_empty() {
+                    parts.push(seg);
+                }
+            }
+        }
+        if !parts.is_empty() {
+            lines.push(format!("Trakt ✓ {}", parts.join(" · ")));
+        }
+    } else {
+        for (rec, outcome) in trakt_entries {
+            if let Some(line) =
+                format_trakt_toast_line(rec, outcome, single_show, chinese)
+            {
+                lines.push(line);
             }
         }
     }
@@ -430,14 +727,301 @@ pub fn format_notification_body(
     if lines.is_empty() {
         None
     } else {
-        Some(lines.join("\n"))
+        Some(FormattedNotification {
+            title,
+            body: lines.join("\n"),
+        })
     }
+}
+
+fn format_bgm_toast_line(
+    rec: &SyncRecord,
+    outcome: &SyncOutcome,
+    single_show: bool,
+    chinese: bool,
+) -> Option<String> {
+    let already_label = if chinese {
+        "已看过"
+    } else {
+        "Already watched"
+    };
+    match outcome {
+        SyncOutcome::NoOp => None,
+        SyncOutcome::Succeeded {
+            target_title,
+            current_summary,
+            backfill_summary,
+            backfill_count,
+            backfill_single_segment,
+            episodes_summary,
+            ..
+        } => {
+            let mut text = format!("BGM ✓ {target_title}");
+            let cur = format_display_current(current_summary, chinese);
+            if !cur.is_empty() {
+                text.push(' ');
+                text.push_str(&cur);
+            } else if backfill_count == &0 && !episodes_summary.is_empty() {
+                text.push(' ');
+                text.push_str(&format_display_current(
+                    episodes_summary,
+                    chinese,
+                ));
+            }
+            if let Some(bf) = format_toast_backfill(
+                backfill_summary,
+                *backfill_count,
+                *backfill_single_segment,
+                chinese,
+            ) {
+                text.push(' ');
+                text.push_str(&bf);
+            }
+            Some(text)
+        }
+        SyncOutcome::AlreadyWatched {
+            target_title,
+            current_summary,
+            episodes_summary,
+            ..
+        } => {
+            let cur = if !current_summary.is_empty() {
+                format_display_current(current_summary, chinese)
+            } else {
+                format_display_current(episodes_summary, chinese)
+            };
+            if cur.is_empty() {
+                Some(format!("BGM ✓ {target_title} · {already_label}"))
+            } else {
+                Some(format!("BGM ✓ {target_title} {cur} · {already_label}"))
+            }
+        }
+        SyncOutcome::Partial {
+            target_title,
+            current_summary,
+            backfill_summary,
+            backfill_count,
+            backfill_single_segment,
+            episodes_summary,
+            reason,
+            ..
+        } => {
+            let mut text = format!("BGM ⚠ {target_title}");
+            let cur = format_display_current(current_summary, chinese);
+            if !cur.is_empty() {
+                text.push(' ');
+                text.push_str(&cur);
+            } else if backfill_count == &0 && !episodes_summary.is_empty() {
+                text.push(' ');
+                text.push_str(&format_display_current(
+                    episodes_summary,
+                    chinese,
+                ));
+            }
+            if let Some(bf) = format_toast_backfill(
+                backfill_summary,
+                *backfill_count,
+                *backfill_single_segment,
+                chinese,
+            ) {
+                text.push(' ');
+                text.push_str(&bf);
+            }
+            text.push('：');
+            text.push_str(reason);
+            Some(text)
+        }
+        SyncOutcome::Failed {
+            target_title,
+            reason,
+            ..
+        } => {
+            let show_target = !single_show
+                || (!target_title.is_empty()
+                    && target_title.as_str() != rec.title.as_str()
+                    && target_title.as_str() != rec.base_title());
+            if show_target {
+                Some(format!("BGM ✗ {target_title}：{reason}"))
+            } else {
+                Some(format!("BGM ✗ {reason}"))
+            }
+        }
+    }
+}
+
+fn format_trakt_toast_line(
+    rec: &SyncRecord,
+    outcome: &SyncOutcome,
+    single_show: bool,
+    chinese: bool,
+) -> Option<String> {
+    let scope_prefix = |target_title: &str| -> String {
+        if !single_show {
+            return target_title.to_owned();
+        }
+        if rec.is_movie {
+            String::new()
+        } else if let Some(season) = rec.season_label.as_deref() {
+            season.to_owned()
+        } else {
+            String::new()
+        }
+    };
+
+    match outcome {
+        SyncOutcome::NoOp => None,
+        SyncOutcome::Succeeded {
+            target_title,
+            current_summary,
+            backfill_summary,
+            backfill_count,
+            backfill_single_segment,
+            episodes_summary,
+            ..
+        } => {
+            let mut parts: Vec<String> = Vec::new();
+            let prefix = scope_prefix(target_title);
+            if !prefix.is_empty() {
+                parts.push(prefix);
+            }
+            let cur = format_display_current(current_summary, chinese);
+            if !cur.is_empty() {
+                parts.push(cur);
+            } else if *backfill_count == 0 && !episodes_summary.is_empty() {
+                parts.push(format_display_current(episodes_summary, chinese));
+            }
+            if let Some(bf) = format_toast_backfill(
+                backfill_summary,
+                *backfill_count,
+                *backfill_single_segment,
+                chinese,
+            ) {
+                parts.push(bf);
+            }
+            if parts.is_empty() {
+                Some("Trakt ✓".to_owned())
+            } else {
+                Some(format!("Trakt ✓ {}", parts.join(" ")))
+            }
+        }
+        SyncOutcome::AlreadyWatched {
+            target_title,
+            current_summary,
+            episodes_summary,
+            ..
+        } => {
+            let already_label = if chinese {
+                "已看过"
+            } else {
+                "Already watched"
+            };
+            let prefix = scope_prefix(target_title);
+            let cur = if !current_summary.is_empty() {
+                format_display_current(current_summary, chinese)
+            } else {
+                format_display_current(episodes_summary, chinese)
+            };
+            let mut parts = Vec::new();
+            if !prefix.is_empty() {
+                parts.push(prefix);
+            }
+            if !cur.is_empty() {
+                parts.push(cur);
+            }
+            if parts.is_empty() {
+                Some(format!("Trakt ✓ {already_label}"))
+            } else {
+                Some(format!("Trakt ✓ {} · {already_label}", parts.join(" ")))
+            }
+        }
+        SyncOutcome::Partial {
+            target_title,
+            current_summary,
+            backfill_summary,
+            backfill_count,
+            backfill_single_segment,
+            episodes_summary,
+            reason,
+            ..
+        } => {
+            let mut parts = Vec::new();
+            let prefix = scope_prefix(target_title);
+            if !prefix.is_empty() {
+                parts.push(prefix);
+            }
+            let cur = format_display_current(current_summary, chinese);
+            if !cur.is_empty() {
+                parts.push(cur);
+            } else if *backfill_count == 0 && !episodes_summary.is_empty() {
+                parts.push(format_display_current(episodes_summary, chinese));
+            }
+            if let Some(bf) = format_toast_backfill(
+                backfill_summary,
+                *backfill_count,
+                *backfill_single_segment,
+                chinese,
+            ) {
+                parts.push(bf);
+            }
+            if parts.is_empty() {
+                Some(format!("Trakt ⚠ {reason}"))
+            } else {
+                Some(format!("Trakt ⚠ {}：{reason}", parts.join(" ")))
+            }
+        }
+        SyncOutcome::Failed {
+            target_title,
+            reason,
+            ..
+        } => {
+            if !single_show && !target_title.is_empty() {
+                Some(format!("Trakt ✗ {target_title}：{reason}"))
+            } else if let Some(season) =
+                rec.season_label.as_deref().filter(|_| !rec.is_movie)
+            {
+                Some(format!("Trakt ✗ {season}：{reason}"))
+            } else {
+                Some(format!("Trakt ✗ {reason}"))
+            }
+        }
+    }
+}
+
+/// Format only the desktop notification body in Chinese (convenience helper).
+#[must_use]
+pub fn format_notification_body(
+    batch: &SyncBatchSummary,
+    mode: SyncNotifyMode,
+) -> Option<String> {
+    format_notification(batch, mode, true).map(|n| n.body)
 }
 
 /// Whether `batch` should emit a desktop notification under `mode`.
 #[must_use]
 pub fn should_notify(batch: &SyncBatchSummary, mode: SyncNotifyMode) -> bool {
-    format_notification_body(batch, mode).is_some()
+    format_notification(batch, mode, true).is_some()
+}
+
+/// Extract clean base media title without season suffix.
+#[must_use]
+pub fn media_base_title(series_name: &str, media_title: &str) -> String {
+    if !series_name.trim().is_empty() {
+        series_name.trim().to_owned()
+    } else {
+        media_title.trim().to_owned()
+    }
+}
+
+/// Format an optional season number as `"S{n}"`.
+#[must_use]
+pub fn format_season_tag(
+    season_number: Option<i64>,
+    is_movie: bool,
+) -> Option<String> {
+    if is_movie {
+        return None;
+    }
+    season_number.filter(|&s| s >= 0).map(|s| format!("S{s}"))
 }
 
 /// Build a concise display title for a series/episode entry.
@@ -448,23 +1032,36 @@ pub fn media_entry_title(
     season_number: Option<i64>,
     is_movie: bool,
 ) -> String {
-    let base = if !series_name.trim().is_empty() {
-        series_name.trim()
+    let base = media_base_title(series_name, media_title);
+    if let Some(s) = format_season_tag(season_number, is_movie) {
+        format!("{base} {s}")
     } else {
-        media_title.trim()
-    };
-    if is_movie {
-        base.to_owned()
-    } else if let Some(s) = season_number.filter(|&s| s >= 0) {
-        format!("{base} S{s}")
-    } else {
-        base.to_owned()
+        base
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mk_succeeded(
+        target_title: &str,
+        current: &[i64],
+        backfill: &[i64],
+        is_movie: bool,
+        url: Option<&str>,
+    ) -> SyncOutcome {
+        let parts = build_episode_summary_parts(current, backfill, is_movie);
+        SyncOutcome::Succeeded {
+            target_title: target_title.to_owned(),
+            current_summary: parts.current_summary,
+            backfill_summary: parts.backfill_summary,
+            backfill_count: parts.backfill_count,
+            backfill_single_segment: parts.backfill_single_segment,
+            episodes_summary: parts.combined_summary,
+            url: url.map(str::to_owned),
+        }
+    }
 
     fn sample_batch(
         bangumi: SyncOutcome,
@@ -476,6 +1073,13 @@ mod tests {
                 id: 1,
                 timestamp_ms: 1,
                 title: "药屋少女的呢喃 S1".to_owned(),
+                series_title: "药屋少女的呢喃".to_owned(),
+                season_label: Some("S1".to_owned()),
+                watched_summary: "E5".to_owned(),
+                backfill_count: bangumi
+                    .backfill_count()
+                    .max(trakt.backfill_count()),
+                is_movie: false,
                 results: vec![
                     SyncPlatformResult {
                         platform: SyncPlatform::Bangumi,
@@ -501,76 +1105,301 @@ mod tests {
     }
 
     #[test]
-    fn episode_summary_separates_current_and_backfill() {
+    fn episode_summary_separates_current_and_backfill_with_plus() {
         assert_eq!(
             format_episode_summary(&[5, 6], &[2, 4, 5], false),
-            "E5–E6 (补标 E2, E4)"
+            "E5–E6 +E2, E4"
         );
         assert_eq!(format_episode_summary(&[5], &[], false), "E5");
-        assert_eq!(format_episode_summary(&[], &[2, 4], false), "补标 E2, E4");
+        assert_eq!(format_episode_summary(&[], &[2, 4], false), "+E2, E4");
         assert_eq!(format_episode_summary(&[], &[], true), "电影");
     }
 
     #[test]
     fn episode_summary_truncates_backfill_only_over_three_segments() {
         let bf = vec![1, 2, 3, 4, 6, 8, 10];
+        let parts = build_episode_summary_parts(&[12], &bf, false);
+        assert_eq!(parts.current_summary, "E12");
+        assert_eq!(parts.backfill_summary, "E1–E4 等 7 集");
+        assert_eq!(parts.backfill_count, 7);
+        assert!(!parts.backfill_single_segment);
+        assert_eq!(parts.combined_summary, "E12 +E1–E4 等 7 集");
+
+        let single = build_episode_summary_parts(&[7], &[2, 3, 4, 5], false);
+        assert_eq!(single.backfill_summary, "E2–E5");
+        assert_eq!(single.backfill_count, 4);
+        assert!(single.backfill_single_segment);
+    }
+
+    #[test]
+    fn trakt_direct_url_prefers_slug_then_trakt_id() {
+        let both = etlp_sync::TraktIds {
+            trakt: Some(202569),
+            slug: Some("the-apothecary-diaries".to_owned()),
+            tmdb: Some(211089),
+            tvdb: Some(430000),
+            imdb: Some("tt26743760".to_owned()),
+        };
         assert_eq!(
-            format_episode_summary(&[12], &bf, false),
-            "E12 (补标 E1–E4 等 7 集)"
+            trakt_direct_url(&both, false).as_deref(),
+            Some("https://app.trakt.tv/shows/the-apothecary-diaries")
         );
-        let short_bf = vec![1, 3, 5];
+
+        let id_only = etlp_sync::TraktIds {
+            trakt: Some(202569),
+            slug: None,
+            tmdb: Some(211089),
+            tvdb: None,
+            imdb: None,
+        };
         assert_eq!(
-            format_episode_summary(&[6], &short_bf, false),
-            "E6 (补标 E1, E3, E5)"
+            trakt_direct_url(&id_only, true).as_deref(),
+            Some("https://app.trakt.tv/movies/202569")
+        );
+
+        let external_only = etlp_sync::TraktIds {
+            trakt: None,
+            slug: None,
+            tmdb: Some(302020),
+            tvdb: Some(123),
+            imdb: Some("tt123".to_owned()),
+        };
+        assert_eq!(trakt_direct_url(&external_only, false), None);
+    }
+
+    #[test]
+    fn notification_keeps_episode_number_and_formats_all_scenarios() {
+        // 1. Single episode normal
+        let normal = SyncBatchSummary {
+            timestamp_ms: 1,
+            items: vec![SyncRecord {
+                id: 1,
+                timestamp_ms: 1,
+                title: "铁旅！邂逅铁道少女 S1".to_owned(),
+                series_title: "铁旅！邂逅铁道少女".to_owned(),
+                season_label: Some("S1".to_owned()),
+                watched_summary: "E1".to_owned(),
+                backfill_count: 0,
+                is_movie: false,
+                results: vec![
+                    SyncPlatformResult {
+                        platform: SyncPlatform::Bangumi,
+                        outcome: mk_succeeded(
+                            "铁旅！meet with 铁道少女",
+                            &[1],
+                            &[],
+                            false,
+                            Some("https://bgm.tv/subject/590553"),
+                        ),
+                    },
+                    SyncPlatformResult {
+                        platform: SyncPlatform::Trakt,
+                        outcome: mk_succeeded(
+                            "铁旅！邂逅铁道少女 S1",
+                            &[1],
+                            &[],
+                            false,
+                            Some("https://app.trakt.tv/shows/300891"),
+                        ),
+                    },
+                ],
+            }],
+        };
+        let n = format_notification(&normal, SyncNotifyMode::All, true);
+        assert_eq!(
+            n,
+            Some(FormattedNotification {
+                title: "铁旅！邂逅铁道少女 · S1 E1".to_owned(),
+                body: "BGM ✓ 铁旅！meet with 铁道少女 E1\nTrakt ✓ S1 E1"
+                    .to_owned(),
+            })
+        );
+
+        // 2. Bangumi AlreadyWatched + Trakt Succeeded
+        let already_bgm = SyncOutcome::AlreadyWatched {
+            target_title: "药屋少女的呢喃".to_owned(),
+            current_summary: "E7–E8".to_owned(),
+            episodes_summary: "E7–E8".to_owned(),
+            url: Some("https://bgm.tv/subject/420628".to_owned()),
+        };
+        let trakt_ok = mk_succeeded(
+            "药屋少女的呢喃 S1",
+            &[7, 8],
+            &[],
+            false,
+            Some("https://app.trakt.tv/shows/the-apothecary-diaries"),
+        );
+        let mixed_already = SyncBatchSummary {
+            timestamp_ms: 1,
+            items: vec![SyncRecord {
+                id: 2,
+                timestamp_ms: 1,
+                title: "药屋少女的呢喃 S1".to_owned(),
+                series_title: "药屋少女的呢喃".to_owned(),
+                season_label: Some("S1".to_owned()),
+                watched_summary: "E7–E8".to_owned(),
+                backfill_count: 0,
+                is_movie: false,
+                results: vec![
+                    SyncPlatformResult {
+                        platform: SyncPlatform::Bangumi,
+                        outcome: already_bgm.clone(),
+                    },
+                    SyncPlatformResult {
+                        platform: SyncPlatform::Trakt,
+                        outcome: trakt_ok,
+                    },
+                ],
+            }],
+        };
+        let n2 = format_notification(&mixed_already, SyncNotifyMode::All, true);
+        assert_eq!(
+            n2,
+            Some(FormattedNotification {
+                title: "药屋少女的呢喃 · S1 E7–E8".to_owned(),
+                body: "BGM ✓ 药屋少女的呢喃 E7–E8 · 已看过\nTrakt ✓ S1 E7–E8"
+                    .to_owned(),
+            })
+        );
+
+        // 3. AlreadyWatched-only batch stays silent in desktop notifications
+        let already_only = sample_batch(already_bgm, SyncOutcome::NoOp);
+        assert!(!already_only.is_empty());
+        assert!(!already_only.has_progress_or_failure());
+        assert_eq!(
+            format_notification(&already_only, SyncNotifyMode::All, true),
+            None
         );
     }
 
     #[test]
-    fn trakt_search_url_falls_back_in_order() {
-        let all = etlp_sync::TraktIds {
-            trakt: None,
-            slug: None,
-            tmdb: Some(10),
-            tvdb: Some(20),
-            imdb: Some("tt123".to_owned()),
+    fn notification_handles_multi_season_and_multi_bgm_without_semicolons() {
+        let batch = SyncBatchSummary {
+            timestamp_ms: 1,
+            items: vec![
+                SyncRecord {
+                    id: 1,
+                    timestamp_ms: 1,
+                    title: "进击的巨人 S1".to_owned(),
+                    series_title: "进击的巨人".to_owned(),
+                    season_label: Some("S1".to_owned()),
+                    watched_summary: "E25".to_owned(),
+                    backfill_count: 4,
+                    is_movie: false,
+                    results: vec![
+                        SyncPlatformResult {
+                            platform: SyncPlatform::Bangumi,
+                            outcome: mk_succeeded(
+                                "进击的巨人",
+                                &[25],
+                                &[18, 19, 20, 22],
+                                false,
+                                None,
+                            ),
+                        },
+                        SyncPlatformResult {
+                            platform: SyncPlatform::Trakt,
+                            outcome: mk_succeeded(
+                                "进击的巨人 S1",
+                                &[25],
+                                &[18, 19, 20, 22],
+                                false,
+                                None,
+                            ),
+                        },
+                    ],
+                },
+                SyncRecord {
+                    id: 2,
+                    timestamp_ms: 1,
+                    title: "进击的巨人 S2".to_owned(),
+                    series_title: "进击的巨人".to_owned(),
+                    season_label: Some("S2".to_owned()),
+                    watched_summary: "E1".to_owned(),
+                    backfill_count: 0,
+                    is_movie: false,
+                    results: vec![
+                        SyncPlatformResult {
+                            platform: SyncPlatform::Bangumi,
+                            outcome: mk_succeeded(
+                                "进击的巨人 第二季",
+                                &[1],
+                                &[],
+                                false,
+                                None,
+                            ),
+                        },
+                        SyncPlatformResult {
+                            platform: SyncPlatform::Trakt,
+                            outcome: mk_succeeded(
+                                "进击的巨人 S2",
+                                &[1],
+                                &[],
+                                false,
+                                None,
+                            ),
+                        },
+                    ],
+                },
+                SyncRecord {
+                    id: 3,
+                    timestamp_ms: 1,
+                    title: "进击的巨人 S3".to_owned(),
+                    series_title: "进击的巨人".to_owned(),
+                    season_label: Some("S3".to_owned()),
+                    watched_summary: "E2".to_owned(),
+                    backfill_count: 1,
+                    is_movie: false,
+                    results: vec![
+                        SyncPlatformResult {
+                            platform: SyncPlatform::Bangumi,
+                            outcome: mk_succeeded(
+                                "进击的巨人 第三季",
+                                &[2],
+                                &[1],
+                                false,
+                                None,
+                            ),
+                        },
+                        SyncPlatformResult {
+                            platform: SyncPlatform::Trakt,
+                            outcome: mk_succeeded(
+                                "进击的巨人 S3",
+                                &[2],
+                                &[1],
+                                false,
+                                None,
+                            ),
+                        },
+                    ],
+                },
+            ],
         };
+        let n = format_notification(&batch, SyncNotifyMode::All, true);
         assert_eq!(
-            trakt_search_url(&all, false).as_deref(),
-            Some("https://trakt.tv/search/tmdb/10?id_type=show")
+            n,
+            Some(FormattedNotification {
+                title: "进击的巨人 · S1 E25 / S2 E1 / S3 E2".to_owned(),
+                body: concat!(
+                    "BGM ✓ 进击的巨人 E25 +4集\n",
+                    "BGM ✓ 进击的巨人 第二季 E1\n",
+                    "BGM ✓ 进击的巨人 第三季 E2 +E1\n",
+                    "Trakt ✓ S1 E25 +4集 · S2 E1 · S3 E2 +E1"
+                )
+                .to_owned(),
+            })
         );
-        let tvdb_only = etlp_sync::TraktIds {
-            trakt: None,
-            slug: None,
-            tmdb: None,
-            tvdb: Some(20),
-            imdb: Some("tt123".to_owned()),
-        };
-        assert_eq!(
-            trakt_search_url(&tvdb_only, true).as_deref(),
-            Some("https://trakt.tv/search/tvdb/20?id_type=movie")
-        );
-        let imdb_only = etlp_sync::TraktIds {
-            trakt: None,
-            slug: None,
-            tmdb: None,
-            tvdb: None,
-            imdb: Some("tt123".to_owned()),
-        };
-        assert_eq!(
-            trakt_search_url(&imdb_only, false).as_deref(),
-            Some("https://trakt.tv/search/imdb/tt123?id_type=show")
-        );
-        let empty = etlp_sync::TraktIds::default();
-        assert_eq!(trakt_search_url(&empty, false), None);
     }
 
     #[test]
     fn notification_filtering_honours_all_modes_and_noop() {
-        let ok = SyncOutcome::Succeeded {
-            target_title: "药屋少女的呢喃".to_owned(),
-            episodes_summary: "E5 (补标 E2, E4)".to_owned(),
-            url: Some("https://bgm.tv/subject/1".to_owned()),
-        };
+        let ok = mk_succeeded(
+            "药屋少女的呢喃",
+            &[5],
+            &[2, 4],
+            false,
+            Some("https://bgm.tv/subject/1"),
+        );
         let fail = SyncOutcome::Failed {
             target_title: "药屋少女的呢喃 S1".to_owned(),
             reason: "请求超时".to_owned(),
@@ -578,31 +1407,38 @@ mod tests {
         };
 
         let mixed = sample_batch(ok.clone(), fail.clone());
-        assert_eq!(format_notification_body(&mixed, SyncNotifyMode::Off), None);
-        let fo_body =
-            format_notification_body(&mixed, SyncNotifyMode::FailureOnly);
         assert_eq!(
-            fo_body.as_deref(),
-            Some("Trakt ✗ 药屋少女的呢喃 S1：请求超时")
+            format_notification(&mixed, SyncNotifyMode::Off, true),
+            None
         );
-        let all_body = format_notification_body(&mixed, SyncNotifyMode::All);
+        let fo = format_notification(&mixed, SyncNotifyMode::FailureOnly, true);
         assert_eq!(
-            all_body.as_deref(),
-            Some(
-                "Bangumi ✓ 药屋少女的呢喃 E5 (补标 E2, E4)\nTrakt ✗ 药屋少女的呢喃 S1：请求超时"
-            )
+            fo,
+            Some(FormattedNotification {
+                title: "同步异常 · 药屋少女的呢喃 S1 E5".to_owned(),
+                body: "Trakt ✗ S1：请求超时".to_owned(),
+            })
+        );
+        let all = format_notification(&mixed, SyncNotifyMode::All, true);
+        assert_eq!(
+            all,
+            Some(FormattedNotification {
+                title: "同步异常 · 药屋少女的呢喃 S1 E5".to_owned(),
+                body: "BGM ✓ 药屋少女的呢喃 E5 +2集\nTrakt ✗ S1：请求超时"
+                    .to_owned(),
+            })
         );
 
         let all_ok = sample_batch(ok, SyncOutcome::NoOp);
         assert_eq!(
-            format_notification_body(&all_ok, SyncNotifyMode::FailureOnly),
+            format_notification(&all_ok, SyncNotifyMode::FailureOnly, true),
             None
         );
         assert!(should_notify(&all_ok, SyncNotifyMode::All));
 
         let noop_only = sample_batch(SyncOutcome::NoOp, SyncOutcome::NoOp);
         assert_eq!(
-            format_notification_body(&noop_only, SyncNotifyMode::All),
+            format_notification(&noop_only, SyncNotifyMode::All, true),
             None
         );
         assert!(noop_only.is_empty());

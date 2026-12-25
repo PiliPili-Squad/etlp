@@ -2722,6 +2722,17 @@ pub async fn sync_episode_by_bangumi_id(
 /// 3. Fetch all main episodes (`type=0`, paginated for long films) and mark
 ///    them all as `Watched` in one batched call.
 ///
+/// Detailed outcome of [`sync_movie_subject_outcome`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MovieSyncOutcome {
+    /// Freshly marked these Bangumi main episode IDs as watched.
+    Marked(Vec<u64>),
+    /// The movie subject was already marked Watched (`type == 2`).
+    AlreadyWatched,
+    /// The subject had no main episodes to mark.
+    NoMainEpisodes,
+}
+
 /// Stage 7 (`auto_mark_subject_watched`) must be triggered by the **caller**
 /// after this function returns, not here, to keep the movie and TV paths
 /// symmetrical at the call site.
@@ -2729,13 +2740,27 @@ pub async fn sync_movie_subject(
     api: &BangumiApi,
     subject_id: u64,
 ) -> Result<Vec<u64>> {
+    match sync_movie_subject_outcome(api, subject_id).await? {
+        MovieSyncOutcome::Marked(ids) => Ok(ids),
+        MovieSyncOutcome::AlreadyWatched | MovieSyncOutcome::NoMainEpisodes => {
+            Ok(Vec::new())
+        }
+    }
+}
+
+/// Like [`sync_movie_subject`], while distinguishing an already-watched movie
+/// from a subject that has no main episodes.
+pub async fn sync_movie_subject_outcome(
+    api: &BangumiApi,
+    subject_id: u64,
+) -> Result<MovieSyncOutcome> {
     debug!(subject_id, "bangumi: sync_movie_subject start");
 
     // Stage 5.1: if already Watched (2), skip to avoid redundant marking.
     match api.get_subject_collection(subject_id).await? {
         Some(ref c) if c.get("type").and_then(|t| t.as_u64()) == Some(2) => {
             info!(subject_id, "bangumi: movie subject already Watched, skip");
-            return Ok(Vec::new());
+            return Ok(MovieSyncOutcome::AlreadyWatched);
         }
         _ => {}
     }
@@ -2755,7 +2780,7 @@ pub async fn sync_movie_subject(
     let ep_ids: Vec<u64> = ep_list.data.iter().map(|e| e.id).collect();
     if ep_ids.is_empty() {
         info!(subject_id, "bangumi: movie subject has no main episodes");
-        return Ok(Vec::new());
+        return Ok(MovieSyncOutcome::NoMainEpisodes);
     }
 
     api.mark_episodes_watched(subject_id, &ep_ids).await?;
@@ -2764,7 +2789,7 @@ pub async fn sync_movie_subject(
         count = ep_ids.len(),
         "bangumi: movie marked all episodes watched"
     );
-    Ok(ep_ids)
+    Ok(MovieSyncOutcome::Marked(ep_ids))
 }
 
 /// Mark episodes of a known subject as watched.
@@ -3876,6 +3901,8 @@ mod tests {
             .await;
 
         let api = make_api(&server).await;
+        let outcome = sync_movie_subject_outcome(&api, 99).await.unwrap();
+        assert_eq!(outcome, MovieSyncOutcome::AlreadyWatched);
         let ids = sync_movie_subject(&api, 99).await.unwrap();
         assert!(ids.is_empty());
     }
@@ -3905,6 +3932,8 @@ mod tests {
             .await;
 
         let api = make_api(&server).await;
+        let outcome = sync_movie_subject_outcome(&api, 99).await.unwrap();
+        assert_eq!(outcome, MovieSyncOutcome::NoMainEpisodes);
         let ids = sync_movie_subject(&api, 99).await.unwrap();
         assert!(ids.is_empty());
     }

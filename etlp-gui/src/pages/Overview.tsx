@@ -18,12 +18,27 @@ type SyncOutcome =
     | {
           kind: "succeeded";
           target_title: string;
+          current_summary: string;
+          backfill_summary: string;
+          backfill_count: number;
+          backfill_single_segment: boolean;
+          episodes_summary: string;
+          url: string | null;
+      }
+    | {
+          kind: "already_watched";
+          target_title: string;
+          current_summary: string;
           episodes_summary: string;
           url: string | null;
       }
     | {
           kind: "partial";
           target_title: string;
+          current_summary: string;
+          backfill_summary: string;
+          backfill_count: number;
+          backfill_single_segment: boolean;
           episodes_summary: string;
           url: string | null;
           reason: string;
@@ -45,7 +60,17 @@ interface SyncRecord {
     id: number;
     timestamp_ms: number;
     title: string;
+    series_title: string;
+    season_label: string | null;
+    watched_summary: string;
+    backfill_count: number;
+    is_movie: boolean;
     results: SyncPlatformResult[];
+}
+
+interface SyncConfigFlags {
+    bangumi_enabled: boolean;
+    trakt_enabled: boolean;
 }
 
 function formatSyncTime(ts: number): string {
@@ -56,7 +81,25 @@ function formatSyncTime(ts: number): string {
 }
 
 function platformLabel(p: SyncPlatform): string {
-    return p === "bangumi" ? "Bangumi" : "Trakt";
+    return p === "bangumi" ? "BGM" : "Trakt";
+}
+
+function recordHasFailure(rec: SyncRecord): boolean {
+    return rec.results.some(
+        (r) => r.outcome.kind === "failed" || r.outcome.kind === "partial",
+    );
+}
+
+function recordAllAlreadyWatched(rec: SyncRecord): boolean {
+    const actionable = rec.results.filter((r) => r.outcome.kind !== "no_op");
+    return (
+        actionable.length > 0 &&
+        actionable.every((r) => r.outcome.kind === "already_watched")
+    );
+}
+
+function displayEpisodeToken(token: string, t: ReturnType<typeof useI18n>): string {
+    return token === "电影" ? t("ov_recent_sync_movie") : token;
 }
 
 /** Whole-number percent for a progress frame, or null when indeterminate. */
@@ -104,6 +147,7 @@ export default function Overview({
     const [startTime, setStartTime] = useState<Date | null>(null);
     const [elapsed, setElapsed] = useState("");
     const [recentSyncs, setRecentSyncs] = useState<SyncRecord[]>([]);
+    const [syncEnabled, setSyncEnabled] = useState(false);
 
     const { downloading, progress, error: downloadErr, startInstall } = updateInstall;
 
@@ -124,6 +168,15 @@ export default function Overview({
             );
         } else {
             setStartTime(null);
+        }
+    }, []);
+
+    const refreshSyncEnabled = useCallback(async () => {
+        try {
+            const cfg = await invoke<SyncConfigFlags>("get_config");
+            setSyncEnabled(Boolean(cfg.bangumi_enabled || cfg.trakt_enabled));
+        } catch {
+            /* ignore */
         }
     }, []);
 
@@ -164,13 +217,16 @@ export default function Overview({
     useEffect(() => {
         if (!documentVisible) return;
         // Defer the initial fetch past the synchronous effect body.
-        const init = setTimeout(refreshStatus, 0);
+        const init = setTimeout(() => {
+            void refreshSyncEnabled();
+            void refreshStatus();
+        }, 0);
         const iv = setInterval(refreshStatus, 5000);
         return () => {
             clearTimeout(init);
             clearInterval(iv);
         };
-    }, [refreshStatus, documentVisible]);
+    }, [refreshStatus, refreshSyncEnabled, documentVisible]);
 
     useEffect(() => {
         if (!startTime) {
@@ -351,93 +407,351 @@ export default function Overview({
                 </div>
             </div>
 
-            {/* Recent syncs (in-memory, flat borderless rows) */}
-            <div className="overview-hero">
-                <div className="overview-hero-header recent-sync-header">
-                    <div className="overview-hero-title">{t("ov_recent_sync")}</div>
-                    {recentSyncs.length > 0 && (
-                        <button
-                            className="recent-sync-clear"
-                            onClick={() => void handleClearSyncs()}
-                        >
-                            {t("ov_recent_sync_clear")}
-                        </button>
+            {/* Recent syncs (shown when at least one sync platform is enabled) */}
+            {syncEnabled && (
+                <div className="overview-hero">
+                    {(() => {
+                        const errorCount = recentSyncs.filter(recordHasFailure).length;
+                        return (
+                            <div className="overview-hero-header recent-sync-header">
+                                <div className="recent-sync-header-left">
+                                    <div className="overview-hero-title">
+                                        {t("ov_recent_sync")}
+                                    </div>
+                                    {errorCount > 0 && (
+                                        <span className="recent-sync-err-badge">
+                                            {t("ov_recent_sync_errors", {
+                                                count: String(errorCount),
+                                            })}
+                                        </span>
+                                    )}
+                                </div>
+                                {recentSyncs.length > 0 && (
+                                    <div className="recent-sync-header-right">
+                                        <span className="recent-sync-hint">
+                                            {t("ov_recent_sync_hint")}
+                                        </span>
+                                        <button
+                                            className="recent-sync-clear"
+                                            onClick={() => void handleClearSyncs()}
+                                        >
+                                            {t("ov_recent_sync_clear")}
+                                        </button>
+                                    </div>
+                                )}
+                            </div>
+                        );
+                    })()}
+
+                    {recentSyncs.length === 0 ? (
+                        <div className="recent-sync-empty">
+                            {t("ov_recent_sync_empty")}
+                        </div>
+                    ) : (
+                        <div className="recent-sync-list">
+                            {recentSyncs.map((rec) => {
+                                const actionable = rec.results.filter(
+                                    (r) => r.outcome.kind !== "no_op",
+                                );
+                                const hasFail = recordHasFailure(rec);
+                                const allAlready = recordAllAlreadyWatched(rec);
+                                const dotClass = hasFail
+                                    ? "is-fail"
+                                    : allAlready
+                                      ? "is-muted"
+                                      : "is-ok";
+                                const baseTitle = rec.series_title?.trim() || rec.title;
+                                const watchedToken = displayEpisodeToken(
+                                    rec.watched_summary?.trim() || "",
+                                    t,
+                                );
+                                const watchedBadge = rec.is_movie
+                                    ? watchedToken || t("ov_recent_sync_movie")
+                                    : rec.season_label && watchedToken
+                                      ? `${rec.season_label} ${watchedToken}`
+                                      : rec.season_label || watchedToken;
+
+                                const bgmCount = actionable.filter(
+                                    (r) => r.platform === "bangumi",
+                                ).length;
+                                const firstFailure = actionable.find(
+                                    (r) =>
+                                        r.outcome.kind === "failed" ||
+                                        r.outcome.kind === "partial",
+                                );
+                                const failureReason =
+                                    firstFailure &&
+                                    (firstFailure.outcome.kind === "failed" ||
+                                        firstFailure.outcome.kind === "partial")
+                                        ? `${platformLabel(firstFailure.platform)} ${firstFailure.outcome.reason}`
+                                        : "";
+
+                                const subParts: string[] = [];
+                                const timeStr = formatSyncTime(rec.timestamp_ms);
+                                if (timeStr) subParts.push(timeStr);
+                                if (hasFail && failureReason) {
+                                    subParts.push(failureReason);
+                                } else if (allAlready) {
+                                    subParts.push(t("ov_recent_sync_already"));
+                                } else if (!watchedToken && rec.backfill_count > 0) {
+                                    subParts.push(t("ov_recent_sync_backfill"));
+                                } else {
+                                    subParts.push(t("ov_recent_sync_completed"));
+                                    if (bgmCount > 1) {
+                                        subParts.push(
+                                            t("ov_recent_sync_multi_bgm", {
+                                                count: String(bgmCount),
+                                            }),
+                                        );
+                                    }
+                                }
+
+                                return (
+                                    <div key={rec.id} className="recent-sync-row">
+                                        <div className="recent-sync-left">
+                                            <span
+                                                className={`recent-sync-dot ${dotClass}`}
+                                            />
+                                            <div className="recent-sync-main">
+                                                <div className="recent-sync-title-row">
+                                                    <span className="recent-sync-title">
+                                                        {baseTitle}
+                                                    </span>
+                                                    {watchedBadge && (
+                                                        <span className="recent-sync-ep-badge">
+                                                            {watchedBadge}
+                                                        </span>
+                                                    )}
+                                                    {rec.backfill_count > 0 && (
+                                                        <span className="recent-sync-bf-badge">
+                                                            {t(
+                                                                "ov_recent_sync_plus_eps",
+                                                                {
+                                                                    count: String(
+                                                                        rec.backfill_count,
+                                                                    ),
+                                                                },
+                                                            )}
+                                                        </span>
+                                                    )}
+                                                </div>
+                                                <div
+                                                    className={`recent-sync-sub${hasFail ? " is-fail" : ""}`}
+                                                >
+                                                    {subParts.join(" · ")}
+                                                </div>
+                                                <div className="recent-sync-details">
+                                                    {actionable.map((r, idx) => {
+                                                        const pLabel = platformLabel(
+                                                            r.platform,
+                                                        );
+                                                        const targetName =
+                                                            r.platform === "bangumi"
+                                                                ? r.outcome.kind !==
+                                                                  "no_op"
+                                                                    ? r.outcome
+                                                                          .target_title
+                                                                    : ""
+                                                                : rec.is_movie
+                                                                  ? t(
+                                                                        "ov_recent_sync_movie",
+                                                                    )
+                                                                  : rec.season_label ||
+                                                                    baseTitle;
+
+                                                        if (r.outcome.kind === "failed") {
+                                                            return (
+                                                                <div
+                                                                    key={`${rec.id}-d-${r.platform}-${idx}`}
+                                                                    className="recent-sync-detail-line is-fail"
+                                                                >
+                                                                    {pLabel} ✗{" "}
+                                                                    {r.outcome.reason}
+                                                                </div>
+                                                            );
+                                                        }
+                                                        if (
+                                                            r.outcome.kind ===
+                                                            "already_watched"
+                                                        ) {
+                                                            const cur =
+                                                                displayEpisodeToken(
+                                                                    r.outcome
+                                                                        .current_summary ||
+                                                                        r.outcome
+                                                                            .episodes_summary,
+                                                                    t,
+                                                                );
+                                                            return (
+                                                                <div
+                                                                    key={`${rec.id}-d-${r.platform}-${idx}`}
+                                                                    className="recent-sync-detail-line"
+                                                                >
+                                                                    {pLabel} ✓{" "}
+                                                                    {targetName}
+                                                                    {cur && (
+                                                                        <>
+                                                                            {" "}
+                                                                            <span className="recent-sync-cur">
+                                                                                {cur}
+                                                                            </span>
+                                                                        </>
+                                                                    )}
+                                                                    {" · "}
+                                                                    {t(
+                                                                        "ov_recent_sync_already",
+                                                                    )}
+                                                                </div>
+                                                            );
+                                                        }
+                                                        if (
+                                                            r.outcome.kind ===
+                                                                "succeeded" ||
+                                                            r.outcome.kind === "partial"
+                                                        ) {
+                                                            const mark =
+                                                                r.outcome.kind ===
+                                                                "partial"
+                                                                    ? "⚠"
+                                                                    : "✓";
+                                                            const cur =
+                                                                displayEpisodeToken(
+                                                                    r.outcome
+                                                                        .current_summary,
+                                                                    t,
+                                                                );
+                                                            const bf =
+                                                                r.outcome
+                                                                    .backfill_summary;
+                                                            const fallback =
+                                                                !cur && !bf
+                                                                    ? displayEpisodeToken(
+                                                                          r.outcome
+                                                                              .episodes_summary,
+                                                                          t,
+                                                                      )
+                                                                    : "";
+                                                            return (
+                                                                <div
+                                                                    key={`${rec.id}-d-${r.platform}-${idx}`}
+                                                                    className={`recent-sync-detail-line${r.outcome.kind === "partial" ? " is-partial" : ""}`}
+                                                                >
+                                                                    {pLabel} {mark}{" "}
+                                                                    {targetName}
+                                                                    {(cur ||
+                                                                        fallback) && (
+                                                                        <>
+                                                                            {" "}
+                                                                            <span className="recent-sync-cur">
+                                                                                {cur ||
+                                                                                    fallback}
+                                                                            </span>
+                                                                        </>
+                                                                    )}
+                                                                    {bf && (
+                                                                        <>
+                                                                            {" "}
+                                                                            <span className="recent-sync-bf">
+                                                                                +{bf}
+                                                                            </span>
+                                                                        </>
+                                                                    )}
+                                                                    {r.outcome.kind ===
+                                                                        "partial" &&
+                                                                        ` · ${r.outcome.reason}`}
+                                                                </div>
+                                                            );
+                                                        }
+                                                        return null;
+                                                    })}
+                                                </div>
+                                            </div>
+                                        </div>
+
+                                        <div className="recent-sync-badges">
+                                            {actionable.map((r, idx) => {
+                                                if (r.outcome.kind === "no_op") {
+                                                    return null;
+                                                }
+                                                const pLabel = platformLabel(r.platform);
+                                                const isOk =
+                                                    r.outcome.kind === "succeeded";
+                                                const isAlready =
+                                                    r.outcome.kind === "already_watched";
+                                                const isPartial =
+                                                    r.outcome.kind === "partial";
+                                                const mark =
+                                                    isOk || isAlready
+                                                        ? "✓"
+                                                        : isPartial
+                                                          ? "⚠"
+                                                          : "✗";
+                                                const cls = isOk
+                                                    ? "recent-sync-pill is-ok"
+                                                    : isAlready
+                                                      ? "recent-sync-pill is-already"
+                                                      : isPartial
+                                                        ? "recent-sync-pill is-partial"
+                                                        : "recent-sync-pill is-fail";
+                                                const pillTarget =
+                                                    r.outcome.kind === "failed"
+                                                        ? r.outcome.reason
+                                                        : r.platform === "bangumi"
+                                                          ? r.outcome.target_title
+                                                          : rec.is_movie
+                                                            ? t("ov_recent_sync_movie")
+                                                            : rec.season_label ||
+                                                              baseTitle;
+                                                const pillText = isAlready
+                                                    ? `${pLabel} · ${pillTarget} · ${t("ov_recent_sync_already")}`
+                                                    : `${pLabel} · ${pillTarget}`;
+                                                const url = r.outcome.url;
+
+                                                const inner = (
+                                                    <>
+                                                        <span className="recent-sync-pill-mark">
+                                                            {mark}
+                                                        </span>
+                                                        <span className="recent-sync-pill-text">
+                                                            {pillText}
+                                                        </span>
+                                                        {url && (
+                                                            <span className="recent-sync-pill-arrow">
+                                                                ↗
+                                                            </span>
+                                                        )}
+                                                    </>
+                                                );
+
+                                                return url ? (
+                                                    <button
+                                                        key={`${rec.id}-p-${r.platform}-${idx}`}
+                                                        type="button"
+                                                        className={`${cls} is-link`}
+                                                        title={url}
+                                                        onClick={() =>
+                                                            void handleOpenSyncUrl(url)
+                                                        }
+                                                    >
+                                                        {inner}
+                                                    </button>
+                                                ) : (
+                                                    <span
+                                                        key={`${rec.id}-p-${r.platform}-${idx}`}
+                                                        className={cls}
+                                                    >
+                                                        {inner}
+                                                    </span>
+                                                );
+                                            })}
+                                        </div>
+                                    </div>
+                                );
+                            })}
+                        </div>
                     )}
                 </div>
-
-                {recentSyncs.length === 0 ? (
-                    <div className="recent-sync-empty">{t("ov_recent_sync_empty")}</div>
-                ) : (
-                    <div className="recent-sync-list">
-                        {recentSyncs.map((rec) => (
-                            <div key={rec.id} className="recent-sync-row">
-                                <div className="recent-sync-row-head">
-                                    <span className="recent-sync-title">{rec.title}</span>
-                                    <span className="recent-sync-time">
-                                        {formatSyncTime(rec.timestamp_ms)}
-                                    </span>
-                                </div>
-                                <div className="recent-sync-results">
-                                    {rec.results.map((r, idx) => {
-                                        if (r.outcome.kind === "no_op") {
-                                            return null;
-                                        }
-                                        const isOk = r.outcome.kind === "succeeded";
-                                        const isPartial = r.outcome.kind === "partial";
-                                        const mark = isOk ? "✓" : isPartial ? "⚠" : "✗";
-                                        const detail =
-                                            r.outcome.kind === "succeeded"
-                                                ? r.outcome.episodes_summary
-                                                : r.outcome.kind === "partial"
-                                                  ? r.outcome.episodes_summary
-                                                      ? `${r.outcome.episodes_summary} · ${r.outcome.reason}`
-                                                      : r.outcome.reason
-                                                  : r.outcome.reason;
-                                        const cls = isOk
-                                            ? "recent-sync-item is-ok"
-                                            : isPartial
-                                              ? "recent-sync-item is-partial"
-                                              : "recent-sync-item is-fail";
-                                        const url = r.outcome.url;
-                                        const content = (
-                                            <>
-                                                <span className="recent-sync-platform">
-                                                    {platformLabel(r.platform)} {mark}
-                                                </span>
-                                                {detail && (
-                                                    <span className="recent-sync-detail">
-                                                        {detail}
-                                                    </span>
-                                                )}
-                                            </>
-                                        );
-                                        return url ? (
-                                            <button
-                                                key={`${rec.id}-${r.platform}-${idx}`}
-                                                type="button"
-                                                className={`${cls} is-link`}
-                                                title={url}
-                                                onClick={() =>
-                                                    void handleOpenSyncUrl(url)
-                                                }
-                                            >
-                                                {content}
-                                            </button>
-                                        ) : (
-                                            <span
-                                                key={`${rec.id}-${r.platform}-${idx}`}
-                                                className={cls}
-                                            >
-                                                {content}
-                                            </span>
-                                        );
-                                    })}
-                                </div>
-                            </div>
-                        ))}
-                    </div>
-                )}
-            </div>
+            )}
         </>
     );
 }

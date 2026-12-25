@@ -1874,26 +1874,172 @@ async fn fetch_series_trakt_ids_cached(
     }
 }
 
-/// Build the Trakt web-search URL for a synced item, preferring the show-level
-/// IDs for episodes. For episode-ID items on Emby-like servers this resolves
-/// the show IDs (cached across settlements) so the link remains clickable.
+/// Resolve and cache Trakt canonical identifiers (`trakt` numeric ID and web
+/// `slug`) for a TV show. Reuses cached values when already populated so
+/// repeated settlements cost zero extra API calls.
+async fn resolve_and_cache_show_target(
+    state: &SharedState,
+    api: &etlp_sync::TraktApi,
+    data: &PlaybackData,
+    show_ids: &mut etlp_sync::TraktIds,
+    cache: &mut ShowIdsCache,
+) -> Option<etlp_sync::TraktResolvedIds> {
+    if let (Some(trakt), Some(slug)) = (
+        show_ids.trakt,
+        show_ids
+            .slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        return Some(etlp_sync::TraktResolvedIds {
+            trakt,
+            slug: Some(slug.to_owned()),
+        });
+    }
+    let resolved = api.resolve_show_target(show_ids).await?;
+    show_ids.trakt = Some(resolved.trakt);
+    if resolved.slug.is_some() {
+        show_ids.slug = resolved.slug.clone();
+    }
+    if !data.series_id.is_empty() {
+        let key = (
+            data.scheme.clone(),
+            data.netloc.clone(),
+            data.series_id.clone(),
+        );
+        shared_show_ids_insert(state, &key, show_ids.clone());
+        cache.insert(key, Some(show_ids.clone()));
+    }
+    Some(resolved)
+}
+
+/// Resolve and cache Trakt canonical identifiers (`trakt` numeric ID and web
+/// `slug`) for a movie, sharing the process-wide TTL cache keyed by
+/// `(scheme, netloc, "movie:<item_id>")`.
+async fn resolve_and_cache_movie_url(
+    state: &SharedState,
+    api: &etlp_sync::TraktApi,
+    data: &PlaybackData,
+    item_ids: &etlp_sync::TraktIds,
+) -> Option<String> {
+    if let Some(url) = crate::sync_notify::trakt_direct_url(item_ids, true) {
+        return Some(url);
+    }
+    let cache_key = (
+        data.scheme.clone(),
+        data.netloc.clone(),
+        format!("movie:{}", data.item_id),
+    );
+    if let Some(cached) = shared_show_ids_get(state, &cache_key)
+        && let Some(url) = crate::sync_notify::trakt_direct_url(&cached, true)
+    {
+        return Some(url);
+    }
+    let resolved = api.resolve_movie_target(item_ids).await?;
+    let mut enriched = item_ids.clone();
+    enriched.trakt = Some(resolved.trakt);
+    enriched.slug = resolved.slug;
+    shared_show_ids_insert(state, &cache_key, enriched.clone());
+    crate::sync_notify::trakt_direct_url(&enriched, true)
+}
+
+/// Build a direct Trakt web URL strictly from already-cached identifiers
+/// without issuing any media-server or Trakt network requests. Used on error
+/// and unmatched branches so upstream failures never trigger redundant lookups.
+fn cached_trakt_direct_url(
+    state: &SharedState,
+    data: &PlaybackData,
+    item: &etlp_sync::TraktHistoryItem,
+    cache: &ShowIdsCache,
+    is_movie: bool,
+) -> Option<String> {
+    if is_movie {
+        if let Some(url) = crate::sync_notify::trakt_direct_url(&item.ids, true)
+        {
+            return Some(url);
+        }
+        let cache_key = (
+            data.scheme.clone(),
+            data.netloc.clone(),
+            format!("movie:{}", data.item_id),
+        );
+        return shared_show_ids_get(state, &cache_key)
+            .and_then(|ids| crate::sync_notify::trakt_direct_url(&ids, true));
+    }
+    if item.episode.is_some()
+        && let Some(url) =
+            crate::sync_notify::trakt_direct_url(&item.ids, false)
+    {
+        return Some(url);
+    }
+    if data.series_id.is_empty() {
+        return None;
+    }
+    let key = (
+        data.scheme.clone(),
+        data.netloc.clone(),
+        data.series_id.clone(),
+    );
+    if let Some(Some(ids)) = cache.get(&key)
+        && let Some(url) = crate::sync_notify::trakt_direct_url(ids, false)
+    {
+        return Some(url);
+    }
+    shared_show_ids_get(state, &key)
+        .and_then(|ids| crate::sync_notify::trakt_direct_url(&ids, false))
+}
+
+/// Build the direct Trakt web URL (`https://app.trakt.tv/{shows|movies}/{slug_or_id}`)
+/// for a synced item, reusing cached canonical identifiers when available and
+/// falling back to a single cached Trakt API ID lookup.
 async fn trakt_item_url(
     state: &SharedState,
+    api: &etlp_sync::TraktApi,
     data: &PlaybackData,
     item: &etlp_sync::TraktHistoryItem,
     cache: &mut ShowIdsCache,
     is_movie: bool,
 ) -> Option<String> {
     if is_movie {
-        return crate::sync_notify::trakt_search_url(&item.ids, true);
+        return resolve_and_cache_movie_url(state, api, data, &item.ids).await;
     }
-    if let Ok(Some(show_ids)) =
+    if let Ok(Some(mut show_ids)) =
         fetch_series_trakt_ids_cached(state, data, cache).await
     {
-        return crate::sync_notify::trakt_search_url(&show_ids, false);
+        if let Some(url) =
+            crate::sync_notify::trakt_direct_url(&show_ids, false)
+        {
+            return Some(url);
+        }
+        let _ = resolve_and_cache_show_target(
+            state,
+            api,
+            data,
+            &mut show_ids,
+            cache,
+        )
+        .await;
+        return crate::sync_notify::trakt_direct_url(&show_ids, false);
     }
-    item.episode
-        .and_then(|_| crate::sync_notify::trakt_search_url(&item.ids, false))
+    if item.episode.is_some() {
+        let mut show_ids = item.ids.clone();
+        if let Some(url) =
+            crate::sync_notify::trakt_direct_url(&show_ids, false)
+        {
+            return Some(url);
+        }
+        let _ = resolve_and_cache_show_target(
+            state,
+            api,
+            data,
+            &mut show_ids,
+            cache,
+        )
+        .await;
+        return crate::sync_notify::trakt_direct_url(&show_ids, false);
+    }
+    None
 }
 
 /// Fetch the series' Trakt ids from the media server. Returns `Ok(None)` when
@@ -2671,7 +2817,8 @@ async fn backfill_trakt_episodes<'a>(
     };
 
     // Show-level ids drive both the watched lookup and the mark payload.
-    let show_ids = match fetch_series_trakt_ids_cached(state, data, cache).await
+    let mut show_ids = match fetch_series_trakt_ids_cached(state, data, cache)
+        .await
     {
         Ok(Some(ids)) => ids,
         Ok(None) => {
@@ -2707,11 +2854,17 @@ async fn backfill_trakt_episodes<'a>(
         return;
     }
 
-    // The show's history on Trakt (one whole-show history query).
-    let Some(show_id) = api.resolve_show_trakt_id(&show_ids).await else {
+    // The show's history on Trakt (one whole-show history query). Resolving
+    // via `resolve_and_cache_show_target` also caches the canonical `slug` for
+    // direct Overview web links with zero extra requests.
+    let Some(resolved) =
+        resolve_and_cache_show_target(state, api, data, &mut show_ids, cache)
+            .await
+    else {
         debug!(item = %data.media_title, "trakt: show unresolved, skip backfill");
         return;
     };
+    let show_id = resolved.trakt;
     let show_history = match api.show_watch_history(show_id).await {
         Ok(h) => h,
         Err(e) => {
@@ -2719,7 +2872,7 @@ async fn backfill_trakt_episodes<'a>(
             let tg = report.group_mut(data).trakt_mut();
             tg.push_error(crate::sync_notify::classify_sync_error(&e));
             if tg.url.is_none() {
-                tg.url = crate::sync_notify::trakt_search_url(&show_ids, false);
+                tg.url = crate::sync_notify::trakt_direct_url(&show_ids, false);
             }
             return;
         }
@@ -2757,7 +2910,7 @@ async fn backfill_trakt_episodes<'a>(
         ),
     );
 
-    let url = crate::sync_notify::trakt_search_url(&show_ids, false);
+    let url = crate::sync_notify::trakt_direct_url(&show_ids, false);
     let built = build_backfill_episode_items(&show_ids, season, &to_mark_eps);
     for ep in to_mark_eps
         .iter()
@@ -2803,7 +2956,7 @@ impl TraktGroupReport {
             REASON_UNMATCHED.to_owned()
         };
         if self.has_progress() {
-            let episodes_summary = crate::sync_notify::format_episode_summary(
+            let parts = crate::sync_notify::build_episode_summary_parts(
                 &self.current_eps,
                 &self.backfill_eps,
                 is_movie,
@@ -2811,14 +2964,22 @@ impl TraktGroupReport {
             if has_err {
                 SyncOutcome::Partial {
                     target_title: self.target_title,
-                    episodes_summary,
+                    current_summary: parts.current_summary,
+                    backfill_summary: parts.backfill_summary,
+                    backfill_count: parts.backfill_count,
+                    backfill_single_segment: parts.backfill_single_segment,
+                    episodes_summary: parts.combined_summary,
                     url: self.url,
                     reason,
                 }
             } else {
                 SyncOutcome::Succeeded {
                     target_title: self.target_title,
-                    episodes_summary,
+                    current_summary: parts.current_summary,
+                    backfill_summary: parts.backfill_summary,
+                    backfill_count: parts.backfill_count,
+                    backfill_single_segment: parts.backfill_single_segment,
+                    episodes_summary: parts.combined_summary,
                     url: self.url,
                 }
             }
@@ -2839,7 +3000,9 @@ struct BangumiSubjectReport {
     target_title: String,
     current_eps: Vec<i64>,
     backfill_eps: Vec<i64>,
+    already_watched_eps: Vec<i64>,
     movie_ok: bool,
+    movie_already_watched: bool,
     errors: Vec<&'static str>,
 }
 
@@ -2850,7 +3013,9 @@ impl BangumiSubjectReport {
             target_title: fallback_title.to_owned(),
             current_eps: Vec::new(),
             backfill_eps: Vec::new(),
+            already_watched_eps: Vec::new(),
             movie_ok: false,
+            movie_already_watched: false,
             errors: Vec::new(),
         }
     }
@@ -2861,6 +3026,10 @@ impl BangumiSubjectReport {
             || !self.backfill_eps.is_empty()
     }
 
+    fn has_already_watched(&self) -> bool {
+        self.movie_already_watched || !self.already_watched_eps.is_empty()
+    }
+
     fn push_error(&mut self, reason: &'static str) {
         if !self.errors.contains(&reason) {
             self.errors.push(reason);
@@ -2868,7 +3037,9 @@ impl BangumiSubjectReport {
     }
 
     fn is_actionable(&self) -> bool {
-        self.has_progress() || !self.errors.is_empty()
+        self.has_progress()
+            || !self.errors.is_empty()
+            || self.has_already_watched()
     }
 
     fn into_outcome(self, is_movie: bool) -> crate::sync_notify::SyncOutcome {
@@ -2877,7 +3048,7 @@ impl BangumiSubjectReport {
             Some(crate::sync_notify::bangumi_subject_url(self.subject_id));
         let has_err = !self.errors.is_empty();
         if self.has_progress() {
-            let episodes_summary = crate::sync_notify::format_episode_summary(
+            let parts = crate::sync_notify::build_episode_summary_parts(
                 &self.current_eps,
                 &self.backfill_eps,
                 is_movie,
@@ -2885,14 +3056,22 @@ impl BangumiSubjectReport {
             if has_err {
                 SyncOutcome::Partial {
                     target_title: self.target_title,
-                    episodes_summary,
+                    current_summary: parts.current_summary,
+                    backfill_summary: parts.backfill_summary,
+                    backfill_count: parts.backfill_count,
+                    backfill_single_segment: parts.backfill_single_segment,
+                    episodes_summary: parts.combined_summary,
                     url,
                     reason: self.errors.join("；"),
                 }
             } else {
                 SyncOutcome::Succeeded {
                     target_title: self.target_title,
-                    episodes_summary,
+                    current_summary: parts.current_summary,
+                    backfill_summary: parts.backfill_summary,
+                    backfill_count: parts.backfill_count,
+                    backfill_single_segment: parts.backfill_single_segment,
+                    episodes_summary: parts.combined_summary,
                     url,
                 }
             }
@@ -2900,6 +3079,18 @@ impl BangumiSubjectReport {
             SyncOutcome::Failed {
                 target_title: self.target_title,
                 reason: self.errors.join("；"),
+                url,
+            }
+        } else if self.has_already_watched() {
+            let parts = crate::sync_notify::build_episode_summary_parts(
+                &self.already_watched_eps,
+                &[],
+                is_movie,
+            );
+            SyncOutcome::AlreadyWatched {
+                target_title: self.target_title,
+                current_summary: parts.current_summary,
+                episodes_summary: parts.combined_summary,
                 url,
             }
         } else {
@@ -2910,6 +3101,8 @@ impl BangumiSubjectReport {
 
 struct SyncGroupReport {
     title: String,
+    series_title: String,
+    season_label: Option<String>,
     is_movie: bool,
     trakt: Option<TraktGroupReport>,
     bangumi_subjects: std::collections::BTreeMap<u64, BangumiSubjectReport>,
@@ -2919,18 +3112,25 @@ struct SyncGroupReport {
 impl SyncGroupReport {
     fn new(data: &PlaybackData) -> Self {
         let is_movie = data.item_type.eq_ignore_ascii_case("movie");
-        let title = if is_movie {
+        let series_title = if is_movie {
             clean_movie_title(data)
         } else {
-            crate::sync_notify::media_entry_title(
+            crate::sync_notify::media_base_title(
                 &data.series_name,
                 &data.media_title,
-                data.season_number,
-                false,
             )
+        };
+        let season_label =
+            crate::sync_notify::format_season_tag(data.season_number, is_movie);
+        let title = if let Some(s) = &season_label {
+            format!("{series_title} {s}")
+        } else {
+            series_title.clone()
         };
         Self {
             title,
+            series_title,
+            season_label,
             is_movie,
             trakt: None,
             bangumi_subjects: std::collections::BTreeMap::new(),
@@ -2985,71 +3185,87 @@ impl SyncBatchReport {
         for (_, g) in self.groups {
             let is_movie = g.is_movie;
             let base_title = g.title;
-            let mut bgm_results: Vec<SyncOutcome> = g
-                .bangumi_subjects
-                .into_values()
-                .filter(BangumiSubjectReport::is_actionable)
-                .map(|s| s.into_outcome(is_movie))
-                .collect();
+            let series_title = g.series_title;
+            let season_label = g.season_label;
+
+            let mut watched_eps: Vec<i64> = Vec::new();
+            let mut watched_movie = false;
+            for sr in g.bangumi_subjects.values() {
+                watched_eps.extend_from_slice(&sr.current_eps);
+                watched_eps.extend_from_slice(&sr.already_watched_eps);
+                if sr.movie_ok || sr.movie_already_watched {
+                    watched_movie = true;
+                }
+            }
+            if let Some(trakt) = &g.trakt {
+                watched_eps.extend_from_slice(&trakt.current_eps);
+                if trakt.movie_ok {
+                    watched_movie = true;
+                }
+            }
+            let watched_summary = if is_movie {
+                if watched_movie {
+                    "电影".to_owned()
+                } else {
+                    String::new()
+                }
+            } else {
+                crate::sync_notify::format_episode_ranges(&watched_eps)
+            };
+
+            let mut results: Vec<SyncPlatformResult> = Vec::new();
+            let mut bgm_backfill_total: usize = 0;
+
+            for sr in g.bangumi_subjects.into_values() {
+                if !sr.is_actionable() {
+                    continue;
+                }
+                let outcome = sr.into_outcome(is_movie);
+                if outcome.is_actionable() {
+                    bgm_backfill_total = bgm_backfill_total
+                        .saturating_add(outcome.backfill_count());
+                    results.push(SyncPlatformResult {
+                        platform: SyncPlatform::Bangumi,
+                        outcome,
+                    });
+                }
+            }
             if !g.bangumi_errors.is_empty() {
-                bgm_results.push(SyncOutcome::Failed {
-                    target_title: base_title.clone(),
-                    reason: g.bangumi_errors.join("；"),
-                    url: None,
+                results.push(SyncPlatformResult {
+                    platform: SyncPlatform::Bangumi,
+                    outcome: SyncOutcome::Failed {
+                        target_title: base_title.clone(),
+                        reason: g.bangumi_errors.join("；"),
+                        url: None,
+                    },
                 });
             }
+
             let trakt_outcome = g
                 .trakt
                 .map(|t| t.into_outcome(is_movie))
                 .unwrap_or(SyncOutcome::NoOp);
-
-            let mut bgm_iter = bgm_results.into_iter();
-            let mut first_results = Vec::new();
-            if let Some(first_bgm) = bgm_iter.next()
-                && first_bgm.is_actionable()
-            {
-                first_results.push(SyncPlatformResult {
-                    platform: SyncPlatform::Bangumi,
-                    outcome: first_bgm,
-                });
-            }
+            let trakt_backfill_total = trakt_outcome.backfill_count();
             if trakt_outcome.is_actionable() {
-                first_results.push(SyncPlatformResult {
+                results.push(SyncPlatformResult {
                     platform: SyncPlatform::Trakt,
                     outcome: trakt_outcome,
                 });
             }
-            if !first_results.is_empty() {
+
+            if !results.is_empty() {
                 items.push(SyncRecord {
                     id: next_record_id(),
                     timestamp_ms,
-                    title: base_title.clone(),
-                    results: first_results,
+                    title: base_title,
+                    series_title,
+                    season_label,
+                    watched_summary,
+                    backfill_count: bgm_backfill_total
+                        .max(trakt_backfill_total),
+                    is_movie,
+                    results,
                 });
-            }
-
-            // Split-arc or multi-subject Bangumi writes get separate records
-            // so each keeps its own resolved title and direct link.
-            for extra_bgm in bgm_iter {
-                if extra_bgm.is_actionable() {
-                    let rec_title = match &extra_bgm {
-                        SyncOutcome::Succeeded { target_title, .. }
-                        | SyncOutcome::Partial { target_title, .. }
-                        | SyncOutcome::Failed { target_title, .. } => {
-                            target_title.clone()
-                        }
-                        SyncOutcome::NoOp => base_title.clone(),
-                    };
-                    items.push(SyncRecord {
-                        id: next_record_id(),
-                        timestamp_ms,
-                        title: rec_title,
-                        results: vec![SyncPlatformResult {
-                            platform: SyncPlatform::Bangumi,
-                            outcome: extra_bgm,
-                        }],
-                    });
-                }
             }
         }
         SyncBatchSummary {
@@ -3228,7 +3444,6 @@ async fn sync_trakt(
     }
 
     let mut current_items: Vec<(&PlaybackData, TraktHistoryItem)> = Vec::new();
-    let mut current_urls: Vec<Option<String>> = Vec::new();
     let mut current_guards: Vec<crate::state::SyncGuard> = Vec::new();
     let mut backfill_items: Vec<BackfillEntry> = Vec::new();
     let mut backfill_meta: Vec<(&PlaybackData, i64, Option<String>)> =
@@ -3263,20 +3478,11 @@ async fn sync_trakt(
                     .await
                 {
                     Ok(Some(item)) => {
-                        let url = trakt_item_url(
-                            state,
-                            data,
-                            &item,
-                            &mut show_ids_cache,
-                            is_movie,
-                        )
-                        .await;
                         info!(
                             item = %data.media_title,
                             "trakt: queued watched item for history"
                         );
                         current_items.push((data, item));
-                        current_urls.push(url);
                         current_guards.push(guard);
                     }
                     Ok(None) => {
@@ -3317,14 +3523,13 @@ async fn sync_trakt(
                     )
                     .await
                     {
-                        let url = trakt_item_url(
+                        let url = cached_trakt_direct_url(
                             state,
                             data,
                             &item,
-                            &mut show_ids_cache,
+                            &show_ids_cache,
                             is_movie,
-                        )
-                        .await;
+                        );
                         let tg = report.group_mut(data).trakt_mut();
                         tg.push_error(reason);
                         if tg.url.is_none() {
@@ -3380,16 +3585,41 @@ async fn sync_trakt(
         &mut show_ids_cache,
     )
     .await;
-    for (idx, (((data, _), url), guard)) in current_items
-        .iter()
-        .zip(current_urls)
-        .zip(current_guards)
-        .enumerate()
+    for (idx, ((data, item), guard)) in
+        current_items.iter().zip(current_guards).enumerate()
     {
         let is_movie = data.item_type.eq_ignore_ascii_case("movie");
+        let need_url = report.group_mut(data).trakt_mut().url.is_none();
+        let resolved_url = if need_url {
+            if cur_outcome.primary_err.is_none()
+                && cur_outcome.succeeded_indices.contains(&idx)
+            {
+                trakt_item_url(
+                    state,
+                    &api,
+                    data,
+                    item,
+                    &mut show_ids_cache,
+                    is_movie,
+                )
+                .await
+            } else {
+                // Upstream request failed, timed out on retry, or item was
+                // unmatched; avoid issuing extra lookups and reuse cache only.
+                cached_trakt_direct_url(
+                    state,
+                    data,
+                    item,
+                    &show_ids_cache,
+                    is_movie,
+                )
+            }
+        } else {
+            None
+        };
         let tg = report.group_mut(data).trakt_mut();
         if tg.url.is_none() {
-            tg.url = url;
+            tg.url = resolved_url;
         }
         if let Some(reason) = cur_outcome.primary_err {
             tg.push_error(reason);
@@ -3452,8 +3682,8 @@ async fn sync_bangumi(
     report: &mut SyncBatchReport,
 ) {
     use etlp_sync::{
-        BangumiApi, SubjectCache, SyncError, new_bgm_read_cache,
-        sync_movie_subject,
+        BangumiApi, MovieSyncOutcome, SubjectCache, SyncError,
+        new_bgm_read_cache, sync_movie_subject_outcome,
     };
 
     if entries.is_empty() {
@@ -3672,8 +3902,8 @@ async fn sync_bangumi(
                     continue;
                 }
             };
-            match sync_movie_subject(&api, t.subject_id).await {
-                Ok(ids) => {
+            match sync_movie_subject_outcome(&api, t.subject_id).await {
+                Ok(MovieSyncOutcome::Marked(ids)) => {
                     sync_guard.commit();
                     info!(
                         "bangumi: movie marked {} episode(s) for subject {}",
@@ -3716,6 +3946,24 @@ async fn sync_bangumi(
                             &e,
                         ));
                     }
+                }
+                Ok(MovieSyncOutcome::AlreadyWatched) => {
+                    sync_guard.commit();
+                    let resolved_title =
+                        fetch_bangumi_title(&api, t.subject_id, &movie_title)
+                            .await;
+                    let sr = report
+                        .group_mut(data)
+                        .bangumi_subject_mut(t.subject_id);
+                    sr.target_title = resolved_title;
+                    sr.movie_already_watched = true;
+                }
+                Ok(MovieSyncOutcome::NoMainEpisodes) => {
+                    sync_guard.commit();
+                    info!(
+                        "bangumi: movie subject {} has no main episodes",
+                        t.subject_id
+                    );
                 }
                 Err(e) => {
                     warn!(
@@ -4036,7 +4284,19 @@ async fn sync_bangumi(
                         guard.commit();
                     }
                 }
-                if !bf_res.marked_indices.is_empty() || bf_res.error.is_some() {
+                let already_watched_current: Vec<i64> = bf_res
+                    .consumed_indices
+                    .iter()
+                    .copied()
+                    .filter(|idx| {
+                        season_completed_indices.contains(idx)
+                            && !bf_res.marked_indices.contains(idx)
+                    })
+                    .collect();
+                if !bf_res.marked_indices.is_empty()
+                    || !already_watched_current.is_empty()
+                    || bf_res.error.is_some()
+                {
                     let fallback = crate::sync_notify::media_entry_title(
                         &anchor_data.series_name,
                         &anchor_data.media_title,
@@ -4057,6 +4317,7 @@ async fn sync_bangumi(
                             sr.backfill_eps.push(idx);
                         }
                     }
+                    sr.already_watched_eps.extend(already_watched_current);
                     if let Some(reason) = bf_res.error {
                         sr.push_error(reason);
                     }
@@ -4172,7 +4433,19 @@ async fn sync_bangumi(
                     guard.commit();
                 }
             }
-            if !bf_res.marked_indices.is_empty() || bf_res.error.is_some() {
+            let already_watched_current: Vec<i64> = bf_res
+                .consumed_indices
+                .iter()
+                .copied()
+                .filter(|idx| {
+                    season_completed_indices.contains(idx)
+                        && !bf_res.marked_indices.contains(idx)
+                })
+                .collect();
+            if !bf_res.marked_indices.is_empty()
+                || !already_watched_current.is_empty()
+                || bf_res.error.is_some()
+            {
                 let fallback = crate::sync_notify::media_entry_title(
                     &anchor_data.series_name,
                     &anchor_data.media_title,
@@ -4192,6 +4465,7 @@ async fn sync_bangumi(
                         sr.backfill_eps.push(idx);
                     }
                 }
+                sr.already_watched_eps.extend(already_watched_current);
                 if let Some(reason) = bf_res.error {
                     sr.push_error(reason);
                 }

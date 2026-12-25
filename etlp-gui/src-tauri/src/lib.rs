@@ -1121,20 +1121,21 @@ pub fn run() {
                     }
                     commands::push_recent_syncs(&sync_history, &actionable);
                     let mode = current_sync_notify_mode(&notify_app);
-                    if let Some(body) =
-                        etlp_server::sync_notify::format_notification_body(
+                    if let Some(formatted) =
+                        etlp_server::sync_notify::format_notification(
                             &actionable,
                             mode,
+                            sys_is_chinese(),
                         )
                     {
-                        let title = if sys_is_chinese() {
-                            "同步结果"
-                        } else {
-                            "Sync Result"
-                        };
                         let app_handle = notify_app.clone();
                         tauri::async_runtime::spawn_blocking(move || {
-                            notify_with_mode(&app_handle, title, &body, mode);
+                            notify_with_mode(
+                                &app_handle,
+                                &formatted.title,
+                                &formatted.body,
+                                mode,
+                            );
                         });
                     }
                 }
