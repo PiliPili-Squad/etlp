@@ -92,30 +92,38 @@ pub async fn plex_to_local_player(
 // ── Config reload ─────────────────────────────────────────────────────────────
 
 fn reload_config(state: &SharedState) {
-    let bangumi_or_tmdb_changed = match state.config.write() {
-        Ok(mut cfg) => {
-            let path = cfg.path().to_path_buf();
-            match etlp_config::Config::load_file(&path) {
-                Ok(new_cfg) => {
-                    let changed = cfg.bangumi != new_cfg.bangumi
-                        || cfg.tmdb != new_cfg.tmdb;
-                    *cfg = new_cfg;
-                    debug!("config reloaded from {}", path.display());
-                    changed
-                }
-                Err(e) => {
-                    warn!("config reload failed: {e}");
-                    false
+    let (bangumi_or_tmdb_changed, bangumi_auth_changed) =
+        match state.config.write() {
+            Ok(mut cfg) => {
+                let path = cfg.path().to_path_buf();
+                match etlp_config::Config::load_file(&path) {
+                    Ok(new_cfg) => {
+                        let changed = cfg.bangumi != new_cfg.bangumi
+                            || cfg.tmdb != new_cfg.tmdb;
+                        let auth_changed = cfg.bangumi.username
+                            != new_cfg.bangumi.username
+                            || cfg.bangumi.access_token
+                                != new_cfg.bangumi.access_token;
+                        *cfg = new_cfg;
+                        debug!("config reloaded from {}", path.display());
+                        (changed, auth_changed)
+                    }
+                    Err(e) => {
+                        warn!("config reload failed: {e}");
+                        (false, false)
+                    }
                 }
             }
-        }
-        Err(e) => {
-            warn!("config write lock poisoned: {e}");
-            false
-        }
-    };
+            Err(e) => {
+                warn!("config write lock poisoned: {e}");
+                (false, false)
+            }
+        };
     if bangumi_or_tmdb_changed {
         state.clear_bangumi_unmatched();
+    }
+    if bangumi_auth_changed {
+        state.clear_bgm_read_cache();
     }
 }
 

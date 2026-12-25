@@ -147,10 +147,13 @@ pub struct AppState {
     /// Bangumi mapping/matching settings change; transient errors are never
     /// inserted here.
     bangumi_unmatched: RwLock<HashMap<String, Instant>>,
-    /// Shared read-only Bangumi API cache (10-minute TTL, public endpoints
-    /// only) cloned into each per-settlement `BangumiApi` so consecutive
-    /// episode syncs reuse cached `subject:{id}` titles and `episodes:{id}`
-    /// lists instead of discarding the cache after every playback.
+    /// Shared read-only Bangumi API cache (10-minute TTL) cloned into each
+    /// per-settlement `BangumiApi` so consecutive episode syncs reuse cached
+    /// `subject:{id}` titles, `episodes:{id}` lists, relations, and search
+    /// results instead of discarding the cache after every playback. Holds no
+    /// `/users/` private collection data, but subject/episode/relation reads
+    /// carry auth headers so entries are invalidated when `bangumi.username`
+    /// or `bangumi.access_token` changes.
     pub bgm_read_cache: etlp_sync::BgmReadCache,
     /// Optional host channel receiving aggregated Bangumi / Trakt sync batch
     /// outcomes. `None` in headless CLI mode.
@@ -332,6 +335,12 @@ impl AppState {
         if let Ok(mut map) = self.bangumi_unmatched.write() {
             map.clear();
         }
+    }
+
+    /// Invalidate all entries in the shared Bangumi API read cache (e.g.
+    /// after switching `bangumi.username` or `bangumi.access_token`).
+    pub fn clear_bgm_read_cache(&self) {
+        self.bgm_read_cache.invalidate_all();
     }
 
     /// Look up whether `netloc` is known to support `AlternateMediaSources`.
@@ -571,6 +580,7 @@ mod tests {
     async fn bgm_read_cache_shares_entries_across_api_instances()
     -> Result<(), Box<dyn std::error::Error>> {
         let (state, _dir) = test_state();
+        let (other_state, _other_dir) = test_state();
         let proxy = etlp_sync::SyncProxy::default();
         let api1 = etlp_sync::BangumiApi::new(
             "u",
@@ -586,6 +596,14 @@ mod tests {
             false,
             etlp_sync::BangumiApi::DEFAULT_BASE_URL,
             state.bgm_read_cache.clone(),
+            proxy.clone(),
+        )?;
+        let other_api = etlp_sync::BangumiApi::new(
+            "u",
+            "t",
+            false,
+            etlp_sync::BangumiApi::DEFAULT_BASE_URL,
+            other_state.bgm_read_cache.clone(),
             proxy,
         )?;
 
@@ -603,9 +621,19 @@ mod tests {
             .await;
 
         assert_eq!(
+            api1.cached_subject_title(420628).await.as_deref(),
+            Some("药屋少女的呢喃")
+        );
+        assert_eq!(
             api2.cached_subject_title(420628).await.as_deref(),
             Some("药屋少女的呢喃")
         );
+        // Separate AppState instances must not share cache entries.
+        assert_eq!(other_api.cached_subject_title(420628).await, None);
+
+        state.clear_bgm_read_cache();
+        assert_eq!(api1.cached_subject_title(420628).await, None);
+        assert_eq!(api2.cached_subject_title(420628).await, None);
         Ok(())
     }
 }
