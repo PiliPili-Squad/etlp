@@ -553,9 +553,7 @@ export default function Overview({
                                                                           .target_title
                                                                     : ""
                                                                 : rec.is_movie
-                                                                  ? t(
-                                                                        "ov_recent_sync_movie",
-                                                                    )
+                                                                  ? baseTitle
                                                                   : rec.season_label ||
                                                                     baseTitle;
 

@@ -3001,7 +3001,7 @@ impl TraktGroupReport {
         use crate::sync_notify::{REASON_UNMATCHED, SyncOutcome};
         let has_err = self.unmatched || !self.errors.is_empty();
         let reason = if !self.errors.is_empty() {
-            self.errors.join("；")
+            self.errors.join(" / ")
         } else {
             REASON_UNMATCHED.to_owned()
         };
@@ -3112,7 +3112,7 @@ impl BangumiSubjectReport {
                     backfill_single_segment: parts.backfill_single_segment,
                     episodes_summary: parts.combined_summary,
                     url,
-                    reason: self.errors.join("；"),
+                    reason: self.errors.join(" / "),
                 }
             } else {
                 SyncOutcome::Succeeded {
@@ -3128,7 +3128,7 @@ impl BangumiSubjectReport {
         } else if has_err {
             SyncOutcome::Failed {
                 target_title: self.target_title,
-                reason: self.errors.join("；"),
+                reason: self.errors.join(" / "),
                 url,
             }
         } else if self.has_already_watched() {
@@ -3285,7 +3285,7 @@ impl SyncBatchReport {
                     platform: SyncPlatform::Bangumi,
                     outcome: SyncOutcome::Failed {
                         target_title: base_title.clone(),
-                        reason: g.bangumi_errors.join("；"),
+                        reason: g.bangumi_errors.join(" / "),
                         url: None,
                     },
                 });
