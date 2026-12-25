@@ -5,7 +5,7 @@
 //! in-process LRU cache to avoid redundant network requests.
 
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use lru::LruCache;
 use serde::Deserialize;
@@ -150,6 +150,11 @@ pub struct TmdbClient {
     http: reqwest::Client,
     cache: Mutex<LruCache<TmdbCacheKey, Option<String>>>,
     genre_cache: Mutex<LruCache<(bool, u64), Vec<String>>>,
+    /// Counts transient TMDB failures (excluding HTTP 401/403 config auth
+    /// errors and HTTP 404 misses) so callers can snapshot before/after one
+    /// resolution without cross-entry leakage, and avoid caching transient
+    /// `None` / empty-genre results in the per-pass LRU cache.
+    transient_errors: AtomicUsize,
 }
 
 impl TmdbClient {
@@ -181,7 +186,28 @@ impl TmdbClient {
             http,
             cache: Mutex::new(LruCache::new(capacity)),
             genre_cache: Mutex::new(LruCache::new(capacity)),
+            transient_errors: AtomicUsize::new(0),
         })
+    }
+
+    /// Number of transient TMDB failures observed on this client so far
+    /// (network/timeout/5xx/429/parse error, excluding 401/403/404).
+    #[must_use]
+    pub fn transient_error_count(&self) -> usize {
+        self.transient_errors.load(Ordering::Acquire)
+    }
+
+    fn note_error(&self, context: &str, err: &SyncError) {
+        if !matches!(
+            err,
+            SyncError::Api {
+                status: 401 | 403 | 404,
+                ..
+            }
+        ) {
+            self.transient_errors.fetch_add(1, Ordering::Release);
+        }
+        note_tmdb_error(context, err);
     }
 
     fn url(&self, path: &str) -> String {
@@ -222,8 +248,11 @@ impl TmdbClient {
             debug!(tmdb_id, "tmdb: movie date cache hit");
             return cached;
         }
+        let errs_before = self.transient_error_count();
         let result = self.fetch_movie_date(tmdb_id).await;
-        self.cache.lock().await.put(key, result.clone());
+        if self.transient_error_count() == errs_before {
+            self.cache.lock().await.put(key, result.clone());
+        }
         result
     }
 
@@ -242,8 +271,11 @@ impl TmdbClient {
             debug!(tmdb_id, "tmdb: series date cache hit");
             return cached;
         }
+        let errs_before = self.transient_error_count();
         let result = self.fetch_series_date(tmdb_id).await;
-        self.cache.lock().await.put(key, result.clone());
+        if self.transient_error_count() == errs_before {
+            self.cache.lock().await.put(key, result.clone());
+        }
         result
     }
 
@@ -272,42 +304,56 @@ impl TmdbClient {
             self.cache.lock().await.get(&season_key).is_some();
 
         if !season_attempted {
-            if let Some(eps) = self.fetch_season_episodes(tmdb_id, season).await
-            {
-                let mut cache = self.cache.lock().await;
-                cache.put(season_key, Some("loaded".into()));
-                for ep in eps {
-                    if let (Some(num), Some(d)) =
-                        (ep.episode_number, ep.air_date)
-                        && !d.is_empty()
-                    {
-                        cache.put(
-                            TmdbCacheKey::Episode {
-                                tmdb_id,
-                                season,
-                                episode: num,
-                            },
-                            Some(d),
+            let errs_before = self.transient_error_count();
+            let episodes = self.fetch_season_episodes(tmdb_id, season).await;
+            // A transient failure (network/timeout/5xx/429/parse) must not pin
+            // the season key to `None`: that would make every later episode of
+            // this season skip the prefetch and never recover mid-pass.
+            let stable = self.transient_error_count() == errs_before;
+            match (stable, episodes) {
+                (true, Some(eps)) => {
+                    let mut cache = self.cache.lock().await;
+                    cache.put(season_key, Some("loaded".into()));
+                    for ep in eps {
+                        if let (Some(num), Some(d)) =
+                            (ep.episode_number, ep.air_date)
+                            && !d.is_empty()
+                        {
+                            cache.put(
+                                TmdbCacheKey::Episode {
+                                    tmdb_id,
+                                    season,
+                                    episode: num,
+                                },
+                                Some(d),
+                            );
+                        }
+                    }
+                    if let Some(cached) = cache.get(&key).cloned() {
+                        debug!(
+                            tmdb_id,
+                            season,
+                            episode,
+                            date = ?cached,
+                            "tmdb: episode date resolved via season prefetch"
                         );
+                        return cached;
                     }
                 }
-                if let Some(cached) = cache.get(&key).cloned() {
-                    debug!(
-                        tmdb_id,
-                        season,
-                        episode,
-                        date = ?cached,
-                        "tmdb: episode date resolved via season prefetch"
-                    );
-                    return cached;
+                (true, None) => {
+                    self.cache.lock().await.put(season_key, None);
                 }
-            } else {
-                self.cache.lock().await.put(season_key, None);
+                (false, _) => {}
             }
         }
 
+        let errs_before = self.transient_error_count();
         let result = self.fetch_episode_date(tmdb_id, season, episode).await;
-        self.cache.lock().await.put(key, result.clone());
+        // Same rule as the movie/series date caches: only pin a `None` when the
+        // failure was deterministic (e.g. 404), never after a transient error.
+        if self.transient_error_count() == errs_before {
+            self.cache.lock().await.put(key, result.clone());
+        }
         result
     }
 
@@ -327,7 +373,7 @@ impl TmdbClient {
         let logged = match curl::send_logged(DOMAIN, builder).await {
             Ok(l) => l,
             Err(e) => {
-                note_tmdb_error("movie alt titles", &e);
+                self.note_error("movie alt titles", &e);
                 return Vec::new();
             }
         };
@@ -363,7 +409,7 @@ impl TmdbClient {
                 titles
             }
             Err(e) => {
-                note_tmdb_error("movie alt titles", &e);
+                self.note_error("movie alt titles", &e);
                 Vec::new()
             }
         }
@@ -382,7 +428,7 @@ impl TmdbClient {
         let logged = match curl::send_logged(DOMAIN, builder).await {
             Ok(l) => l,
             Err(e) => {
-                note_tmdb_error("series alt titles", &e);
+                self.note_error("series alt titles", &e);
                 return Vec::new();
             }
         };
@@ -416,7 +462,7 @@ impl TmdbClient {
                 titles
             }
             Err(e) => {
-                note_tmdb_error("series alt titles", &e);
+                self.note_error("series alt titles", &e);
                 Vec::new()
             }
         }
@@ -430,8 +476,11 @@ impl TmdbClient {
             debug!(tmdb_id, "tmdb: movie genres cache hit");
             return cached;
         }
+        let errs_before = self.transient_error_count();
         let genres = self.fetch_movie_detail(tmdb_id).await.2;
-        self.genre_cache.lock().await.put(key, genres.clone());
+        if self.transient_error_count() == errs_before {
+            self.genre_cache.lock().await.put(key, genres.clone());
+        }
         genres
     }
 
@@ -443,8 +492,11 @@ impl TmdbClient {
             debug!(tmdb_id, "tmdb: series genres cache hit");
             return cached;
         }
+        let errs_before = self.transient_error_count();
         let genres = self.fetch_series_detail(tmdb_id).await.2;
-        self.genre_cache.lock().await.put(key, genres.clone());
+        if self.transient_error_count() == errs_before {
+            self.genre_cache.lock().await.put(key, genres.clone());
+        }
         genres
     }
 
@@ -463,7 +515,7 @@ impl TmdbClient {
         let logged = match curl::send_logged(DOMAIN, builder).await {
             Ok(l) => l,
             Err(e) => {
-                note_tmdb_error("movie detail", &e);
+                self.note_error("movie detail", &e);
                 return (None, None, Vec::new());
             }
         };
@@ -487,15 +539,18 @@ impl TmdbClient {
                 (date, orig, genres)
             }
             Err(e) => {
-                note_tmdb_error("movie detail", &e);
+                self.note_error("movie detail", &e);
                 (None, None, Vec::new())
             }
         }
     }
 
     async fn fetch_movie_date(&self, tmdb_id: u64) -> Option<String> {
+        let errs_before = self.transient_error_count();
         let (date, _, genres) = self.fetch_movie_detail(tmdb_id).await;
-        self.genre_cache.lock().await.put((true, tmdb_id), genres);
+        if self.transient_error_count() == errs_before {
+            self.genre_cache.lock().await.put((true, tmdb_id), genres);
+        }
         date
     }
 
@@ -508,7 +563,7 @@ impl TmdbClient {
         let logged = match curl::send_logged(DOMAIN, builder).await {
             Ok(l) => l,
             Err(e) => {
-                note_tmdb_error("series detail", &e);
+                self.note_error("series detail", &e);
                 return (None, None, Vec::new());
             }
         };
@@ -532,15 +587,18 @@ impl TmdbClient {
                 (date, orig, genres)
             }
             Err(e) => {
-                note_tmdb_error("series detail", &e);
+                self.note_error("series detail", &e);
                 (None, None, Vec::new())
             }
         }
     }
 
     async fn fetch_series_date(&self, tmdb_id: u64) -> Option<String> {
+        let errs_before = self.transient_error_count();
         let (date, _, genres) = self.fetch_series_detail(tmdb_id).await;
-        self.genre_cache.lock().await.put((false, tmdb_id), genres);
+        if self.transient_error_count() == errs_before {
+            self.genre_cache.lock().await.put((false, tmdb_id), genres);
+        }
         date
     }
 
@@ -554,14 +612,14 @@ impl TmdbClient {
         let logged = match curl::send_logged(DOMAIN, builder).await {
             Ok(l) => l,
             Err(e) => {
-                note_tmdb_error("season detail", &e);
+                self.note_error("season detail", &e);
                 return None;
             }
         };
         match curl::json_logged::<TmdbSeasonDetail>(DOMAIN, logged).await {
             Ok(detail) => Some(detail.episodes),
             Err(e) => {
-                note_tmdb_error("season detail", &e);
+                self.note_error("season detail", &e);
                 None
             }
         }
@@ -579,7 +637,7 @@ impl TmdbClient {
         let logged = match curl::send_logged(DOMAIN, builder).await {
             Ok(l) => l,
             Err(e) => {
-                note_tmdb_error("episode detail", &e);
+                self.note_error("episode detail", &e);
                 return None;
             }
         };
@@ -603,7 +661,7 @@ impl TmdbClient {
                 date
             }
             Err(e) => {
-                note_tmdb_error("episode detail", &e);
+                self.note_error("episode detail", &e);
                 None
             }
         }
@@ -1024,5 +1082,63 @@ mod tests {
         );
         let date = client.movie_release_date(999).await;
         assert_eq!(date.as_deref(), Some("2010-01-23"));
+    }
+
+    #[tokio::test]
+    async fn saw_transient_error_tracks_5xx_only_not_401_or_404() {
+        let server_404 = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/movie/1"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server_404)
+            .await;
+        let c404 = make_client(&server_404).await;
+        assert!(c404.movie_release_date(1).await.is_none());
+        assert_eq!(c404.transient_error_count(), 0);
+
+        let server_401 = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/movie/2"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server_401)
+            .await;
+        let c401 = make_client(&server_401).await;
+        assert!(c401.movie_release_date(2).await.is_none());
+        assert_eq!(c401.transient_error_count(), 0);
+
+        let server_500 = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/movie/3"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server_500)
+            .await;
+        let c500 = make_client(&server_500).await;
+        let before = c500.transient_error_count();
+        assert!(c500.movie_release_date(3).await.is_none());
+        assert!(c500.transient_error_count() > before);
+        // Transient failure must not poison the LRU cache with `None`.
+        let before2 = c500.transient_error_count();
+        assert!(c500.movie_release_date(3).await.is_none());
+        assert!(c500.transient_error_count() > before2);
+    }
+
+    #[tokio::test]
+    async fn episode_air_date_does_not_cache_transient_failures() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let client = make_client(&server).await;
+        let before = client.transient_error_count();
+        assert!(client.episode_air_date(7, 1, 1).await.is_none());
+        let after_first = client.transient_error_count();
+        assert!(after_first > before);
+
+        // Neither the season key nor the episode key may be pinned to `None`
+        // by a transient failure, so the second call retries both lookups.
+        assert!(client.episode_air_date(7, 1, 1).await.is_none());
+        assert!(client.transient_error_count() > after_first);
     }
 }

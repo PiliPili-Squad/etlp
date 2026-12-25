@@ -997,11 +997,15 @@ pub async fn update_config_field(
                     .lock()
                     .ok()
                     .and_then(|guard| guard.as_ref().cloned());
-                if let Some(app_state) = app_state
-                    && let Ok(new_config) = load_or_default_config(&cfg_dir)
-                    && let Ok(mut cfg) = app_state.config.write()
-                {
-                    *cfg = new_config;
+                if let Some(app_state) = app_state {
+                    if let Ok(new_config) = load_or_default_config(&cfg_dir)
+                        && let Ok(mut cfg) = app_state.config.write()
+                    {
+                        *cfg = new_config;
+                    }
+                    if section == "bangumi" || section == "tmdb" {
+                        app_state.clear_bangumi_unmatched();
+                    }
                 }
             }
             Ok(())
@@ -1388,6 +1392,9 @@ async fn reload_config_locked(state: &GuiState) -> Result<(), String> {
                 .map_err(|e| format!("lock config: {e}"))?;
             *cfg = new_config;
         }
+        // Clear cached Bangumi Unmatched entries so reloaded mappings,
+        // fallback flags, or genre gates take effect immediately.
+        app_state.clear_bangumi_unmatched();
         {
             let mut http = app_state
                 .http_client
@@ -1643,17 +1650,15 @@ pub async fn refresh_trakt_auth(
             Ok(AUTH_VALID.to_owned())
         }
         Ok(false) => begin_trakt_device_flow(&app, api).await,
-        Err(
-            e @ (etlp_sync::SyncError::Io(_) | etlp_sync::SyncError::Json(_)),
-        ) => {
-            warn!("refresh_trakt_auth: local token/response error: {e}");
-            Err(format!("trakt auth failed: {e}"))
-        }
-        Err(e) => {
+        Err(etlp_sync::SyncError::InvalidRefreshToken) => {
             warn!(
-                "refresh_trakt_auth: token refresh failed, starting device flow: {e}"
+                "refresh_trakt_auth: refresh token rejected, starting device flow"
             );
             begin_trakt_device_flow(&app, api).await
+        }
+        Err(e) => {
+            warn!("refresh_trakt_auth: token refresh failed: {e}");
+            Err(format!("trakt auth failed: {e}"))
         }
     }
 }

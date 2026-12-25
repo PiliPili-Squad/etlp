@@ -1898,18 +1898,14 @@ async fn resolve_and_cache_show_target(
     show_ids: &mut etlp_sync::TraktIds,
     cache: &mut ShowIdsCache,
 ) -> Option<etlp_sync::TraktResolvedIds> {
-    if let (Some(trakt), Some(slug)) = (
-        show_ids.trakt,
-        show_ids
+    if let Some(trakt) = show_ids.trakt {
+        let slug = show_ids
             .slug
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty()),
-    ) {
-        return Some(etlp_sync::TraktResolvedIds {
-            trakt,
-            slug: Some(slug.to_owned()),
-        });
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        return Some(etlp_sync::TraktResolvedIds { trakt, slug });
     }
     let key = (!data.series_id.is_empty()).then(|| {
         (
@@ -2488,11 +2484,39 @@ fn collect_all_not_found_indices(
     (matched, has_unattributed)
 }
 
+#[derive(Hash, PartialEq, Eq)]
+struct TraktHistoryItemKey<'a> {
+    kind: u8,
+    trakt: Option<u64>,
+    tvdb: Option<u64>,
+    tmdb: Option<u64>,
+    imdb: Option<&'a str>,
+    episode: Option<(u32, u32)>,
+}
+
+fn trakt_history_item_key(
+    item: &etlp_sync::TraktHistoryItem,
+) -> TraktHistoryItemKey<'_> {
+    let kind = match item.kind {
+        etlp_sync::TraktItemKind::Movie => 0,
+        etlp_sync::TraktItemKind::Episode => 1,
+    };
+    TraktHistoryItemKey {
+        kind,
+        trakt: item.ids.trakt,
+        tvdb: item.ids.tvdb,
+        tmdb: item.ids.tmdb,
+        imdb: item.ids.imdb.as_deref().filter(|s| !s.is_empty()),
+        episode: item.episode.map(|e| (e.season, e.number)),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn finish_history_with_fallback(
     api: &etlp_sync::TraktApi,
     label: &str,
     retry_label: &str,
+    primary_items: &[etlp_sync::TraktHistoryItem],
     resp: &serde_json::Value,
     total_added: u64,
     primary_unattributed: bool,
@@ -2519,11 +2543,15 @@ async fn finish_history_with_fallback(
         );
     }
 
-    if !primary_ok_indices.is_empty()
-        && total_added < primary_ok_indices.len() as u64
-    {
-        // Fewer added items than remaining candidates (or total_added == 0
-        // with non-empty primary_ok_indices): do not mark unverified items done.
+    let unique_primary_ok = primary_ok_indices
+        .iter()
+        .filter_map(|&idx| primary_items.get(idx))
+        .map(trakt_history_item_key)
+        .collect::<std::collections::HashSet<_>>()
+        .len() as u64;
+    if !primary_ok_indices.is_empty() && total_added < unique_primary_ok {
+        // Fewer added items than distinct remaining candidates: do not mark
+        // unverified items done.
         for idx in primary_ok_indices {
             outcome.unmatched_indices.insert(idx);
         }
@@ -2565,18 +2593,24 @@ async fn finish_history_with_fallback(
                         if retry_nf_matched.contains(&local_i) {
                             outcome.unmatched_indices.insert(orig);
                         } else {
-                            ok_candidates.push(orig);
+                            ok_candidates.push((local_i, orig));
                         }
                     }
+                    let unique_retry_ok = ok_candidates
+                        .iter()
+                        .filter_map(|&(local_i, _)| fallback_items.get(local_i))
+                        .map(trakt_history_item_key)
+                        .collect::<std::collections::HashSet<_>>()
+                        .len() as u64;
                     if !ok_candidates.is_empty()
-                        && retry_added < ok_candidates.len() as u64
+                        && retry_added < unique_retry_ok
                     {
-                        for orig in ok_candidates {
+                        for (_, orig) in ok_candidates {
                             outcome.unmatched_indices.insert(orig);
                         }
                         outcome.had_global_unmatched = true;
                     } else {
-                        for orig in ok_candidates {
+                        for (_, orig) in ok_candidates {
                             outcome.succeeded_indices.insert(orig);
                         }
                         if retry_unattributed {
@@ -2662,6 +2696,7 @@ async fn add_history_with_fallback_tracked(
         api,
         "add to history",
         "history fallback",
+        &primary_items,
         &resp,
         total_added,
         all_nf_unattributed,
@@ -2738,6 +2773,7 @@ async fn add_backfill_history_with_fallback_tracked(
         api,
         "backfill",
         "backfill fallback",
+        &primary_items,
         &resp,
         total_added,
         all_nf_unattributed,
@@ -3765,8 +3801,14 @@ async fn sync_trakt(
         }
     }
 
-    let bf_outcome =
-        add_backfill_history_with_fallback_tracked(&api, &backfill_items).await;
+    let bf_outcome = if let Some(reason) = cur_outcome.primary_err {
+        HistoryBatchOutcome {
+            primary_err: Some(reason),
+            ..HistoryBatchOutcome::default()
+        }
+    } else {
+        add_backfill_history_with_fallback_tracked(&api, &backfill_items).await
+    };
     for (idx, (data, ep_idx, url)) in backfill_meta.into_iter().enumerate() {
         let tg = report.group_mut(data).trakt_mut();
         if tg.url.is_none() {
@@ -3951,6 +3993,10 @@ async fn sync_bangumi(
         String,
         Option<String>,
     > = std::collections::HashMap::new();
+    let mut series_lookup_errors: std::collections::HashMap<
+        String,
+        &'static str,
+    > = std::collections::HashMap::new();
 
     // In-pass scrape cache: search results and subject details are reused
     // across all entries in this sync call to avoid redundant HTTP requests.
@@ -3993,7 +4039,17 @@ async fn sync_bangumi(
                 debug!(item = %data.media_title, "bangumi: throttled, skip");
                 continue;
             };
+            let unmatched_key =
+                format!("bangumi:movie:{}:{}", data.netloc, data.item_id);
+            if state.is_bangumi_unmatched(&unmatched_key) {
+                debug!(
+                    item = %data.media_title,
+                    "bangumi: movie recently unmatched, skip"
+                );
+                continue;
+            }
             let series_provider_ids = std::collections::BTreeMap::new();
+            let tmdb_errs_before = tmdb.transient_error_count();
             let t = match resolve_bangumi_subject(
                 &api,
                 &tmdb,
@@ -4014,6 +4070,9 @@ async fn sync_bangumi(
             {
                 Ok(ResolveBangumiOutcome::Matched(t)) => t,
                 Ok(ResolveBangumiOutcome::Unmatched) => {
+                    if tmdb.transient_error_count() == tmdb_errs_before {
+                        state.mark_bangumi_unmatched(&unmatched_key);
+                    }
                     report
                         .group_mut(data)
                         .push_bangumi_unmatched(&data.provider_ids, None);
@@ -4155,7 +4214,7 @@ async fn sync_bangumi(
         let mut season_completed: Vec<(&PlaybackData, i64)> = Vec::new();
         let mut season_completed_guards: std::collections::HashMap<
             i64,
-            crate::state::SyncGuard,
+            Vec<crate::state::SyncGuard>,
         > = std::collections::HashMap::new();
         for e in &season_entries {
             let d = e.data;
@@ -4183,7 +4242,7 @@ async fn sync_bangumi(
                 state.try_begin_sync(&key, bangumi_window)
             {
                 season_completed.push((d, idx));
-                season_completed_guards.insert(idx, guard);
+                season_completed_guards.entry(idx).or_default().push(guard);
             } else {
                 debug!(item = %d.media_title, "bangumi: throttled, skip");
             }
@@ -4232,44 +4291,104 @@ async fn sync_bangumi(
         // `media_server_series_premiere` is the series' first air date read from
         // the Emby/Jellyfin series item (same request as the provider ids).
         // Non-Emby servers leave it `None` and fall back to TMDB downstream.
-        let (series_provider_ids, media_server_series_premiere) =
-            if (!mappings.is_empty() || title_fallback)
-                && !data.series_id.is_empty()
-                && data.server.is_emby_like()
-            {
-                if let (Some(ids), Some(prem)) = (
-                    series_provider_cache.get(&data.series_id),
-                    series_premiere_cache.get(&data.series_id),
-                ) {
-                    (ids.clone(), prem.clone())
-                } else {
-                    let base_url = format!("{}://{}", data.scheme, data.netloc);
-                    let emby = EmbyClient::new(
-                        state.http_client(),
-                        &base_url,
-                        &data.api_key,
-                        &data.user_id,
-                    );
-                    let item = emby.item(&data.series_id).await.ok();
-                    let ids = item
-                        .as_ref()
-                        .map(|i| i.provider_ids.clone())
-                        .unwrap_or_default();
-                    let prem = item
-                        .and_then(|i| i.premiere_date)
-                        .filter(|d| !d.is_empty());
-                    series_provider_cache
-                        .insert(data.series_id.clone(), ids.clone());
-                    series_premiere_cache
-                        .insert(data.series_id.clone(), prem.clone());
-                    (ids, prem)
-                }
+        let (
+            series_provider_ids,
+            media_server_series_premiere,
+            series_lookup_err,
+        ) = if (!mappings.is_empty() || title_fallback)
+            && !data.series_id.is_empty()
+            && data.server.is_emby_like()
+        {
+            if let (Some(ids), Some(prem)) = (
+                series_provider_cache.get(&data.series_id),
+                series_premiere_cache.get(&data.series_id),
+            ) {
+                (
+                    ids.clone(),
+                    prem.clone(),
+                    series_lookup_errors.get(&data.series_id).copied(),
+                )
             } else {
-                (std::collections::BTreeMap::new(), None)
+                let base_url = format!("{}://{}", data.scheme, data.netloc);
+                let emby = EmbyClient::new(
+                    state.http_client(),
+                    &base_url,
+                    &data.api_key,
+                    &data.user_id,
+                );
+                let (ids, prem, err_reason) = match emby
+                    .item(&data.series_id)
+                    .await
+                {
+                    Ok(item) => {
+                        let prem = item.premiere_date.filter(|d| !d.is_empty());
+                        (item.provider_ids, prem, None)
+                    }
+                    Err(e) => {
+                        let reason =
+                            crate::sync_notify::classify_media_server_error(&e);
+                        warn!(
+                            series_id = %data.series_id,
+                            reason,
+                            "bangumi: Emby series lookup failed: {e}"
+                        );
+                        (std::collections::BTreeMap::new(), None, Some(reason))
+                    }
+                };
+                series_provider_cache
+                    .insert(data.series_id.clone(), ids.clone());
+                series_premiere_cache
+                    .insert(data.series_id.clone(), prem.clone());
+                if let Some(reason) = err_reason {
+                    series_lookup_errors.insert(data.series_id.clone(), reason);
+                }
+                (ids, prem, err_reason)
+            }
+        } else {
+            (std::collections::BTreeMap::new(), None, None)
+        };
+
+        let tv_unmatched_key = |ep: i64| {
+            let series = if data.series_id.is_empty() {
+                &data.item_id
+            } else {
+                &data.series_id
             };
+            format!(
+                "bangumi:tv:{}:{series}:{:?}:{ep}",
+                data.netloc, data.season_number
+            )
+        };
+
+        // Keep watching-only misses isolated from completed/backfill keys so a
+        // silent below-threshold exit never suppresses the first completed
+        // episode's `Unmatched` report and `open_mapping` badge.
+        let watching_unmatched_key = |ep: i64| {
+            let series = if data.series_id.is_empty() {
+                &data.item_id
+            } else {
+                &data.series_id
+            };
+            format!(
+                "bangumi:watching:{}:{series}:{:?}:{ep}",
+                data.netloc, data.season_number
+            )
+        };
 
         // Nothing to mark: register the subject as "watching" (enabled above).
         if pending.is_empty() {
+            let watching_key = watching_unmatched_key(ep_index);
+            let completed_key = tv_unmatched_key(ep_index);
+            if state.is_bangumi_unmatched(&watching_key)
+                || state.is_bangumi_unmatched(&completed_key)
+            {
+                debug!(
+                    item = %data.media_title,
+                    "bangumi: watching-only episode recently unmatched, skip"
+                );
+                continue;
+            }
+            let tmdb_errs_before = tmdb.transient_error_count();
             match resolve_bangumi_subject(
                 &api,
                 &tmdb,
@@ -4320,12 +4439,26 @@ async fn sync_bangumi(
                     }
                 }
                 Ok(ResolveBangumiOutcome::Unmatched) => {
-                    report.group_mut(data).push_bangumi_unmatched(
-                        &series_provider_ids,
-                        data.season_number,
-                    );
+                    if let Some(reason) = series_lookup_err {
+                        report.group_mut(data).push_bangumi_error(reason);
+                    } else {
+                        // Below watched threshold with no pending backfill:
+                        // keep unmatched quiet (aligned with Trakt NoOp) and
+                        // only suppress repeated watching-only probes.
+                        if tmdb.transient_error_count() == tmdb_errs_before {
+                            state.mark_bangumi_unmatched(&watching_key);
+                        }
+                        debug!(
+                            item = %data.media_title,
+                            "bangumi: below threshold watching-only unmatched, skip"
+                        );
+                    }
                 }
-                Ok(ResolveBangumiOutcome::Skipped) => {}
+                Ok(ResolveBangumiOutcome::Skipped) => {
+                    if let Some(reason) = series_lookup_err {
+                        report.group_mut(data).push_bangumi_error(reason);
+                    }
+                }
                 Err(e) => {
                     report.group_mut(data).push_bangumi_error(
                         crate::sync_notify::classify_sync_error(&e),
@@ -4353,40 +4486,70 @@ async fn sync_bangumi(
 
         // Phase 1 — anchor episode's collection.
         if anchor_ep_index > 0 {
-            let phase1_target = match resolve_bangumi_subject(
-                &api,
-                &tmdb,
-                anchor_data,
-                anchor_ep_index,
-                anchor_data.premiere_date.clone(),
-                media_server_series_premiere.clone(),
-                title_fallback,
-                date_preference,
-                &genres,
-                &mappings,
-                &series_provider_ids,
-                &mut cache,
-                &cache_path,
-                &mut scrape_cache,
-            )
-            .await
-            {
-                Ok(ResolveBangumiOutcome::Matched(t)) => Some(t),
-                Ok(ResolveBangumiOutcome::Unmatched) => {
-                    report.group_mut(anchor_data).push_bangumi_unmatched(
-                        &series_provider_ids,
-                        anchor_data.season_number,
-                    );
-                    None
-                }
-                Ok(ResolveBangumiOutcome::Skipped) => None,
-                Err(e) => {
-                    report.group_mut(anchor_data).push_bangumi_error(
-                        crate::sync_notify::classify_sync_error(&e),
-                    );
-                    // Transient API error: abort this season instead of
-                    // re-hammering the failing search endpoint in Phase 2.
-                    continue;
+            let phase1_key = tv_unmatched_key(anchor_ep_index);
+            let phase1_target = if state.is_bangumi_unmatched(&phase1_key) {
+                debug!(
+                    item = %anchor_data.media_title,
+                    ep = anchor_ep_index,
+                    "bangumi: Phase 1 episode recently unmatched, skip"
+                );
+                None
+            } else {
+                let tmdb_errs_before = tmdb.transient_error_count();
+                match resolve_bangumi_subject(
+                    &api,
+                    &tmdb,
+                    anchor_data,
+                    anchor_ep_index,
+                    anchor_data.premiere_date.clone(),
+                    media_server_series_premiere.clone(),
+                    title_fallback,
+                    date_preference,
+                    &genres,
+                    &mappings,
+                    &series_provider_ids,
+                    &mut cache,
+                    &cache_path,
+                    &mut scrape_cache,
+                )
+                .await
+                {
+                    Ok(ResolveBangumiOutcome::Matched(t)) => Some(t),
+                    Ok(ResolveBangumiOutcome::Unmatched) => {
+                        if let Some(reason) = series_lookup_err {
+                            report
+                                .group_mut(anchor_data)
+                                .push_bangumi_error(reason);
+                        } else {
+                            if tmdb.transient_error_count() == tmdb_errs_before
+                            {
+                                state.mark_bangumi_unmatched(&phase1_key);
+                            }
+                            report
+                                .group_mut(anchor_data)
+                                .push_bangumi_unmatched(
+                                    &series_provider_ids,
+                                    anchor_data.season_number,
+                                );
+                        }
+                        None
+                    }
+                    Ok(ResolveBangumiOutcome::Skipped) => {
+                        if let Some(reason) = series_lookup_err {
+                            report
+                                .group_mut(anchor_data)
+                                .push_bangumi_error(reason);
+                        }
+                        None
+                    }
+                    Err(e) => {
+                        report.group_mut(anchor_data).push_bangumi_error(
+                            crate::sync_notify::classify_sync_error(&e),
+                        );
+                        // Transient API error: abort this season instead of
+                        // re-hammering the failing search endpoint in Phase 2.
+                        continue;
+                    }
                 }
             };
             if let Some(t) = phase1_target {
@@ -4404,8 +4567,10 @@ async fn sync_bangumi(
                 )
                 .await;
                 for &idx in &bf_res.consumed_indices {
-                    if let Some(guard) = season_completed_guards.remove(&idx) {
-                        guard.commit();
+                    if let Some(guards) = season_completed_guards.remove(&idx) {
+                        for guard in guards {
+                            guard.commit();
+                        }
                     }
                 }
                 let already_watched_current: Vec<i64> = bf_res
@@ -4494,7 +4659,18 @@ async fn sync_bangumi(
             ) else {
                 break;
             };
+            let phase2_key = tv_unmatched_key(rem_index);
+            if state.is_bangumi_unmatched(&phase2_key) {
+                debug!(
+                    item = %anchor_data.media_title,
+                    ep = rem_index,
+                    "bangumi: Phase 2 episode recently unmatched, skip"
+                );
+                let _ = pending.remove(&rem_index);
+                continue;
+            }
             let rem_date = pending.get(&rem_index).cloned().flatten();
+            let tmdb_errs_before = tmdb.transient_error_count();
             let t = match resolve_bangumi_subject(
                 &api,
                 &tmdb,
@@ -4515,14 +4691,28 @@ async fn sync_bangumi(
             {
                 Ok(ResolveBangumiOutcome::Matched(t)) => t,
                 Ok(ResolveBangumiOutcome::Unmatched) => {
-                    report.group_mut(anchor_data).push_bangumi_unmatched(
-                        &series_provider_ids,
-                        anchor_data.season_number,
-                    );
+                    if let Some(reason) = series_lookup_err {
+                        report
+                            .group_mut(anchor_data)
+                            .push_bangumi_error(reason);
+                    } else {
+                        if tmdb.transient_error_count() == tmdb_errs_before {
+                            state.mark_bangumi_unmatched(&phase2_key);
+                        }
+                        report.group_mut(anchor_data).push_bangumi_unmatched(
+                            &series_provider_ids,
+                            anchor_data.season_number,
+                        );
+                    }
                     let _ = pending.remove(&rem_index);
                     continue;
                 }
                 Ok(ResolveBangumiOutcome::Skipped) => {
+                    if let Some(reason) = series_lookup_err {
+                        report
+                            .group_mut(anchor_data)
+                            .push_bangumi_error(reason);
+                    }
                     let _ = pending.remove(&rem_index);
                     continue;
                 }
@@ -4549,8 +4739,10 @@ async fn sync_bangumi(
             )
             .await;
             for &idx in &bf_res.consumed_indices {
-                if let Some(guard) = season_completed_guards.remove(&idx) {
-                    guard.commit();
+                if let Some(guards) = season_completed_guards.remove(&idx) {
+                    for guard in guards {
+                        guard.commit();
+                    }
                 }
             }
             let already_watched_current: Vec<i64> = bf_res
@@ -7616,14 +7808,14 @@ mod tests {
             super::fetch_series_trakt_ids_cached(&state, &data, &mut cache1)
                 .await
                 .err(),
-            Some(crate::sync_notify::REASON_UNMATCHED)
+            Some(crate::sync_notify::REASON_MEDIA_SERVER_NOT_FOUND)
         );
         let mut cache2 = super::ShowIdsCache::new();
         assert_eq!(
             super::fetch_series_trakt_ids_cached(&state, &data, &mut cache2)
                 .await
                 .err(),
-            Some(crate::sync_notify::REASON_UNMATCHED)
+            Some(crate::sync_notify::REASON_MEDIA_SERVER_NOT_FOUND)
         );
     }
 
@@ -7656,7 +7848,7 @@ mod tests {
             super::fetch_series_trakt_ids_cached(&state, &data, &mut cache)
                 .await
                 .err(),
-            Some(crate::sync_notify::REASON_UNMATCHED)
+            Some(crate::sync_notify::REASON_MEDIA_SERVER_NOT_FOUND)
         );
         // A second lookup in the same settlement must reuse the memoized
         // failure without hitting the media server again.
@@ -7664,7 +7856,7 @@ mod tests {
             super::fetch_series_trakt_ids_cached(&state, &data, &mut cache)
                 .await
                 .err(),
-            Some(crate::sync_notify::REASON_UNMATCHED)
+            Some(crate::sync_notify::REASON_MEDIA_SERVER_NOT_FOUND)
         );
     }
 
@@ -8046,5 +8238,124 @@ mod tests {
                 SyncOutcome::Succeeded { target_title, .. } if target_title == "凡人修仙传 第一部"
             )
         ));
+    }
+
+    #[tokio::test]
+    async fn history_dedup_counts_duplicate_entries_once_when_added_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sync/history"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(
+                serde_json::json!({
+                    "added": { "movies": 0, "episodes": 1 },
+                    "not_found": { "movies": [], "shows": [], "episodes": [] }
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (state, dir) = test_state();
+        let token_path = dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+        let api = etlp_sync::TraktApi::new(
+            "cid",
+            "csec",
+            "user",
+            &token_path,
+            server.uri(),
+            etlp_sync::SyncProxy::default(),
+        )?;
+        let ep_data = PlaybackData {
+            server: Server::Emby,
+            scheme: "http".into(),
+            netloc: "emby.test".into(),
+            series_id: "77".into(),
+            season_number: Some(1),
+            index: Some(2),
+            item_type: "Episode".into(),
+            media_title: "Show S1E2".into(),
+            ..PlaybackData::default()
+        };
+        let item = etlp_sync::TraktHistoryItem {
+            kind: etlp_sync::TraktItemKind::Episode,
+            ids: etlp_sync::TraktIds {
+                tvdb: Some(5555),
+                ..Default::default()
+            },
+            episode: None,
+            watched_at: None,
+        };
+        let queued = vec![(&ep_data, item.clone()), (&ep_data, item)];
+        let mut cache = super::ShowIdsCache::new();
+
+        let outcome = super::add_history_with_fallback_tracked(
+            &state, &api, &queued, &mut cache,
+        )
+        .await;
+        assert!(outcome.primary_err.is_none());
+        assert!(!outcome.had_global_unmatched);
+        assert!(outcome.succeeded_indices.contains(&0));
+        assert!(outcome.succeeded_indices.contains(&1));
+        assert!(outcome.unmatched_indices.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolve_show_target_cached_short_circuits_without_slug()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search/tmdb/123456"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let (state, dir) = test_state();
+        let token_path = dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+        let api = etlp_sync::TraktApi::new(
+            "cid",
+            "csec",
+            "user",
+            &token_path,
+            server.uri(),
+            etlp_sync::SyncProxy::default(),
+        )?;
+        let data = PlaybackData {
+            scheme: "http".into(),
+            netloc: "emby.local:8096".into(),
+            series_id: "series-no-slug".into(),
+            ..PlaybackData::default()
+        };
+        let mut show_ids = etlp_sync::TraktIds {
+            trakt: Some(77777),
+            tmdb: Some(123456),
+            ..Default::default()
+        };
+        let mut cache = super::ShowIdsCache::new();
+
+        let resolved = super::resolve_and_cache_show_target(
+            &state,
+            &api,
+            &data,
+            &mut show_ids,
+            &mut cache,
+        )
+        .await;
+        assert_eq!(
+            resolved,
+            Some(etlp_sync::TraktResolvedIds {
+                trakt: 77777,
+                slug: None,
+            })
+        );
+        Ok(())
     }
 }

@@ -93,11 +93,23 @@ pub enum CollectionState {
     Dropped = 5,
 }
 
+/// Deserialize a string field where JSON `null` is treated as an empty string
+/// (Bangumi occasionally emits `"name_cn": null` instead of `""`).
+fn deserialize_null_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// A Bangumi subject (anime series, movie, etc.).
 #[derive(Debug, Clone, Deserialize)]
 pub struct BangumiSubject {
     pub id: u64,
     pub name: String,
+    #[serde(default, deserialize_with = "deserialize_null_string")]
     pub name_cn: String,
     /// Air date in `YYYY-MM-DD` format.
     pub date: Option<String>,
@@ -122,7 +134,7 @@ pub struct BangumiEpisode {
     #[serde(default)]
     pub name: String,
     /// Localised (Chinese) episode name.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_string")]
     pub name_cn: String,
 }
 
@@ -140,7 +152,7 @@ pub struct BangumiRelated {
     pub relation: String,
     #[serde(default)]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_string")]
     pub name_cn: String,
     #[serde(default, rename = "type")]
     pub subject_type: Option<u64>,
@@ -1003,7 +1015,7 @@ impl BangumiApi {
         struct Entry {
             id: u64,
             name: String,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "deserialize_null_string")]
             name_cn: String,
             /// Subject rank — absent (`null`) on unreleased / unrated entries.
             rank: Option<u32>,
@@ -1015,70 +1027,76 @@ impl BangumiApi {
             air_date: Option<String>,
         }
 
-        let page_val: serde_json::Value =
-            if let Some(cached) = self.cache.get(&cache_key).await {
-                cached
-            } else {
-                // V0 search path — url() already includes the /v0 prefix.
-                let url = format!(
-                    "{}/{PATH_SEARCH_SUBJECTS}?limit={limit}&offset=0",
-                    self.base_url.trim_end_matches('/')
+        let entries: Vec<Entry> = if let Some(cached) =
+            self.cache.get(&cache_key).await
+        {
+            let data_val = cached
+                .get("data")
+                .ok_or(SyncError::MissingField { field: "data" })?;
+            serde_json::from_value(data_val.clone()).inspect_err(|e| {
+                debug!(
+                    keyword,
+                    "bangumi: api_search cached data parse failed: {e}"
                 );
-                // Deliberately omit `sort` — BGM defaults to match ranking.
-                let mut air_date: Vec<String> = Vec::new();
-                if let Some(from) = air_date_from {
-                    air_date.push(format!(">={from}"));
-                }
-                if let Some(to) = air_date_to {
-                    air_date.push(format!("<={to}"));
-                }
-                let body = if air_date.is_empty() {
-                    serde_json::json!({
-                        "keyword": keyword.trim(),
-                        "filter": { "type": [2], "nsfw": true }
-                    })
-                } else {
-                    serde_json::json!({
-                        "keyword": keyword.trim(),
-                        "filter": {
-                            "type": [2],
-                            "nsfw": true,
-                            "air_date": air_date
-                        }
-                    })
-                };
-
-                // No auth header: v0 search rejects tokens with 400.
-                // Retry transient failures (429/502/503/504/timeout/connect)
-                // consistently with detail/episode/relation requests.
-                let resp = crate::curl::send_logged(
-                    DOMAIN,
-                    self.http
-                        .post(&url)
-                        .headers(self.anon_headers())
-                        .json(&body),
-                )
-                .await
-                .inspect_err(|e| {
-                    debug!(keyword, "bangumi: api_search failed: {e}");
-                })?;
-                let val: serde_json::Value =
-                    crate::curl::json_logged(DOMAIN, resp).await?;
-                // Validate `data` before inserting into the shared cache so a
-                // malformed HTTP 200 payload is never cached as empty.
-                let data_val = val
-                    .get("data")
-                    .ok_or(SyncError::MissingField { field: "data" })?;
-                let _: Vec<Entry> = serde_json::from_value(data_val.clone())
-                    .inspect_err(|e| {
-                        debug!(
-                            keyword,
-                            "bangumi: api_search data parse failed: {e}"
-                        );
-                    })?;
-                self.cache.insert(cache_key, val.clone()).await;
-                val
+            })?
+        } else {
+            // V0 search path — url() already includes the /v0 prefix.
+            let url = format!(
+                "{}/{PATH_SEARCH_SUBJECTS}?limit={limit}&offset=0",
+                self.base_url.trim_end_matches('/')
+            );
+            // Deliberately omit `sort` — BGM defaults to match ranking.
+            let mut air_date: Vec<String> = Vec::new();
+            if let Some(from) = air_date_from {
+                air_date.push(format!(">={from}"));
+            }
+            if let Some(to) = air_date_to {
+                air_date.push(format!("<={to}"));
+            }
+            let body = if air_date.is_empty() {
+                serde_json::json!({
+                    "keyword": keyword.trim(),
+                    "filter": { "type": [2], "nsfw": true }
+                })
+            } else {
+                serde_json::json!({
+                    "keyword": keyword.trim(),
+                    "filter": {
+                        "type": [2],
+                        "nsfw": true,
+                        "air_date": air_date
+                    }
+                })
             };
+
+            // No auth header: v0 search rejects tokens with 400.
+            // Retry transient failures (429/502/503/504/timeout/connect)
+            // consistently with detail/episode/relation requests.
+            let resp = crate::curl::send_logged(
+                DOMAIN,
+                self.http
+                    .post(&url)
+                    .headers(self.anon_headers())
+                    .json(&body),
+            )
+            .await
+            .inspect_err(|e| {
+                debug!(keyword, "bangumi: api_search failed: {e}");
+            })?;
+            let val: serde_json::Value =
+                crate::curl::json_logged(DOMAIN, resp).await?;
+            // Validate `data` before inserting into the shared cache so a
+            // malformed HTTP 200 payload is never cached as empty.
+            let data_val = val
+                .get("data")
+                .ok_or(SyncError::MissingField { field: "data" })?;
+            let parsed: Vec<Entry> = serde_json::from_value(data_val.clone())
+                .inspect_err(|e| {
+                debug!(keyword, "bangumi: api_search data parse failed: {e}");
+            })?;
+            self.cache.insert(cache_key, val).await;
+            parsed
+        };
 
         // Today as UNIX-days converted to a YYYY-MM-DD string; used to pass
         // the "rare new anime" exception for entries without rank or score.
@@ -1089,14 +1107,6 @@ impl BangumiApi {
                 .as_secs() as i64;
             days_to_date(secs / 86_400)
         })();
-
-        let data_val = page_val
-            .get("data")
-            .ok_or(SyncError::MissingField { field: "data" })?;
-        let entries: Vec<Entry> = serde_json::from_value(data_val.clone())
-            .inspect_err(|e| {
-                debug!(keyword, "bangumi: api_search data parse failed: {e}");
-            })?;
 
         let candidates: Vec<SubjectCandidate> = entries
             .into_iter()
@@ -2389,6 +2399,11 @@ pub async fn resolve_by_web_scrape_with_chain_result(
                 new_details,
             );
             hits = collect_air_date_hits(&ranked_diff, ep_date, scrape_cache);
+            // Drop missed different-worldview entries so dateless OVAs cannot
+            // flip `all_candidates_have_dates` to `false` or linger in fallback.
+            if hits.is_empty() {
+                details.truncate(before_diff_len);
+            }
         }
 
         // Fallback stage 2: Same Worldview (相同世界观, e.g. Toaru / Railgun)
@@ -2425,6 +2440,9 @@ pub async fn resolve_by_web_scrape_with_chain_result(
                 );
                 hits =
                     collect_air_date_hits(&ranked_same, ep_date, scrape_cache);
+                if hits.is_empty() {
+                    details.truncate(before_same_len);
+                }
             }
         }
     }
@@ -7308,6 +7326,102 @@ mod tests {
             search_floor_date: Some("invalid-date"),
             season_premiere_date: None,
             episode_air_date: Some("2024-01-01"),
+        };
+
+        let res =
+            resolve_by_web_scrape_with_chain_result(&req, &mut cache, &api)
+                .await
+                .unwrap();
+        assert_eq!(res, None);
+    }
+
+    #[tokio::test]
+    async fn search_subjects_and_subject_accept_null_name_cn() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "total": 1,
+                    "data": [{
+                        "id": 901,
+                        "name": "NullCnShow",
+                        "name_cn": null,
+                        "rank": 10,
+                        "rating": { "score": 7.5 }
+                    }]
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/901"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "id": 901,
+                    "name": "NullCnShow",
+                    "name_cn": null,
+                    "date": "2024-04-01",
+                    "platform": "TV"
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let cands = api
+            .search_subjects_api("NullCnShow", &["NullCnShow"], 10, None, None)
+            .await
+            .unwrap();
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands.first().map(|c| c.name.as_str()), Some("NullCnShow"));
+
+        let subj = api.get_subject(901).await.unwrap();
+        assert_eq!(subj.name_cn, "");
+    }
+
+    #[tokio::test]
+    async fn missed_worldview_without_dates_does_not_bypass_all_candidates_have_dates()
+     {
+        let server = MockServer::start().await;
+
+        // Root 5001 has dated episodes that do NOT match target air_date.
+        // Its `不同世界观` entry 5002 has NO episode air dates and must be
+        // truncated after missing so `all_candidates_have_dates` remains true.
+        mount_api_search(&server, vec![(5001, "DatedMain")]).await;
+        mount_api_subject(&server, 5001, "DatedMain", Some("2024-01-01")).await;
+        mount_api_episodes_with_dates(&server, 5001, vec![(1, "2024-01-01")])
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/5001/subjects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!([
+                    {
+                        "id": 5002,
+                        "name": "DatedMain OVA",
+                        "relation": "不同世界观",
+                        "type": 2
+                    }
+                ]),
+            ))
+            .mount(&server)
+            .await;
+        mount_api_subject(&server, 5002, "DatedMain OVA", Some("2024-01-01"))
+            .await;
+        mount_api_episodes(&server, 5002, vec![]).await;
+
+        let api = make_api(&server).await;
+        let mut cache = crate::bangumi_web::ScrapeCache::default();
+        let kws: &[&str] = &["DatedMain"];
+        let req = WebScrapeReq {
+            series: "DatedMain",
+            keywords: kws,
+            alt_titles: &[],
+            search_floor_date: Some("2024-01-01"),
+            season_premiere_date: Some("2024-01-01"),
+            episode_air_date: Some("2024-06-01"),
         };
 
         let res =

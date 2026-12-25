@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useI18n } from "../i18n";
@@ -152,6 +152,7 @@ export default function Overview({
     const [elapsed, setElapsed] = useState("");
     const [recentSyncs, setRecentSyncs] = useState<SyncRecord[]>([]);
     const [syncEnabled, setSyncEnabled] = useState(false);
+    const syncsEpochRef = useRef(0);
 
     const { downloading, progress, error: downloadErr, startInstall } = updateInstall;
 
@@ -186,21 +187,28 @@ export default function Overview({
 
     const refreshStatus = useCallback(async () => {
         try {
-            const [s, syncs] = await Promise.all([
-                invoke<ServerStatus>("get_server_status"),
-                invoke<SyncRecord[]>("get_recent_syncs"),
-            ]);
+            const s = await invoke<ServerStatus>("get_server_status");
             setStatus(s);
             syncUptime(s);
-            setRecentSyncs(syncs);
+        } catch {
+            /* ignore */
+        }
+        const epoch = syncsEpochRef.current;
+        try {
+            const syncs = await invoke<SyncRecord[]>("get_recent_syncs");
+            if (epoch === syncsEpochRef.current) {
+                setRecentSyncs(syncs);
+            }
         } catch {
             /* ignore */
         }
     }, [syncUptime]);
 
     const handleClearSyncs = useCallback(async () => {
+        syncsEpochRef.current += 1;
         try {
             await invoke("clear_recent_syncs");
+            syncsEpochRef.current += 1;
             setRecentSyncs([]);
         } catch {
             /* ignore */

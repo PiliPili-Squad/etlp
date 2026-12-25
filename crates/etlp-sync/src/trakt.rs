@@ -858,14 +858,14 @@ impl TraktApi {
         type_str: &str,
         ids: &TraktIds,
     ) -> Option<TraktResolvedIds> {
-        if let (Some(trakt), Some(slug)) = (
-            ids.trakt,
-            ids.slug.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-        ) {
-            return Some(TraktResolvedIds {
-                trakt,
-                slug: Some(slug.to_owned()),
-            });
+        if let Some(trakt) = ids.trakt {
+            let slug = ids
+                .slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            return Some(TraktResolvedIds { trakt, slug });
         }
         let lookups = [
             ("tvdb", ids.tvdb.map(|v| v.to_string())),
@@ -899,15 +899,7 @@ impl TraktApi {
                 }
             }
         }
-        ids.trakt.map(|trakt| TraktResolvedIds {
-            trakt,
-            slug: ids
-                .slug
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-        })
+        None
     }
 
     /// Fetch the authenticated user's watch history for a show.
@@ -1853,5 +1845,33 @@ mod tests {
         assert!(hist.tmdb_ids.contains(&7451589));
         assert!(hist.imdb_ids.contains("tt1234567"));
         assert!(hist.season_episodes.contains(&(1, 2)));
+    }
+
+    #[tokio::test]
+    async fn resolve_show_target_short_circuits_when_trakt_id_known_without_slug()
+     {
+        let server = MockServer::start().await;
+        // Must NOT call /search when numeric `trakt` ID is already present.
+        Mock::given(method("GET"))
+            .and(path("/search/tmdb/211089"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let mut api = make_api(&server).await;
+        api.token = Some(test_token());
+        let ids = TraktIds {
+            trakt: Some(202569),
+            tmdb: Some(211089),
+            ..Default::default()
+        };
+        assert_eq!(
+            api.resolve_show_target(&ids).await,
+            Some(TraktResolvedIds {
+                trakt: 202569,
+                slug: None,
+            })
+        );
     }
 }

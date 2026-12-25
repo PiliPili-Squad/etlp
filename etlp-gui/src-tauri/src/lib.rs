@@ -1352,14 +1352,14 @@ pub fn run() {
                         )
                     {
                         let app_handle = notify_app.clone();
-                        tauri::async_runtime::spawn_blocking(move || {
+                        drop(tauri::async_runtime::spawn_blocking(move || {
                             notify_with_mode(
                                 &app_handle,
                                 &formatted.title,
                                 &formatted.body,
                                 mode,
                             );
-                        });
+                        }));
                     }
                 }
             });

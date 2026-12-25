@@ -367,7 +367,7 @@ pub fn classify_media_server_error(err: &etlp_net::NetError) -> &'static str {
             "认证已过期"
         }
         etlp_net::NetError::Status { status, .. } if *status == 404 => {
-            REASON_UNMATCHED
+            REASON_MEDIA_SERVER_NOT_FOUND
         }
         etlp_net::NetError::Status { status, .. } if *status == 408 => {
             "请求超时"
@@ -383,6 +383,11 @@ pub fn classify_media_server_error(err: &etlp_net::NetError) -> &'static str {
 
 /// Return the standard concise reason when no Bangumi subject matched.
 pub const REASON_UNMATCHED: &str = "未匹配到条目（可加 ID 映射）";
+
+/// Return the standard concise reason when a media-server series lookup
+/// returns HTTP 404 (distinct from [`REASON_UNMATCHED`] because adding a
+/// Bangumi ID mapping cannot fix a missing media-server item).
+pub const REASON_MEDIA_SERVER_NOT_FOUND: &str = "媒体服务器条目不存在";
 
 /// Compress positive episode indices into sorted, deduplicated range segments
 /// (e.g. `[1, 2, 3, 5, 6]` → `["E1–E3", "E5–E6"]`).
@@ -539,14 +544,14 @@ fn format_display_current(current_summary: &str, chinese: bool) -> String {
 fn record_progress_segment(rec: &SyncRecord, chinese: bool) -> String {
     let watched = format_display_current(rec.watched_summary.trim(), chinese);
     if rec.is_movie {
-        return if watched.is_empty() {
-            if chinese {
-                "电影".to_owned()
-            } else {
-                "Movie".to_owned()
-            }
-        } else {
+        return if !watched.is_empty() {
             watched
+        } else if rec.has_failure() {
+            String::new()
+        } else if chinese {
+            "电影".to_owned()
+        } else {
+            "Movie".to_owned()
         };
     }
     match (rec.season_label.as_deref(), watched.is_empty()) {
@@ -863,6 +868,7 @@ pub fn format_notification(
                 backfill_summary,
                 backfill_count,
                 backfill_single_segment,
+                episodes_summary,
                 ..
             } = outcome
             {
@@ -874,6 +880,14 @@ pub fn format_notification(
                         seg.push(' ');
                     }
                     seg.push_str(&cur);
+                } else if *backfill_count == 0 && !episodes_summary.is_empty() {
+                    if !seg.is_empty() {
+                        seg.push(' ');
+                    }
+                    seg.push_str(&format_display_current(
+                        episodes_summary,
+                        chinese,
+                    ));
                 }
                 if let Some(bf) = format_toast_backfill(
                     backfill_summary,
@@ -1954,5 +1968,70 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(cross_lines.len(), 4);
         assert_eq!(cross_lines.first().copied(), Some("BGM ✓ 新剧 E12"));
+    }
+
+    #[test]
+    fn movie_only_failure_omits_movie_token_and_trakt_merge_uses_episodes_fallback()
+     {
+        let failed_movie = SyncBatchSummary {
+            timestamp_ms: 1,
+            items: vec![SyncRecord {
+                id: 1,
+                timestamp_ms: 1,
+                title: "某电影".to_owned(),
+                series_title: "某电影".to_owned(),
+                season_label: None,
+                watched_summary: String::new(),
+                backfill_count: 0,
+                is_movie: true,
+                results: vec![SyncPlatformResult {
+                    platform: SyncPlatform::Bangumi,
+                    outcome: SyncOutcome::Failed {
+                        target_title: "某电影".to_owned(),
+                        reason: "请求超时".to_owned(),
+                        url: None,
+                        open_mapping: false,
+                        mapping_hint: None,
+                    },
+                }],
+            }],
+        };
+        let n = format_notification(
+            &failed_movie,
+            SyncNotifyMode::FailureOnly,
+            true,
+        )
+        .unwrap();
+        assert_eq!(n.title, "同步异常 · 某电影");
+
+        let trakt_fallback = SyncBatchSummary {
+            timestamp_ms: 2,
+            items: vec![SyncRecord {
+                id: 2,
+                timestamp_ms: 2,
+                title: "剧集 S1".to_owned(),
+                series_title: "剧集".to_owned(),
+                season_label: Some("S1".to_owned()),
+                watched_summary: "E3".to_owned(),
+                backfill_count: 0,
+                is_movie: false,
+                results: vec![SyncPlatformResult {
+                    platform: SyncPlatform::Trakt,
+                    outcome: SyncOutcome::Succeeded {
+                        target_title: "剧集 S1".to_owned(),
+                        current_summary: String::new(),
+                        backfill_summary: String::new(),
+                        backfill_count: 0,
+                        backfill_single_segment: false,
+                        episodes_summary: "E3".to_owned(),
+                        url: None,
+                    },
+                }],
+            }],
+        };
+        let n2 =
+            format_notification(&trakt_fallback, SyncNotifyMode::All, true)
+                .unwrap();
+        assert_eq!(n2.body, "Trakt ✓ S1 E3");
     }
 }

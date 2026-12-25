@@ -24,6 +24,13 @@ struct RecentSyncEntry {
 
 type RecentSyncMap = Arc<RwLock<HashMap<String, RecentSyncEntry>>>;
 
+/// How long a deterministic Bangumi `Unmatched` result is negatively cached
+/// per item/episode so permanent misses do not re-run the full resolution chain
+/// or repeat failure notifications on every playback.
+const BANGUMI_UNMATCHED_TTL: Duration = Duration::from_secs(30 * 60);
+/// Upper bound on the in-memory Bangumi unmatched negative cache.
+const BANGUMI_UNMATCHED_CAP: usize = 1024;
+
 type TraktShowIdsCache =
     RwLock<HashMap<(String, String, String), (etlp_sync::TraktIds, Instant)>>;
 
@@ -134,6 +141,12 @@ pub struct AppState {
     /// endpoint supports `Fields=AlternateMediaSources` (collapsed shape),
     /// paired with the timestamp when recorded so negative entries can expire.
     pub alt_media_sources_support: RwLock<HashMap<String, (bool, Instant)>>,
+    /// Deterministic Bangumi `Unmatched` results cached with a short TTL so
+    /// permanently unresolvable items do not re-run the full search/chain
+    /// traversal or spam failure notifications on every playback. Cleared when
+    /// Bangumi mapping/matching settings change; transient errors are never
+    /// inserted here.
+    bangumi_unmatched: RwLock<HashMap<String, Instant>>,
     /// Optional host channel receiving aggregated Bangumi / Trakt sync batch
     /// outcomes. `None` in headless CLI mode.
     pub sync_notify_tx: RwLock<Option<crate::sync_notify::SyncNotifySender>>,
@@ -165,6 +178,7 @@ impl AppState {
             trakt_show_ids: RwLock::new(HashMap::new()),
             active_sessions: std::sync::Mutex::new(initial_sessions),
             alt_media_sources_support: RwLock::new(HashMap::new()),
+            bangumi_unmatched: RwLock::new(HashMap::new()),
             sync_notify_tx: RwLock::new(None),
         }
     }
@@ -267,40 +281,51 @@ impl AppState {
         })
     }
 
-    /// Whether syncing `key` should be skipped because it was already synced
-    /// within `window`.
-    ///
-    /// - When `window` is zero, throttling is disabled and this always returns
-    ///   `false` without mutating other keys.
-    /// - When `window` is `Duration::MAX`, `key` is deduplicated for the entire
-    ///   lifetime of this process (until restart).
-    /// - On a `false` return (not throttled) the call records `key`'s timestamp,
-    ///   so an immediate repeat for the same item is throttled. A poisoned lock
-    ///   fails open (returns `false`) so a lock error never blocks legitimate
-    ///   syncs.
-    pub fn sync_recently_done(&self, key: &str, window: Duration) -> bool {
-        if window.is_zero() {
-            return false;
-        }
-        let now = Instant::now();
-        let Ok(mut map) = self.recent_syncs.write() else {
+    /// Whether `key` is currently suppressed by the deterministic Bangumi
+    /// `Unmatched` TTL cache.
+    #[must_use]
+    pub fn is_bangumi_unmatched(&self, key: &str) -> bool {
+        self.is_bangumi_unmatched_at(key, Instant::now())
+    }
+
+    fn is_bangumi_unmatched_at(&self, key: &str, now: Instant) -> bool {
+        let Ok(map) = self.bangumi_unmatched.read() else {
             return false;
         };
-        if let Some(entry) = map.get(key)
-            && (entry.pending
-                || now.saturating_duration_since(entry.at) < window)
+        map.get(key).is_some_and(|at| {
+            now.saturating_duration_since(*at) < BANGUMI_UNMATCHED_TTL
+        })
+    }
+
+    /// Record a deterministic Bangumi `Unmatched` result for `key` with TTL
+    /// and bounded capacity.
+    pub fn mark_bangumi_unmatched(&self, key: &str) {
+        self.mark_bangumi_unmatched_at(key, Instant::now());
+    }
+
+    fn mark_bangumi_unmatched_at(&self, key: &str, now: Instant) {
+        let Ok(mut map) = self.bangumi_unmatched.write() else {
+            return;
+        };
+        map.retain(|_, at| {
+            now.saturating_duration_since(*at) < BANGUMI_UNMATCHED_TTL
+        });
+        if map.len() >= BANGUMI_UNMATCHED_CAP
+            && !map.contains_key(key)
+            && let Some(oldest) =
+                map.iter().min_by_key(|(_, at)| *at).map(|(k, _)| k.clone())
         {
-            return true;
+            map.remove(&oldest);
         }
-        map.insert(
-            key.to_owned(),
-            RecentSyncEntry {
-                at: now,
-                window,
-                pending: false,
-            },
-        );
-        false
+        map.insert(key.to_owned(), now);
+    }
+
+    /// Clear all cached Bangumi `Unmatched` entries (e.g. after editing
+    /// `bangumi.subject_map`).
+    pub fn clear_bangumi_unmatched(&self) {
+        if let Ok(mut map) = self.bangumi_unmatched.write() {
+            map.clear();
+        }
     }
 
     /// Look up whether `netloc` is known to support `AlternateMediaSources`.
@@ -433,26 +458,25 @@ mod tests {
     use std::time::Instant;
 
     #[test]
-    fn sync_recently_done_handles_max_zero_and_isolated_windows() {
+    fn bangumi_unmatched_ttl_and_clear() {
         let (state, _dir) = test_state();
+        let t0 = Instant::now();
 
-        // Duration::MAX blocks repeats for the lifetime of the process.
-        assert!(!state.sync_recently_done("trakt:h:1", Duration::MAX));
-        assert!(state.sync_recently_done("trakt:h:1", Duration::MAX));
+        assert!(!state.is_bangumi_unmatched_at("bangumi:movie:h:1", t0));
+        state.mark_bangumi_unmatched_at("bangumi:movie:h:1", t0);
+        assert!(state.is_bangumi_unmatched_at(
+            "bangumi:movie:h:1",
+            t0 + Duration::from_secs(60)
+        ));
+        // Expires after 30 minutes.
+        assert!(!state.is_bangumi_unmatched_at(
+            "bangumi:movie:h:1",
+            t0 + super::BANGUMI_UNMATCHED_TTL
+        ));
 
-        // Duration::ZERO never throttles and must not evict other keys.
-        assert!(!state.sync_recently_done("bangumi:h:1", Duration::ZERO));
-        assert!(!state.sync_recently_done("bangumi:h:1", Duration::ZERO));
-        assert!(state.sync_recently_done("trakt:h:1", Duration::MAX));
-
-        // A finite window throttles its own key without evicting others.
-        assert!(
-            !state.sync_recently_done("bangumi:h:2", Duration::from_secs(60))
-        );
-        assert!(
-            state.sync_recently_done("bangumi:h:2", Duration::from_secs(60))
-        );
-        assert!(state.sync_recently_done("trakt:h:1", Duration::MAX));
+        // Explicit invalidation clears active entries immediately.
+        state.clear_bangumi_unmatched();
+        assert!(!state.is_bangumi_unmatched_at("bangumi:movie:h:1", t0));
     }
 
     #[test]
