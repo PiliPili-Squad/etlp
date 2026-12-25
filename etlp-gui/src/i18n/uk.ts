@@ -5,8 +5,6 @@ export const uk: typeof zhCN = {
     ov_recent_sync: "Остання синхронізація",
     ov_recent_sync_clear: "Очистити",
     ov_recent_sync_empty: "Немає недавньої активності синхронізації",
-    ov_recent_sync_hint: "Натисніть на значок, щоб відкрити сторінку",
-    ov_recent_sync_errors: "{count} помил.",
     ov_recent_sync_completed: "Синхронізація перегляду",
     ov_recent_sync_backfill: "Доповнення історії",
     ov_recent_sync_already: "Вже переглянуто",

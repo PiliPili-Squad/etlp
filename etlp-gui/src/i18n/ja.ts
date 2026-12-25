@@ -5,8 +5,6 @@ export const ja: typeof zhCN = {
     ov_recent_sync: "最近の同期",
     ov_recent_sync_clear: "クリア",
     ov_recent_sync_empty: "最近の同期活動はありません",
-    ov_recent_sync_hint: "バッジをクリックしてページを開く",
-    ov_recent_sync_errors: "{count} 件のエラー",
     ov_recent_sync_completed: "視聴完了同期",
     ov_recent_sync_backfill: "履歴バックフィル",
     ov_recent_sync_already: "視聴済み",

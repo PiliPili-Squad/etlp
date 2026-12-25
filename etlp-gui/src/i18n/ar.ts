@@ -5,8 +5,6 @@ export const ar: typeof zhCN = {
     ov_recent_sync: "المزامنة الأخيرة",
     ov_recent_sync_clear: "مسح",
     ov_recent_sync_empty: "لا يوجد نشاط مزامنة حديث",
-    ov_recent_sync_hint: "انقر على الشارة لفتح الصفحة",
-    ov_recent_sync_errors: "{count} أخطاء",
     ov_recent_sync_completed: "مزامنة المشاهدة",
     ov_recent_sync_backfill: "مزامنة السجل",
     ov_recent_sync_already: "تمت المشاهدة مسبقاً",

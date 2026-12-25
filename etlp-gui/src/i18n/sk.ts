@@ -5,8 +5,6 @@ export const sk: typeof zhCN = {
     ov_recent_sync: "Posledná synchronizácia",
     ov_recent_sync_clear: "Vymazať",
     ov_recent_sync_empty: "Žiadna nedávna aktivita synchronizácie",
-    ov_recent_sync_hint: "Kliknutím na odznak otvoríte stránku",
-    ov_recent_sync_errors: "{count} chýb",
     ov_recent_sync_completed: "Synchronizácia pozretia",
     ov_recent_sync_backfill: "Doplnenie histórie",
     ov_recent_sync_already: "Už pozreté",

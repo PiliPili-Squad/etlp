@@ -5,8 +5,6 @@ export const tr: typeof zhCN = {
     ov_recent_sync: "Son Eşitleme",
     ov_recent_sync_clear: "Temizle",
     ov_recent_sync_empty: "Son eşitleme etkinliği yok",
-    ov_recent_sync_hint: "Sayfayı açmak için rozete tıklayın",
-    ov_recent_sync_errors: "{count} hata",
     ov_recent_sync_completed: "İzleme eşitlemesi",
     ov_recent_sync_backfill: "Geçmiş tamamlama",
     ov_recent_sync_already: "Zaten izlendi",

@@ -5,8 +5,6 @@ export const th: typeof zhCN = {
     ov_recent_sync: "การซิงค์ล่าสุด",
     ov_recent_sync_clear: "ล้าง",
     ov_recent_sync_empty: "ไม่มีการซิงค์ล่าสุด",
-    ov_recent_sync_hint: "คลิกป้ายเพื่อเปิดหน้าเว็บ",
-    ov_recent_sync_errors: "{count} ข้อผิดพลาด",
     ov_recent_sync_completed: "ซิงค์การรับชมแล้ว",
     ov_recent_sync_backfill: "ซิงค์ประวัติย้อนหลัง",
     ov_recent_sync_already: "ดูแล้ว",

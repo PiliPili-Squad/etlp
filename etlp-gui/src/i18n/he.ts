@@ -5,8 +5,6 @@ export const he: typeof zhCN = {
     ov_recent_sync: "סנכרון אחרון",
     ov_recent_sync_clear: "נקה",
     ov_recent_sync_empty: "אין פעילות סנכרון אחרונה",
-    ov_recent_sync_hint: "לחץ על תגית לפתיחת הדף",
-    ov_recent_sync_errors: "{count} שגיאות",
     ov_recent_sync_completed: "סנכרון צפייה",
     ov_recent_sync_backfill: "השלמת היסטוריה",
     ov_recent_sync_already: "נצפה כבר",

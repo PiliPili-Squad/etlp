@@ -297,6 +297,30 @@ pub fn bangumi_subject_url(subject_id: u64) -> String {
     format!("https://bgm.tv/subject/{subject_id}")
 }
 
+/// Build a Bangumi anime search fallback URL (`cat=2`, covering TV and movies)
+/// when subject search fails before locking a specific `subject_id`.
+///
+/// Returns `None` for blank keywords or path segments such as `.` / `..` that
+/// collapse or escape `/subject_search/`.
+#[must_use]
+pub fn bangumi_search_url(keyword: &str) -> Option<String> {
+    let trimmed = keyword.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut url = url::Url::parse("https://bgm.tv/subject_search").ok()?;
+    {
+        let mut segments = url.path_segments_mut().ok()?;
+        segments.push(trimmed);
+    }
+    let tail = url.path().strip_prefix("/subject_search/")?;
+    if tail.is_empty() {
+        return None;
+    }
+    url.set_query(Some("cat=2"));
+    Some(url.into())
+}
+
 /// Build a direct Trakt web page URL using canonical `slug` (preferred) or
 /// numeric `trakt` ID: `https://app.trakt.tv/{shows|movies}/{slug_or_id}`.
 ///
@@ -1066,7 +1090,7 @@ fn format_bgm_toast_line(
                     text.push_str(&bf);
                 }
             }
-            text.push('：');
+            text.push_str(" · ");
             text.push_str(reason);
             Some(text)
         }
@@ -1080,7 +1104,16 @@ fn format_bgm_toast_line(
                     && target_title.as_str() != rec.title.as_str()
                     && target_title.as_str() != rec.base_title());
             if show_target {
-                Some(format!("BGM ✗ {target_title}：{reason}"))
+                let label = if !single_show
+                    && (target_title.is_empty()
+                        || target_title.as_str() == rec.base_title())
+                    && !rec.title.is_empty()
+                {
+                    rec.title.as_str()
+                } else {
+                    target_title.as_str()
+                };
+                Some(format!("BGM ✗ {label} · {reason}"))
             } else {
                 Some(format!("BGM ✗ {reason}"))
             }
@@ -1205,7 +1238,7 @@ fn format_trakt_toast_line(
             if parts.is_empty() {
                 Some(format!("Trakt ⚠ {reason}"))
             } else {
-                Some(format!("Trakt ⚠ {}：{reason}", parts.join(" ")))
+                Some(format!("Trakt ⚠ {} · {reason}", parts.join(" ")))
             }
         }
         SyncOutcome::Failed {
@@ -1214,11 +1247,11 @@ fn format_trakt_toast_line(
             ..
         } => {
             if !single_show && !target_title.is_empty() {
-                Some(format!("Trakt ✗ {target_title}：{reason}"))
+                Some(format!("Trakt ✗ {target_title} · {reason}"))
             } else if let Some(season) =
                 rec.season_label.as_deref().filter(|_| !rec.is_movie)
             {
-                Some(format!("Trakt ✗ {season}：{reason}"))
+                Some(format!("Trakt ✗ {season} · {reason}"))
             } else {
                 Some(format!("Trakt ✗ {reason}"))
             }
@@ -1227,12 +1260,21 @@ fn format_trakt_toast_line(
 }
 
 /// Extract clean base media title without season suffix.
+///
+/// Prefers `series_name`; when absent, strips any `|` filename suffix carried
+/// by `media_title` (aligned with movie title normalization).
 #[must_use]
 pub fn media_base_title(series_name: &str, media_title: &str) -> String {
-    if !series_name.trim().is_empty() {
-        series_name.trim().to_owned()
+    let series = series_name.trim();
+    if !series.is_empty() {
+        return series.to_owned();
+    }
+    let media = media_title.trim();
+    let head = media.split('|').next().unwrap_or(media).trim();
+    if head.is_empty() {
+        media.to_owned()
     } else {
-        media_title.trim().to_owned()
+        head.to_owned()
     }
 }
 
@@ -1687,7 +1729,7 @@ mod tests {
             fo,
             Some(FormattedNotification {
                 title: "同步异常 · 药屋少女的呢喃 S1 E5".to_owned(),
-                body: "Trakt ✗ S1：请求超时".to_owned(),
+                body: "Trakt ✗ S1 · 请求超时".to_owned(),
             })
         );
         let all = format_notification(&mixed, SyncNotifyMode::All, true);
@@ -1695,7 +1737,7 @@ mod tests {
             all,
             Some(FormattedNotification {
                 title: "同步异常 · 药屋少女的呢喃 S1 E5".to_owned(),
-                body: "BGM ✓ 药屋少女的呢喃 E5 +2集\nTrakt ✗ S1：请求超时"
+                body: "BGM ✓ 药屋少女的呢喃 E5 +2集\nTrakt ✗ S1 · 请求超时"
                     .to_owned(),
             })
         );
@@ -2033,5 +2075,152 @@ mod tests {
             format_notification(&trakt_fallback, SyncNotifyMode::All, true)
                 .unwrap();
         assert_eq!(n2.body, "Trakt ✓ S1 E3");
+    }
+
+    #[test]
+    fn bangumi_search_url_encodes_safely_and_rejects_traversal() {
+        assert_eq!(bangumi_search_url(""), None);
+        assert_eq!(bangumi_search_url("   "), None);
+        assert_eq!(bangumi_search_url("."), None);
+        assert_eq!(bangumi_search_url(".."), None);
+        assert_eq!(
+            bangumi_search_url("铁旅！邂逅铁道少女").as_deref(),
+            Some(
+                "https://bgm.tv/subject_search/%E9%93%81%E6%97%85%EF%BC%81%E9%82%82%E9%80%85%E9%93%81%E9%81%93%E5%B0%91%E5%A5%B3?cat=2"
+            )
+        );
+        assert_eq!(
+            bangumi_search_url("Fate/Zero #1?a=1%20+b").as_deref(),
+            Some(
+                "https://bgm.tv/subject_search/Fate%2FZero%20%231%3Fa=1%2520+b?cat=2"
+            )
+        );
+        assert_eq!(
+            bangumi_search_url(".hidden").as_deref(),
+            Some("https://bgm.tv/subject_search/.hidden?cat=2")
+        );
+    }
+
+    #[test]
+    fn media_base_title_strips_pipe_when_series_name_missing() {
+        assert_eq!(media_base_title("  MyShow  ", "ignored|noise"), "MyShow");
+        assert_eq!(
+            media_base_title("   ", " Show Name | Show.S01E01.mkv "),
+            "Show Name"
+        );
+        assert_eq!(
+            media_base_title("", "|Show.S01E01.mkv"),
+            "|Show.S01E01.mkv"
+        );
+    }
+
+    #[test]
+    fn toast_failure_uses_middle_dot_and_preserves_multi_show_seasons() {
+        let single_locked = SyncBatchSummary {
+            timestamp_ms: 1,
+            items: vec![SyncRecord {
+                id: 1,
+                timestamp_ms: 1,
+                title: "铁旅！邂逅铁道少女 S1".to_owned(),
+                series_title: "铁旅！邂逅铁道少女".to_owned(),
+                season_label: Some("S1".to_owned()),
+                watched_summary: String::new(),
+                backfill_count: 0,
+                is_movie: false,
+                results: vec![SyncPlatformResult {
+                    platform: SyncPlatform::Bangumi,
+                    outcome: SyncOutcome::Failed {
+                        target_title: "铁旅！meet with 铁道少女".to_owned(),
+                        reason: "请求超时".to_owned(),
+                        url: Some("https://bgm.tv/subject/590553".to_owned()),
+                        open_mapping: false,
+                        mapping_hint: None,
+                    },
+                }],
+            }],
+        };
+        let n1 = format_notification(
+            &single_locked,
+            SyncNotifyMode::FailureOnly,
+            true,
+        )
+        .unwrap();
+        assert_eq!(n1.body, "BGM ✗ 铁旅！meet with 铁道少女 · 请求超时");
+
+        let multi_show = SyncBatchSummary {
+            timestamp_ms: 2,
+            items: vec![
+                SyncRecord {
+                    id: 1,
+                    timestamp_ms: 2,
+                    title: "ShowA S1".to_owned(),
+                    series_title: "ShowA".to_owned(),
+                    season_label: Some("S1".to_owned()),
+                    watched_summary: String::new(),
+                    backfill_count: 0,
+                    is_movie: false,
+                    results: vec![SyncPlatformResult {
+                        platform: SyncPlatform::Bangumi,
+                        outcome: SyncOutcome::Failed {
+                            target_title: "ShowA".to_owned(),
+                            reason: "请求超时".to_owned(),
+                            url: None,
+                            open_mapping: false,
+                            mapping_hint: None,
+                        },
+                    }],
+                },
+                SyncRecord {
+                    id: 2,
+                    timestamp_ms: 2,
+                    title: "ShowA S2".to_owned(),
+                    series_title: "ShowA".to_owned(),
+                    season_label: Some("S2".to_owned()),
+                    watched_summary: String::new(),
+                    backfill_count: 0,
+                    is_movie: false,
+                    results: vec![SyncPlatformResult {
+                        platform: SyncPlatform::Bangumi,
+                        outcome: SyncOutcome::Failed {
+                            target_title: "ShowA".to_owned(),
+                            reason: "请求超时".to_owned(),
+                            url: None,
+                            open_mapping: false,
+                            mapping_hint: None,
+                        },
+                    }],
+                },
+                SyncRecord {
+                    id: 3,
+                    timestamp_ms: 2,
+                    title: "ShowB S1".to_owned(),
+                    series_title: "ShowB".to_owned(),
+                    season_label: Some("S1".to_owned()),
+                    watched_summary: "E1".to_owned(),
+                    backfill_count: 0,
+                    is_movie: false,
+                    results: vec![SyncPlatformResult {
+                        platform: SyncPlatform::Trakt,
+                        outcome: SyncOutcome::Partial {
+                            target_title: "ShowB S1".to_owned(),
+                            current_summary: "E1".to_owned(),
+                            backfill_summary: String::new(),
+                            backfill_count: 0,
+                            backfill_single_segment: false,
+                            episodes_summary: "E1".to_owned(),
+                            url: None,
+                            reason: "请求超时".to_owned(),
+                        },
+                    }],
+                },
+            ],
+        };
+        let n2 =
+            format_notification(&multi_show, SyncNotifyMode::FailureOnly, true)
+                .unwrap();
+        assert!(n2.body.contains("BGM ✗ ShowA S1 · 请求超时"));
+        assert!(n2.body.contains("BGM ✗ ShowA S2 · 请求超时"));
+        assert!(n2.body.contains("Trakt ⚠ ShowB S1 E1 · 请求超时"));
+        assert!(!n2.body.contains('：'));
     }
 }

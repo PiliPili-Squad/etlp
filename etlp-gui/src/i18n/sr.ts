@@ -5,8 +5,6 @@ export const sr: typeof zhCN = {
     ov_recent_sync: "Nedavna sinhronizacija",
     ov_recent_sync_clear: "Očisti",
     ov_recent_sync_empty: "Nema nedavne aktivnosti sinhronizacije",
-    ov_recent_sync_hint: "Kliknite na oznaku da otvorite stranicu",
-    ov_recent_sync_errors: "{count} grešaka",
     ov_recent_sync_completed: "Sinhronizacija gledanja",
     ov_recent_sync_backfill: "Dopuna istorije",
     ov_recent_sync_already: "Već odgledano",

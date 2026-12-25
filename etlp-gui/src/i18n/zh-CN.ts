@@ -49,8 +49,6 @@ export const zhCN = {
     ov_recent_sync: "最近同步",
     ov_recent_sync_clear: "清空",
     ov_recent_sync_empty: "暂无同步记录",
-    ov_recent_sync_hint: "点击徽章直达网页",
-    ov_recent_sync_errors: "{count} 项异常",
     ov_recent_sync_completed: "完播同步",
     ov_recent_sync_backfill: "历史回填",
     ov_recent_sync_already: "已看过",

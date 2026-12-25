@@ -5,8 +5,6 @@ export const id: typeof zhCN = {
     ov_recent_sync: "Sinkronisasi Terbaru",
     ov_recent_sync_clear: "Hapus",
     ov_recent_sync_empty: "Tidak ada aktivitas sinkronisasi terbaru",
-    ov_recent_sync_hint: "Klik lencana untuk membuka halaman",
-    ov_recent_sync_errors: "{count} galat",
     ov_recent_sync_completed: "Sinkronisasi selesai",
     ov_recent_sync_backfill: "Pengisian riwayat",
     ov_recent_sync_already: "Sudah ditonton",

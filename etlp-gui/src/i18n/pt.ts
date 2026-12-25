@@ -5,8 +5,6 @@ export const pt: typeof zhCN = {
     ov_recent_sync: "Sincronização recente",
     ov_recent_sync_clear: "Limpar",
     ov_recent_sync_empty: "Nenhuma atividade de sincronização recente",
-    ov_recent_sync_hint: "Clique no selo para abrir a página",
-    ov_recent_sync_errors: "{count} erro(s)",
     ov_recent_sync_completed: "Sincronização concluída",
     ov_recent_sync_backfill: "Preenchimento de histórico",
     ov_recent_sync_already: "Já assistido",

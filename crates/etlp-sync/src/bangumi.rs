@@ -1800,6 +1800,62 @@ async fn load_subject_detail(
     Ok(detail)
 }
 
+/// Already-locked Bangumi root subject retained when a subsequent resolution
+/// request fails (e.g. detail/episode fetch or chain expansion timeout).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedSubjectHint {
+    pub subject_id: u64,
+    pub title: String,
+}
+
+/// Resolution error returned by [`resolve_by_web_scrape_with_context`],
+/// preserving any already-locked root subject alongside the underlying error.
+#[derive(Debug)]
+pub struct BangumiResolveError {
+    pub error: SyncError,
+    pub locked_subject: Option<LockedSubjectHint>,
+}
+
+impl BangumiResolveError {
+    fn unlinked(error: SyncError) -> Self {
+        Self {
+            error,
+            locked_subject: None,
+        }
+    }
+
+    fn with_hint(
+        error: SyncError,
+        locked_subject: Option<LockedSubjectHint>,
+    ) -> Self {
+        Self {
+            error,
+            locked_subject,
+        }
+    }
+}
+
+impl std::fmt::Display for BangumiResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for BangumiResolveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+fn subject_hint_from_detail(
+    detail: Option<&crate::bangumi_web::SubjectDetail>,
+) -> Option<LockedSubjectHint> {
+    detail.map(|d| LockedSubjectHint {
+        subject_id: d.subject_id,
+        title: d.name.clone(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn search_and_collect_keyword_v0(
     keyword: &str,
@@ -1810,7 +1866,7 @@ async fn search_and_collect_keyword_v0(
     apply_root_gate: bool,
     seen: &mut std::collections::HashSet<u64>,
     collected: &mut CollectedStage,
-) -> Result<()> {
+) -> std::result::Result<(), BangumiResolveError> {
     use std::collections::hash_map::Entry;
 
     let (air_date_from, air_date_to) = air_dates;
@@ -1829,7 +1885,8 @@ async fn search_and_collect_keyword_v0(
                 air_date_from,
                 air_date_to,
             )
-            .await?;
+            .await
+            .map_err(BangumiResolveError::unlinked)?;
         e.insert(results);
     }
     let candidates = scrape_cache
@@ -1860,8 +1917,17 @@ async fn search_and_collect_keyword_v0(
         return Ok(());
     }
     if seen.insert(first.subject_id) {
-        let d =
-            load_subject_detail(api, first.subject_id, scrape_cache).await?;
+        let d = load_subject_detail(api, first.subject_id, scrape_cache)
+            .await
+            .map_err(|error| {
+                BangumiResolveError::with_hint(
+                    error,
+                    Some(LockedSubjectHint {
+                        subject_id: first.subject_id,
+                        title: first.name.clone(),
+                    }),
+                )
+            })?;
         info!(
             subject_id = d.subject_id,
             name = %d.name,
@@ -1893,7 +1959,7 @@ async fn collect_details(
     air_date_from: Option<&str>,
     air_date_to: Option<&str>,
     apply_root_gate: bool,
-) -> Result<CollectedStage> {
+) -> std::result::Result<CollectedStage, BangumiResolveError> {
     let all_keywords: Vec<&str> = keywords
         .iter()
         .copied()
@@ -2710,6 +2776,20 @@ pub async fn resolve_by_web_scrape_with_chain_result(
     scrape_cache: &mut crate::bangumi_web::ScrapeCache,
     api: &BangumiApi,
 ) -> Result<Option<u64>> {
+    resolve_by_web_scrape_with_context(req, scrape_cache, api)
+        .await
+        .map_err(|e| e.error)
+}
+
+/// Resolve a Bangumi subject ID for the given [`WebScrapeReq`], returning a
+/// [`BangumiResolveError`] that retains any already-locked root subject when a
+/// post-lock request fails (detail/episode fetch, chain probe, worldview, or
+/// deferred candidate lookup).
+pub async fn resolve_by_web_scrape_with_context(
+    req: &WebScrapeReq<'_>,
+    scrape_cache: &mut crate::bangumi_web::ScrapeCache,
+    api: &BangumiApi,
+) -> std::result::Result<Option<u64>, BangumiResolveError> {
     // Search window: the series' first air date when available, else the
     // current season's premiere, widened to `floor ± 2 days`. Anchoring on the
     // franchise premiere keeps the franchise's earliest subject as the root;
@@ -2837,6 +2917,7 @@ pub async fn resolve_by_web_scrape_with_chain_result(
 
     // Step 3: Directional hop-by-hop probe along `续集` or `前传` based on
     // whether `ep_date` is later or earlier than the root subject's start.
+    let root_hint = subject_hint_from_detail(details.first());
     if let Some(root) = details.first().cloned() {
         let direction = match (
             date_to_days(ep_date),
@@ -2861,7 +2942,8 @@ pub async fn resolve_by_web_scrape_with_chain_result(
             &mut details,
             scrape_cache,
         )
-        .await?
+        .await
+        .map_err(|e| BangumiResolveError::with_hint(e, root_hint.clone()))?
         {
             DirectionalOutcome::Matched(id) => return Ok(Some(id)),
             DirectionalOutcome::Ambiguous => return Ok(None),
@@ -2872,7 +2954,9 @@ pub async fn resolve_by_web_scrape_with_chain_result(
     // Step 4a: Dead-end fallback — expand the locked root's full prequel/sequel/
     // alt-adaptation chain FIRST (before touching deferred candidates) so
     // deferred entries can never exhaust `MAX_CHAIN_SUBJECTS` (30).
-    enrich_with_chain(api, &mut details, scrape_cache).await?;
+    enrich_with_chain(api, &mut details, scrape_cache)
+        .await
+        .map_err(|e| BangumiResolveError::with_hint(e, root_hint.clone()))?;
 
     info!(
         series = req.series,
@@ -2911,7 +2995,8 @@ pub async fn resolve_by_web_scrape_with_chain_result(
             scrape_cache,
             &mut visited,
         )
-        .await?;
+        .await
+        .map_err(|e| BangumiResolveError::with_hint(e, root_hint.clone()))?;
 
         if !diff_wv.is_empty() {
             info!(
@@ -2951,7 +3036,10 @@ pub async fn resolve_by_web_scrape_with_chain_result(
                 scrape_cache,
                 &mut visited,
             )
-            .await?;
+            .await
+            .map_err(|e| {
+                BangumiResolveError::with_hint(e, root_hint.clone())
+            })?;
 
             if !same_wv.is_empty() {
                 info!(
@@ -3008,8 +3096,11 @@ pub async fn resolve_by_web_scrape_with_chain_result(
             .collect();
 
         for cand in eligible {
-            let d =
-                load_subject_detail(api, cand.subject_id, scrape_cache).await?;
+            let d = load_subject_detail(api, cand.subject_id, scrape_cache)
+                .await
+                .map_err(|e| {
+                    BangumiResolveError::with_hint(e, root_hint.clone())
+                })?;
             details.push(d);
         }
 
@@ -8845,5 +8936,297 @@ mod tests {
             .unwrap();
         assert!(first.is_empty());
         assert!(second.is_empty());
+    }
+
+    #[tokio::test]
+    async fn resolve_with_context_keeps_low_score_stage1_root_on_detail_error()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "total": 1,
+                    "data": [{
+                        "id": 590553,
+                        "name": "てつりょー！meet with 鉄道むすめ",
+                        "name_cn": "铁旅！meet with 铁道少女",
+                        "air_date": "2026-10-09",
+                        "rank": 100
+                    }]
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // HTTP 400 fails immediately without retries or legacy fallback.
+        Mock::given(method("GET"))
+            .and(path("/subjects/590553"))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let mut cache = crate::bangumi_web::ScrapeCache::default();
+        let req = WebScrapeReq {
+            series: "铁旅！邂逅铁道少女",
+            keywords: &["铁旅！邂逅铁道少女"],
+            alt_titles: &[],
+            search_floor_date: Some("2026-10-09"),
+            season_premiere_date: Some("2026-10-09"),
+            episode_air_date: Some("2026-12-04"),
+        };
+
+        let Err(err) =
+            resolve_by_web_scrape_with_context(&req, &mut cache, &api).await
+        else {
+            return Err("expected BangumiResolveError".into());
+        };
+        assert_eq!(
+            err.locked_subject,
+            Some(LockedSubjectHint {
+                subject_id: 590553,
+                title: "铁旅！meet with 铁道少女".to_owned(),
+            })
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolve_with_context_returns_no_hint_on_search_error()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let mut cache = crate::bangumi_web::ScrapeCache::default();
+        let req = WebScrapeReq {
+            series: "SearchFail",
+            keywords: &["SearchFail"],
+            alt_titles: &[],
+            search_floor_date: Some("2024-05-01"),
+            season_premiere_date: Some("2024-05-01"),
+            episode_air_date: Some("2024-05-01"),
+        };
+
+        let Err(err) =
+            resolve_by_web_scrape_with_context(&req, &mut cache, &api).await
+        else {
+            return Err("expected BangumiResolveError".into());
+        };
+        assert_eq!(err.locked_subject, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolve_with_context_keeps_root_on_step3_and_step4_errors()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let expected_hint = Some(LockedSubjectHint {
+            subject_id: 100,
+            title: "RootShow".to_owned(),
+        });
+        let req = WebScrapeReq {
+            series: "RootShow",
+            keywords: &["RootShow"],
+            alt_titles: &[],
+            search_floor_date: Some("2024-01-01"),
+            season_premiere_date: Some("2025-01-01"),
+            episode_air_date: Some("2025-01-01"),
+        };
+
+        // Helper closure-free setup per case:
+        // Case 1: Step 3 probe_chain_directionally fails on related endpoint
+        let s1 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "total": 1,
+                    "data": [{ "id": 100, "name": "RootShow", "name_cn": "RootShow", "air_date": "2024-01-01", "rank": 10 }]
+                }),
+            ))
+            .mount(&s1)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "id": 100, "name": "RootShow", "name_cn": "RootShow", "date": "2024-01-01" }),
+            ))
+            .mount(&s1)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/episodes"))
+            .and(query_param("subject_id", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "total": 1, "data": [{ "id": 1, "sort": 1.0, "ep": 1.0, "name": "E1", "name_cn": "", "airdate": "2024-01-01" }] }),
+            ))
+            .mount(&s1)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/100/subjects"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&s1)
+            .await;
+        let a1 = make_api(&s1).await;
+        let mut c1 = crate::bangumi_web::ScrapeCache::default();
+        let Err(e1) =
+            resolve_by_web_scrape_with_context(&req, &mut c1, &a1).await
+        else {
+            return Err("case 1 expected err".into());
+        };
+        assert_eq!(e1.locked_subject, expected_hint);
+
+        // Case 2: Step 4a enrich_with_chain fails loading a prequel detail
+        let s2 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "total": 1,
+                    "data": [{ "id": 100, "name": "RootShow", "name_cn": "RootShow", "air_date": "2024-01-01", "rank": 10 }]
+                }),
+            ))
+            .mount(&s2)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "id": 100, "name": "RootShow", "name_cn": "RootShow", "date": "2024-01-01" }),
+            ))
+            .mount(&s2)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/episodes"))
+            .and(query_param("subject_id", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "total": 1, "data": [{ "id": 1, "sort": 1.0, "ep": 1.0, "name": "E1", "name_cn": "", "airdate": "2024-01-01" }] }),
+            ))
+            .mount(&s2)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/100/subjects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!([{ "id": 200, "type": 2, "relation": "前传" }]),
+            ))
+            .mount(&s2)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/200"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&s2)
+            .await;
+        let a2 = make_api(&s2).await;
+        let mut c2 = crate::bangumi_web::ScrapeCache::default();
+        let Err(e2) =
+            resolve_by_web_scrape_with_context(&req, &mut c2, &a2).await
+        else {
+            return Err("case 2 expected err".into());
+        };
+        assert_eq!(e2.locked_subject, expected_hint);
+
+        // Case 3: Step 4b worldview expansion fails loading a different-worldview detail
+        let s3 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "total": 1,
+                    "data": [{ "id": 100, "name": "RootShow", "name_cn": "RootShow", "air_date": "2024-01-01", "rank": 10 }]
+                }),
+            ))
+            .mount(&s3)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "id": 100, "name": "RootShow", "name_cn": "RootShow", "date": "2024-01-01" }),
+            ))
+            .mount(&s3)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/episodes"))
+            .and(query_param("subject_id", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "total": 1, "data": [{ "id": 1, "sort": 1.0, "ep": 1.0, "name": "E1", "name_cn": "", "airdate": "2024-01-01" }] }),
+            ))
+            .mount(&s3)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/100/subjects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!([{ "id": 300, "type": 2, "relation": "不同世界观" }]),
+            ))
+            .mount(&s3)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/300"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&s3)
+            .await;
+        let a3 = make_api(&s3).await;
+        let mut c3 = crate::bangumi_web::ScrapeCache::default();
+        let Err(e3) =
+            resolve_by_web_scrape_with_context(&req, &mut c3, &a3).await
+        else {
+            return Err("case 3 expected err".into());
+        };
+        assert_eq!(e3.locked_subject, expected_hint);
+
+        // Case 4: Step 4c deferred candidate lookup fails
+        let s4 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "total": 2,
+                    "data": [
+                        { "id": 100, "name": "RootShow", "name_cn": "RootShow", "air_date": "2024-01-01", "rank": 10 },
+                        { "id": 400, "name": "RootShow 2", "name_cn": "RootShow 2", "air_date": "2024-01-02", "rank": 11 }
+                    ]
+                }),
+            ))
+            .mount(&s4)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "id": 100, "name": "RootShow", "name_cn": "RootShow", "date": "2024-01-01" }),
+            ))
+            .mount(&s4)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/episodes"))
+            .and(query_param("subject_id", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "total": 1, "data": [{ "id": 1, "sort": 1.0, "ep": 1.0, "name": "E1", "name_cn": "", "airdate": "2024-01-01" }] }),
+            ))
+            .mount(&s4)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/100/subjects"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&s4)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/400"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&s4)
+            .await;
+        let a4 = make_api(&s4).await;
+        let mut c4 = crate::bangumi_web::ScrapeCache::default();
+        let Err(e4) =
+            resolve_by_web_scrape_with_context(&req, &mut c4, &a4).await
+        else {
+            return Err("case 4 expected err".into());
+        };
+        assert_eq!(e4.locked_subject, expected_hint);
+
+        Ok(())
     }
 }

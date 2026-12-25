@@ -1837,23 +1837,6 @@ body.platform-windows .content {
     gap: 12px;
 }
 
-.recent-sync-hint {
-    font-size: 11.5px;
-    color: var(--text-3);
-}
-
-.recent-sync-err-badge {
-    display: inline-flex;
-    align-items: center;
-    padding: 1px 8px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--red);
-    background: var(--red-soft);
-    border: 1px solid color-mix(in srgb, var(--red) 30%, transparent);
-}
-
 .recent-sync-clear {
     background: transparent;
     border: none;
@@ -2031,16 +2014,23 @@ body.platform-windows .content {
     cursor: pointer;
 }
 
-.recent-sync-pill.is-ok {
+.recent-sync-pill.is-link:focus-visible {
+    outline: none;
+}
+
+.recent-sync-pill.is-ok,
+.recent-sync-pill.is-partial,
+.recent-sync-pill.is-fail {
     color: var(--text-2);
     background: var(--surface-alt);
     border-color: color-mix(in srgb, var(--text-3) 26%, transparent);
 }
 
-.recent-sync-pill.is-ok.is-link:hover {
-    color: var(--accent);
-    background: var(--accent-soft);
-    border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+.recent-sync-pill.is-ok.is-link:hover,
+.recent-sync-pill.is-ok.is-link:focus-visible {
+    color: var(--green);
+    background: var(--green-soft);
+    border-color: color-mix(in srgb, var(--green) 42%, transparent);
 }
 
 .recent-sync-pill.is-already {
@@ -2049,30 +2039,24 @@ body.platform-windows .content {
     border-color: color-mix(in srgb, var(--text-3) 18%, transparent);
 }
 
-.recent-sync-pill.is-already.is-link:hover {
+.recent-sync-pill.is-already.is-link:hover,
+.recent-sync-pill.is-already.is-link:focus-visible {
     color: var(--text);
     background: var(--surface-alt);
     border-color: color-mix(in srgb, var(--text-2) 38%, transparent);
 }
 
-.recent-sync-pill.is-partial {
+.recent-sync-pill.is-partial.is-link:hover,
+.recent-sync-pill.is-partial.is-link:focus-visible {
     color: var(--yellow);
     background: var(--yellow-soft);
-    border-color: color-mix(in srgb, var(--yellow) 32%, transparent);
+    border-color: color-mix(in srgb, var(--yellow) 42%, transparent);
 }
 
-.recent-sync-pill.is-partial.is-link:hover {
-    background: color-mix(in srgb, var(--yellow) 18%, transparent);
-}
-
-.recent-sync-pill.is-fail {
+.recent-sync-pill.is-fail.is-link:hover,
+.recent-sync-pill.is-fail.is-link:focus-visible {
     color: var(--red);
     background: var(--red-soft);
-    border-color: color-mix(in srgb, var(--red) 30%, transparent);
-}
-
-.recent-sync-pill.is-fail.is-link:hover {
-    background: color-mix(in srgb, var(--red) 18%, transparent);
     border-color: color-mix(in srgb, var(--red) 45%, transparent);
 }
 

@@ -5,8 +5,6 @@ export const ru: typeof zhCN = {
     ov_recent_sync: "Последняя синхронизация",
     ov_recent_sync_clear: "Очистить",
     ov_recent_sync_empty: "Нет недавней активности синхронизации",
-    ov_recent_sync_hint: "Нажмите на значок, чтобы открыть страницу",
-    ov_recent_sync_errors: "{count} ошиб.",
     ov_recent_sync_completed: "Синхронизация просмотра",
     ov_recent_sync_backfill: "Дозаполнение истории",
     ov_recent_sync_already: "Уже просмотрено",

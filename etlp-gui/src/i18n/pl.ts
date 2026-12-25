@@ -5,8 +5,6 @@ export const pl: typeof zhCN = {
     ov_recent_sync: "Ostatnia synchronizacja",
     ov_recent_sync_clear: "Wyczyść",
     ov_recent_sync_empty: "Brak ostatniej aktywności synchronizacji",
-    ov_recent_sync_hint: "Kliknij plakietkę, aby otworzyć stronę",
-    ov_recent_sync_errors: "{count} błędy",
     ov_recent_sync_completed: "Synchronizacja obejrzanych",
     ov_recent_sync_backfill: "Uzupełnienie historii",
     ov_recent_sync_already: "Już obejrzane",

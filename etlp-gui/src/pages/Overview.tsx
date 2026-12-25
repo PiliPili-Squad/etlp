@@ -104,6 +104,20 @@ function displayEpisodeToken(token: string, t: ReturnType<typeof useI18n>): stri
     return token === "电影" ? t("ov_recent_sync_movie") : token;
 }
 
+const BGM_SEARCH_PREFIX = "https://bgm.tv/subject_search/";
+
+function formatSyncPillTooltip(url: string): string {
+    if (!url.startsWith(BGM_SEARCH_PREFIX)) {
+        return url;
+    }
+    try {
+        const parsed = new URL(url);
+        return `${parsed.origin}${decodeURIComponent(parsed.pathname)}${parsed.search}${parsed.hash}`;
+    } catch {
+        return url;
+    }
+}
+
 /** Whole-number percent for a progress frame, or null when indeterminate. */
 function progressPercent(p: UpdateProgressEvent | null): number | null {
     if (!p || p.total <= 0) return null;
@@ -422,38 +436,23 @@ export default function Overview({
             {/* Recent syncs (shown when at least one sync platform is enabled) */}
             {syncEnabled && (
                 <div className="overview-hero">
-                    {(() => {
-                        const errorCount = recentSyncs.filter(recordHasFailure).length;
-                        return (
-                            <div className="overview-hero-header recent-sync-header">
-                                <div className="recent-sync-header-left">
-                                    <div className="overview-hero-title">
-                                        {t("ov_recent_sync")}
-                                    </div>
-                                    {errorCount > 0 && (
-                                        <span className="recent-sync-err-badge">
-                                            {t("ov_recent_sync_errors", {
-                                                count: String(errorCount),
-                                            })}
-                                        </span>
-                                    )}
-                                </div>
-                                {recentSyncs.length > 0 && (
-                                    <div className="recent-sync-header-right">
-                                        <span className="recent-sync-hint">
-                                            {t("ov_recent_sync_hint")}
-                                        </span>
-                                        <button
-                                            className="recent-sync-clear"
-                                            onClick={() => void handleClearSyncs()}
-                                        >
-                                            {t("ov_recent_sync_clear")}
-                                        </button>
-                                    </div>
-                                )}
+                    <div className="overview-hero-header recent-sync-header">
+                        <div className="recent-sync-header-left">
+                            <div className="overview-hero-title">
+                                {t("ov_recent_sync")}
                             </div>
-                        );
-                    })()}
+                        </div>
+                        {recentSyncs.length > 0 && (
+                            <div className="recent-sync-header-right">
+                                <button
+                                    className="recent-sync-clear"
+                                    onClick={() => void handleClearSyncs()}
+                                >
+                                    {t("ov_recent_sync_clear")}
+                                </button>
+                            </div>
+                        )}
+                    </div>
 
                     {recentSyncs.length === 0 ? (
                         <div className="recent-sync-empty">
@@ -712,11 +711,10 @@ export default function Overview({
                                                         ? "recent-sync-pill is-partial"
                                                         : "recent-sync-pill is-fail";
                                                 const pillTarget =
-                                                    r.outcome.kind === "failed"
-                                                        ? r.outcome.reason
-                                                        : r.platform === "bangumi"
-                                                          ? r.outcome.target_title
-                                                          : baseTitle;
+                                                    r.platform === "bangumi"
+                                                        ? r.outcome.target_title ||
+                                                          baseTitle
+                                                        : baseTitle;
                                                 const pillText = isAlready
                                                     ? `${pLabel} · ${pillTarget} · ${t("ov_recent_sync_already")}`
                                                     : `${pLabel} · ${pillTarget}`;
@@ -744,7 +742,9 @@ export default function Overview({
                                                             key={`${rec.id}-p-${r.platform}-${idx}`}
                                                             type="button"
                                                             className={`${cls} is-link`}
-                                                            title={url}
+                                                            title={formatSyncPillTooltip(
+                                                                url,
+                                                            )}
                                                             onClick={() =>
                                                                 void handleOpenSyncUrl(
                                                                     url,

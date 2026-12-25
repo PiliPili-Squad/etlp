@@ -22,10 +22,11 @@ pub mod trakt;
 
 pub use bangumi::{
     BackfillCache, BackfillEpisode, BackfillMarkOutcome, BangumiApi,
-    BgmReadCache, CollectionState, MovieSyncOutcome, SubjectCache,
-    WebScrapeReq, mark_backfill_in_subject, new_bgm_read_cache,
-    normalize_title, resolve_by_web_scrape_with_chain,
-    resolve_by_web_scrape_with_chain_result, sync_episode_by_bangumi_id,
+    BangumiResolveError, BgmReadCache, CollectionState, LockedSubjectHint,
+    MovieSyncOutcome, SubjectCache, WebScrapeReq, mark_backfill_in_subject,
+    new_bgm_read_cache, normalize_title, resolve_by_web_scrape_with_chain,
+    resolve_by_web_scrape_with_chain_result,
+    resolve_by_web_scrape_with_context, sync_episode_by_bangumi_id,
     sync_episodes, sync_movie_subject, sync_movie_subject_outcome,
 };
 pub use bangumi_map::{

@@ -5,8 +5,6 @@ export const zhTW: typeof zhCN = {
     ov_recent_sync: "最近同步",
     ov_recent_sync_clear: "清空",
     ov_recent_sync_empty: "暫無同步記錄",
-    ov_recent_sync_hint: "點擊徽章直達網頁",
-    ov_recent_sync_errors: "{count} 項異常",
     ov_recent_sync_completed: "完播同步",
     ov_recent_sync_backfill: "歷史回填",
     ov_recent_sync_already: "已看過",

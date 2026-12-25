@@ -5,8 +5,6 @@ export const ko: typeof zhCN = {
     ov_recent_sync: "최근 동기화",
     ov_recent_sync_clear: "지우기",
     ov_recent_sync_empty: "최근 동기화 활동 없음",
-    ov_recent_sync_hint: "배지를 클릭해 페이지 열기",
-    ov_recent_sync_errors: "오류 {count}건",
     ov_recent_sync_completed: "시청 완료 동기화",
     ov_recent_sync_backfill: "기록 백필",
     ov_recent_sync_already: "시청 완료됨",
