@@ -1692,6 +1692,10 @@ type ShowIdsKey = (String, String, String);
 struct ShowIdsCache {
     values: std::collections::HashMap<ShowIdsKey, Option<etlp_sync::TraktIds>>,
     errors: std::collections::HashMap<ShowIdsKey, &'static str>,
+    /// Keys whose Trakt target lookup (`/search/{provider}/{id}`) already
+    /// returned `None` during this settlement, preventing repeated lookups
+    /// across backfill and URL resolution within the same batch.
+    resolve_failed: std::collections::HashSet<ShowIdsKey>,
 }
 
 impl ShowIdsCache {
@@ -1713,6 +1717,14 @@ impl ShowIdsCache {
 
     fn insert_error(&mut self, key: ShowIdsKey, reason: &'static str) {
         self.errors.insert(key, reason);
+    }
+
+    fn is_resolve_failed(&self, key: &ShowIdsKey) -> bool {
+        self.resolve_failed.contains(key)
+    }
+
+    fn mark_resolve_failed(&mut self, key: ShowIdsKey) {
+        self.resolve_failed.insert(key);
     }
 }
 
@@ -1876,7 +1888,9 @@ async fn fetch_series_trakt_ids_cached(
 
 /// Resolve and cache Trakt canonical identifiers (`trakt` numeric ID and web
 /// `slug`) for a TV show. Reuses cached values when already populated so
-/// repeated settlements cost zero extra API calls.
+/// repeated settlements cost zero extra API calls, and memoizes failed lookups
+/// within the current settlement (`cache.resolve_failed`) to avoid duplicate
+/// search requests across backfill and URL resolution.
 async fn resolve_and_cache_show_target(
     state: &SharedState,
     api: &etlp_sync::TraktApi,
@@ -1897,19 +1911,31 @@ async fn resolve_and_cache_show_target(
             slug: Some(slug.to_owned()),
         });
     }
-    let resolved = api.resolve_show_target(show_ids).await?;
+    let key = (!data.series_id.is_empty()).then(|| {
+        (
+            data.scheme.clone(),
+            data.netloc.clone(),
+            data.series_id.clone(),
+        )
+    });
+    if let Some(ref k) = key
+        && cache.is_resolve_failed(k)
+    {
+        return None;
+    }
+    let Some(resolved) = api.resolve_show_target(show_ids).await else {
+        if let Some(k) = key {
+            cache.mark_resolve_failed(k);
+        }
+        return None;
+    };
     show_ids.trakt = Some(resolved.trakt);
     if resolved.slug.is_some() {
         show_ids.slug = resolved.slug.clone();
     }
-    if !data.series_id.is_empty() {
-        let key = (
-            data.scheme.clone(),
-            data.netloc.clone(),
-            data.series_id.clone(),
-        );
-        shared_show_ids_insert(state, &key, show_ids.clone());
-        cache.insert(key, Some(show_ids.clone()));
+    if let Some(k) = key {
+        shared_show_ids_insert(state, &k, show_ids.clone());
+        cache.insert(k, Some(show_ids.clone()));
     }
     Some(resolved)
 }
@@ -1922,6 +1948,7 @@ async fn resolve_and_cache_movie_url(
     api: &etlp_sync::TraktApi,
     data: &PlaybackData,
     item_ids: &etlp_sync::TraktIds,
+    cache: &mut ShowIdsCache,
 ) -> Option<String> {
     if let Some(url) = crate::sync_notify::trakt_direct_url(item_ids, true) {
         return Some(url);
@@ -1936,7 +1963,13 @@ async fn resolve_and_cache_movie_url(
     {
         return Some(url);
     }
-    let resolved = api.resolve_movie_target(item_ids).await?;
+    if cache.is_resolve_failed(&cache_key) {
+        return None;
+    }
+    let Some(resolved) = api.resolve_movie_target(item_ids).await else {
+        cache.mark_resolve_failed(cache_key);
+        return None;
+    };
     let mut enriched = item_ids.clone();
     enriched.trakt = Some(resolved.trakt);
     enriched.slug = resolved.slug;
@@ -2002,7 +2035,8 @@ async fn trakt_item_url(
     is_movie: bool,
 ) -> Option<String> {
     if is_movie {
-        return resolve_and_cache_movie_url(state, api, data, &item.ids).await;
+        return resolve_and_cache_movie_url(state, api, data, &item.ids, cache)
+            .await;
     }
     if let Ok(Some(mut show_ids)) =
         fetch_series_trakt_ids_cached(state, data, cache).await
@@ -2023,21 +2057,37 @@ async fn trakt_item_url(
         return crate::sync_notify::trakt_direct_url(&show_ids, false);
     }
     if item.episode.is_some() {
-        let mut show_ids = item.ids.clone();
         if let Some(url) =
-            crate::sync_notify::trakt_direct_url(&show_ids, false)
+            crate::sync_notify::trakt_direct_url(&item.ids, false)
         {
             return Some(url);
         }
-        let _ = resolve_and_cache_show_target(
-            state,
-            api,
-            data,
-            &mut show_ids,
-            cache,
-        )
-        .await;
-        return crate::sync_notify::trakt_direct_url(&show_ids, false);
+        let key = (!data.series_id.is_empty()).then(|| {
+            (
+                data.scheme.clone(),
+                data.netloc.clone(),
+                data.series_id.clone(),
+            )
+        });
+        if let Some(ref k) = key
+            && cache.is_resolve_failed(k)
+        {
+            return None;
+        }
+        // Fallback path: do NOT write `item.ids` into process-wide show cache
+        // so non-series IDs can never pollute shared series entries.
+        let Some(resolved) = api.resolve_show_target(&item.ids).await else {
+            if let Some(k) = key {
+                cache.mark_resolve_failed(k);
+            }
+            return None;
+        };
+        let resolved_ids = etlp_sync::TraktIds {
+            trakt: Some(resolved.trakt),
+            slug: resolved.slug,
+            ..Default::default()
+        };
+        return crate::sync_notify::trakt_direct_url(&resolved_ids, false);
     }
     None
 }
@@ -7645,5 +7695,140 @@ mod tests {
             etlp_sync::TraktItemKind::Movie,
             &season0
         ));
+    }
+
+    #[tokio::test]
+    async fn resolve_show_target_failure_is_memoized_within_settlement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search/tmdb/999999"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (state, dir) = test_state();
+        let token_path = dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+        let api = etlp_sync::TraktApi::new(
+            "cid",
+            "csec",
+            "user",
+            &token_path,
+            server.uri(),
+            etlp_sync::SyncProxy::default(),
+        )?;
+        let data = PlaybackData {
+            scheme: "http".into(),
+            netloc: "emby.local:8096".into(),
+            series_id: "series-miss".into(),
+            ..PlaybackData::default()
+        };
+        let mut show_ids = etlp_sync::TraktIds {
+            tmdb: Some(999999),
+            ..Default::default()
+        };
+        let mut cache = super::ShowIdsCache::new();
+
+        let first = super::resolve_and_cache_show_target(
+            &state,
+            &api,
+            &data,
+            &mut show_ids,
+            &mut cache,
+        )
+        .await;
+        assert!(first.is_none());
+
+        // Second lookup in the same settlement hits per-settlement negative
+        // cache (`expect(1)` on the mock guarantees zero extra HTTP calls).
+        let second = super::resolve_and_cache_show_target(
+            &state,
+            &api,
+            &data,
+            &mut show_ids,
+            &mut cache,
+        )
+        .await;
+        assert!(second.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn trakt_item_url_fallback_does_not_pollute_shared_show_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search/tmdb/55555"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!([{
+                    "type": "show",
+                    "show": {
+                        "ids": {
+                            "trakt": 8888,
+                            "slug": "fallback-show",
+                            "tmdb": 55555
+                        }
+                    }
+                }]),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (state, dir) = test_state();
+        let token_path = dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+        let api = etlp_sync::TraktApi::new(
+            "cid",
+            "csec",
+            "user",
+            &token_path,
+            server.uri(),
+            etlp_sync::SyncProxy::default(),
+        )?;
+        let data = PlaybackData {
+            server: Server::Plex,
+            scheme: "http".into(),
+            netloc: "plex.local:32400".into(),
+            series_id: "series-plex".into(),
+            ..PlaybackData::default()
+        };
+        let item = etlp_sync::TraktHistoryItem {
+            kind: etlp_sync::TraktItemKind::Episode,
+            ids: etlp_sync::TraktIds {
+                tmdb: Some(55555),
+                ..Default::default()
+            },
+            episode: Some(etlp_sync::TraktEpisode {
+                season: 1,
+                number: 1,
+            }),
+            watched_at: None,
+        };
+        let mut cache = super::ShowIdsCache::new();
+        let url = super::trakt_item_url(
+            &state, &api, &data, &item, &mut cache, false,
+        )
+        .await;
+        assert_eq!(
+            url.as_deref(),
+            Some("https://app.trakt.tv/shows/fallback-show")
+        );
+        // Must NOT write fallback item IDs into the process-wide show cache.
+        let shared_key = (
+            data.scheme.clone(),
+            data.netloc.clone(),
+            data.series_id.clone(),
+        );
+        assert!(super::shared_show_ids_get(&state, &shared_key).is_none());
+        Ok(())
     }
 }
