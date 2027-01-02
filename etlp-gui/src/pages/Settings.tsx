@@ -288,6 +288,7 @@ export default function Settings({
                 <SyncRecordsSection
                     cfg={cfg}
                     update={update}
+                    addToast={addToast}
                     pendingSyncNotifyJump={pendingSyncNotifyJump}
                     onConsumeSyncNotifyJump={onConsumeSyncNotifyJump}
                     staticMotion={staticMotion}

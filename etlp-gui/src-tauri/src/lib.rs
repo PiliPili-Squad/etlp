@@ -1513,8 +1513,22 @@ pub(crate) fn request_app_exit(app: &tauri::AppHandle) {
     if let Some(saver) = app.try_state::<WindowStateSaver>() {
         saver.flush_now();
     }
-    app.state::<GuiState>().mark_app_exiting();
+    let state = app.state::<GuiState>();
+    state.direct_replay_cancel.cancel();
+    state.mark_app_exiting();
     app.exit(0);
+}
+
+/// Suppress duplicate OS notifications for `playback-failed` ONLY when the main
+/// window exists, is visible, is not minimized, and holds foreground focus
+/// (in which case the persistent global app shell delivers the in-app Toast).
+pub(crate) const fn should_suppress_playback_os_notification(
+    window_exists: bool,
+    visible: bool,
+    minimized: bool,
+    focused: bool,
+) -> bool {
+    window_exists && visible && !minimized && focused
 }
 
 fn resolve_silent_start(
@@ -3010,6 +3024,23 @@ pub fn run() {
                     if let Err(e) = playback_app.emit("playback-failed", &dto) {
                         tracing::debug!(error = %e, "emit playback-failed");
                     }
+                    let suppress_os = match playback_app
+                        .get_webview_window("main")
+                    {
+                        Some(win) => should_suppress_playback_os_notification(
+                            true,
+                            win.is_visible().unwrap_or(false),
+                            win.is_minimized().unwrap_or(true),
+                            win.is_focused().unwrap_or(false),
+                        ),
+                        None => false,
+                    };
+                    if suppress_os {
+                        tracing::debug!(
+                            "suppressing duplicate OS playback-failed notification while main window is focused"
+                        );
+                        continue;
+                    }
                     let (title, body) = playback_notification_text(&dto);
                     let app_handle = playback_app.clone();
                     drop(tauri::async_runtime::spawn_blocking(move || {
@@ -3191,6 +3222,9 @@ pub fn run() {
             commands::take_pending_overview,
             commands::get_recent_syncs_page,
             commands::clear_recent_syncs,
+            commands::query_timeline_session_availability,
+            commands::clear_media_server_sessions,
+            commands::trigger_timeline_direct_replay,
             commands::get_recent_playback_errors,
             commands::clear_recent_playback_errors,
             commands::start_trakt_device_auth,

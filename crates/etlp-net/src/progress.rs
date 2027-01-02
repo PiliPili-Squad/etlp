@@ -42,6 +42,106 @@ pub async fn realtime_progress(
     }
 }
 
+fn emby_auth_params(data: &PlaybackData) -> Vec<(&str, &str)> {
+    let client_name = data
+        .client_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEVICE_NAME);
+    let device_name = data
+        .device_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEVICE_NAME);
+    let mut params = vec![
+        ("X-Emby-Token", data.api_key.as_str()),
+        ("X-Emby-Device-Id", data.device_id.as_str()),
+        ("X-Emby-Client", client_name),
+        ("X-Emby-Device-Name", device_name),
+    ];
+    if let Some(version) = data
+        .client_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        params.push(("X-Emby-Client-Version", version));
+    }
+    params
+}
+
+fn sanitize_mb_field(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\r' | '\n'))
+        .collect()
+}
+
+fn jellyfin_auth_header_value(data: &PlaybackData) -> Option<String> {
+    // Only honor a whitelisted `MediaBrowser ` header if present.
+    let existing = data.headers.iter().find_map(|(k, v)| {
+        if (k.eq_ignore_ascii_case("x-emby-authorization")
+            || k.eq_ignore_ascii_case("authorization"))
+            && v.trim().len() >= "MediaBrowser ".len()
+            && v.trim()
+                .get(.."MediaBrowser ".len())
+                .is_some_and(|p| p.eq_ignore_ascii_case("MediaBrowser "))
+        {
+            let clean: String = v
+                .trim()
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n'))
+                .collect();
+            Some(clean)
+        } else {
+            None
+        }
+    });
+    if existing.is_some() {
+        return existing;
+    }
+    if data.api_key.is_empty() {
+        return None;
+    }
+    let client_name = sanitize_mb_field(
+        data.client_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEVICE_NAME),
+    );
+    let device_name = sanitize_mb_field(
+        data.device_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEVICE_NAME),
+    );
+    let device_id = sanitize_mb_field(data.device_id.trim());
+    let version = sanitize_mb_field(
+        data.client_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(env!("CARGO_PKG_VERSION")),
+    );
+    let token = sanitize_mb_field(data.api_key.trim());
+    Some(format!(
+        "MediaBrowser Client=\"{client_name}\", Device=\"{device_name}\", \
+         DeviceId=\"{device_id}\", Version=\"{version}\", Token=\"{token}\""
+    ))
+}
+
+fn jellyfin_token_params(data: &PlaybackData) -> Vec<(&str, &str)> {
+    if data.api_key.is_empty() {
+        Vec::new()
+    } else {
+        vec![("X-Emby-Token", data.api_key.as_str())]
+    }
+}
+
 async fn emby_realtime(
     client: &HttpClient,
     data: &PlaybackData,
@@ -60,12 +160,7 @@ async fn emby_realtime(
     };
     let ticks = reported_sec * EMBY_TICKS_PER_SEC;
     let base = format!("{}://{}/emby", data.scheme, data.netloc);
-    let params = [
-        ("X-Emby-Token", data.api_key.as_str()),
-        ("X-Emby-Device-Id", data.device_id.as_str()),
-        ("X-Emby-Client", DEVICE_NAME),
-        ("X-Emby-Device-Name", DEVICE_NAME),
-    ];
+    let params = emby_auth_params(data);
     let event_name = match event {
         PlaybackEvent::Start => "playing",
         PlaybackEvent::Playing => "timeupdate",
@@ -131,8 +226,19 @@ async fn jellyfin_realtime(
         PlaybackEvent::Playing => "Sessions/Playing/Progress",
         PlaybackEvent::End => "Sessions/Playing/Stopped",
     };
+    let auth = jellyfin_auth_header_value(data);
+    let headers: Vec<(&str, &str)> = auth
+        .as_deref()
+        .map(|v| vec![("X-Emby-Authorization", v)])
+        .unwrap_or_default();
+    let params = jellyfin_token_params(data);
     client
-        .post_json(&format!("{base}/{path}"), &[], &body)
+        .post_json_with_headers(
+            &format!("{base}/{path}"),
+            &params,
+            &headers,
+            &body,
+        )
         .await
 }
 
@@ -238,12 +344,7 @@ async fn emby_mark_played(
         "{}://{}/emby/Users/{}/PlayedItems/{}",
         data.scheme, data.netloc, data.user_id, data.item_id
     );
-    let params = [
-        ("X-Emby-Token", data.api_key.as_str()),
-        ("X-Emby-Device-Id", data.device_id.as_str()),
-        ("X-Emby-Client", DEVICE_NAME),
-        ("X-Emby-Device-Name", DEVICE_NAME),
-    ];
+    let params = emby_auth_params(data);
     client
         .post_json(&url, &params, &serde_json::json!({}))
         .await
@@ -261,7 +362,15 @@ async fn jellyfin_mark_played(
         "{}://{}/Users/{}/PlayedItems/{}",
         data.scheme, data.netloc, data.user_id, data.item_id
     );
-    client.post_json(&url, &[], &serde_json::json!({})).await
+    let auth = jellyfin_auth_header_value(data);
+    let headers: Vec<(&str, &str)> = auth
+        .as_deref()
+        .map(|v| vec![("X-Emby-Authorization", v)])
+        .unwrap_or_default();
+    let params = jellyfin_token_params(data);
+    client
+        .post_json_with_headers(&url, &params, &headers, &serde_json::json!({}))
+        .await
 }
 
 fn extension_lower(file_path: &str) -> String {
@@ -278,12 +387,7 @@ async fn emby_stopped(
     update_success: bool,
 ) -> Result<()> {
     let ticks = stop_sec * EMBY_TICKS_PER_SEC;
-    let params = [
-        ("X-Emby-Token", data.api_key.as_str()),
-        ("X-Emby-Device-Id", data.device_id.as_str()),
-        ("X-Emby-Client", DEVICE_NAME),
-        ("X-Emby-Device-Name", DEVICE_NAME),
-    ];
+    let params = emby_auth_params(data);
     let base = format!("{}://{}/emby", data.scheme, data.netloc);
     if !update_success {
         client
@@ -327,11 +431,18 @@ async fn jellyfin_stopped(
 ) -> Result<()> {
     let ticks = stop_sec * EMBY_TICKS_PER_SEC;
     let base = format!("{}://{}", data.scheme, data.netloc);
+    let auth = jellyfin_auth_header_value(data);
+    let headers: Vec<(&str, &str)> = auth
+        .as_deref()
+        .map(|v| vec![("X-Emby-Authorization", v)])
+        .unwrap_or_default();
+    let params = jellyfin_token_params(data);
     if !update_success {
         client
-            .post_json(
+            .post_json_with_headers(
                 &format!("{base}/Sessions/Playing"),
-                &[],
+                &params,
+                &headers,
                 &json!({
                     "ItemId": data.item_id,
                     "PlaySessionId": data.play_session_id,
@@ -340,9 +451,10 @@ async fn jellyfin_stopped(
             .await?;
     }
     client
-        .post_json(
+        .post_json_with_headers(
             &format!("{base}/Sessions/Playing/Stopped"),
-            &[],
+            &params,
+            &headers,
             &json!({
                 "PositionTicks": ticks,
                 "ItemId": data.item_id,
@@ -430,27 +542,34 @@ pub async fn fetch_playback_runtime(
         Server::Plex => return None,
     };
     let mut params: Vec<(&str, &str)> = match data.server {
-        Server::Emby => vec![
-            ("X-Emby-Token", data.api_key.as_str()),
-            ("X-Emby-Device-Id", data.device_id.as_str()),
-        ],
-        Server::Jellyfin => vec![("X-Emby-Token", data.api_key.as_str())],
-        _ => return None,
+        Server::Emby => emby_auth_params(data),
+        Server::Jellyfin => jellyfin_token_params(data),
+        Server::Plex => return None,
     };
     if !data.user_id.is_empty() {
         params.push(("UserId", data.user_id.as_str()));
     }
-
-    let resp: serde_json::Value = match client.get_json(&url, &params).await {
-        Ok(val) => val,
-        Err(e) => {
-            tracing::warn!(
-                "fetch_playback_runtime failed for {:?}: {e}",
-                data.basename
-            );
-            return None;
-        }
+    let jf_auth = if data.server == Server::Jellyfin {
+        jellyfin_auth_header_value(data)
+    } else {
+        None
     };
+    let headers: Vec<(&str, &str)> = jf_auth
+        .as_deref()
+        .map(|v| vec![("X-Emby-Authorization", v)])
+        .unwrap_or_default();
+
+    let resp: serde_json::Value =
+        match client.get_json_with_headers(&url, &params, &headers).await {
+            Ok(val) => val,
+            Err(e) => {
+                tracing::warn!(
+                    "fetch_playback_runtime failed for {:?}: {e}",
+                    data.basename
+                );
+                return None;
+            }
+        };
 
     let sources = resp.get("MediaSources").and_then(|v| v.as_array())?;
     // Match by media_source_id first, falling back to any source with positive RunTimeTicks
@@ -676,6 +795,96 @@ mod tests {
         data3.resume_rewind_sec = 5;
         update_progress(&client, &data3, 1150, true).await?;
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn jellyfin_progress_and_mark_played_send_auth_header_and_token()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use wiremock::matchers::{header_exists, query_param};
+
+        let server = MockServer::start().await;
+        let expected_auth = "MediaBrowser Client=\"Jellyfin Web\", Device=\"Chrome\", DeviceId=\"dev-jf\", Version=\"10.9\", Token=\"JF_SECRET\"";
+        for endpoint in [
+            "/Sessions/Playing",
+            "/Sessions/Playing/Progress",
+            "/Sessions/Playing/Stopped",
+            "/Users/u1/PlayedItems/42",
+        ] {
+            Mock::given(method("POST"))
+                .and(path(endpoint))
+                .and(header_exists("x-emby-authorization"))
+                .and(query_param("X-Emby-Token", "JF_SECRET"))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let uri = server.uri();
+        let (scheme, netloc) = uri.split_once("://").expect("scheme");
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert(
+            "x-emby-authorization".to_owned(),
+            expected_auth.to_owned(),
+        );
+        // Non-whitelisted Cookie must never be treated as auth.
+        headers.insert("Cookie".to_owned(), "sid=evil".to_owned());
+        let data = PlaybackData {
+            server: Server::Jellyfin,
+            scheme: scheme.to_owned(),
+            netloc: netloc.to_owned(),
+            api_key: "JF_SECRET".to_owned(),
+            device_id: "dev-jf".to_owned(),
+            user_id: "u1".to_owned(),
+            item_id: "42".to_owned(),
+            play_session_id: "ps-jf".to_owned(),
+            total_sec: 1200,
+            headers,
+            ..PlaybackData::default()
+        };
+
+        let client = HttpClient::new()?;
+        realtime_progress(&client, &data, 100, PlaybackEvent::Playing).await?;
+        update_progress(&client, &data, 200, false).await?;
+        mark_as_played(&client, &data).await?;
+        let reqs = server.received_requests().await.expect("reqs");
+        assert_eq!(reqs.len(), 4);
+        for req in reqs {
+            assert_eq!(
+                req.headers
+                    .get("x-emby-authorization")
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_auth)
+            );
+            assert!(req.headers.get("cookie").is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn emby_progress_forwards_optional_client_and_device_names()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use wiremock::matchers::query_param;
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing/Stopped"))
+            .and(query_param("X-Emby-Client", "Emby Web"))
+            .and(query_param("X-Emby-Device-Name", "Chrome Windows"))
+            .and(query_param("X-Emby-Client-Version", "4.9.1"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut data = emby_data(&server.uri());
+        data.client_name = Some("Emby Web".to_owned());
+        data.device_name = Some("Chrome Windows".to_owned());
+        data.client_version = Some("4.9.1".to_owned());
+
+        let client = HttpClient::new()?;
+        update_progress(&client, &data, 300, true).await?;
         Ok(())
     }
 }

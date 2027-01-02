@@ -1205,6 +1205,51 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
         };
     }, [addToast, t]);
 
+    // Global persistent listener for background playback failures so the user
+    // receives an in-app error Toast even when Overview is unmounted (e.g. while
+    // viewing Settings or Logs).
+    const seenPlaybackToastIdsRef = useRef<Set<number>>(new Set());
+    useEffect(() => {
+        let cancelled = false;
+        let unlisten: (() => void) | undefined;
+        listen<{
+            id: number;
+            item_title: string;
+            episode?: number | null;
+            code: string;
+            reason?: string;
+        }>("playback-failed", (event) => {
+            if (cancelled || !event.payload) return;
+            const p = event.payload;
+            if (seenPlaybackToastIdsRef.current.has(p.id)) return;
+            seenPlaybackToastIdsRef.current.add(p.id);
+            if (seenPlaybackToastIdsRef.current.size > 100) {
+                const first = seenPlaybackToastIdsRef.current.values().next().value;
+                if (typeof first === "number") {
+                    seenPlaybackToastIdsRef.current.delete(first);
+                }
+            }
+            const label = p.item_title?.trim()
+                ? p.episode != null
+                    ? `${p.item_title.trim()} E${p.episode}`
+                    : p.item_title.trim()
+                : p.reason?.trim() || p.code;
+            addToast(t("ov_pb_failed_toast", { title: label }), true);
+        })
+            .then((fn) => {
+                if (cancelled) {
+                    fn();
+                } else {
+                    unlisten = fn;
+                }
+            })
+            .catch(() => {});
+        return () => {
+            cancelled = true;
+            unlisten?.();
+        };
+    }, [addToast, t]);
+
     const startInstallUpdate = useCallback(
         async (version: string, channel?: string | null) => {
             if (downloadingUpdateRef.current) return;

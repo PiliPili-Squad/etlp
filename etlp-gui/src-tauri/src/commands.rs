@@ -865,6 +865,14 @@ pub struct GuiState {
     /// close-to-tray notice check at most once per process without synchronous
     /// disk I/O on the UI thread.
     pub close_tray_notice_dispatched: AtomicBool,
+    /// Shared isolated persistent store for Emby / Jellyfin direct-replay
+    /// sessions. Owned at the host layer so cold-start OFFLINE, running, and
+    /// paused states all observe the exact same source of truth.
+    pub session_store: etlp_server::MediaSessionStore,
+    /// Cancellation token cancelled during programmatic app exit so any
+    /// in-flight timeline direct-replay resolution aborts immediately without
+    /// blocking shutdown or spawning orphan player processes.
+    pub direct_replay_cancel: etlp_server::CancellationToken,
 }
 
 /// RAII guard that resets [`GuiState::update_in_progress`] when dropped.
@@ -941,6 +949,8 @@ impl GuiState {
             startup_update: Mutex::new(None),
             app_exiting: AtomicBool::new(false),
             close_tray_notice_dispatched: AtomicBool::new(false),
+            session_store: etlp_server::MediaSessionStore::open(&data),
+            direct_replay_cancel: etlp_server::CancellationToken::new(),
         }
     }
 
@@ -1200,6 +1210,171 @@ pub fn clear_recent_syncs(state: State<'_, GuiState>) -> Result<(), String> {
     clear_recent_syncs_at(&state, path.as_deref())
 }
 
+/// Strict whitelist DTO returned to WebView for timeline session availability.
+/// Never carries tokens, authorization headers, or raw user IDs.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TimelineSessionAvailabilityDto {
+    /// Map of `record_id -> has_unique_available_session`.
+    pub by_record_id: std::collections::HashMap<u64, bool>,
+    /// Total number of locally saved Emby / Jellyfin sessions.
+    pub saved_session_count: usize,
+}
+
+fn compute_availability_from(
+    store: &etlp_server::MediaSessionStore,
+    history: &Mutex<VecDeque<etlp_server::SyncRecord>>,
+    record_ids: &[u64],
+) -> TimelineSessionAvailabilityDto {
+    let wanted: std::collections::HashSet<u64> =
+        record_ids.iter().copied().collect();
+    let pairs: Vec<(u64, Option<etlp_server::PlaybackMeta>)> = history
+        .lock()
+        .map(|buf| {
+            buf.iter()
+                .filter(|r| wanted.contains(&r.id))
+                .map(|r| (r.id, r.playback.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let refs: Vec<(u64, Option<&etlp_server::PlaybackMeta>)> = pairs
+        .iter()
+        .map(|(id, meta)| (*id, meta.as_ref()))
+        .collect();
+    let (by_record_id, saved_session_count) =
+        store.evaluate_availability(&refs);
+    TimelineSessionAvailabilityDto {
+        by_record_id,
+        saved_session_count,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn compute_timeline_session_availability(
+    state: &GuiState,
+    record_ids: &[u64],
+) -> TimelineSessionAvailabilityDto {
+    compute_availability_from(
+        &state.session_store,
+        &state.sync_history,
+        record_ids,
+    )
+}
+
+/// Compute per-record unique session availability and total saved session count
+/// on the backend using the exact same matching logic as direct replay.
+/// Works identically in cold-start OFFLINE, running, and paused states.
+#[tauri::command]
+pub async fn query_timeline_session_availability(
+    state: State<'_, GuiState>,
+    record_ids: Vec<u64>,
+) -> Result<TimelineSessionAvailabilityDto, String> {
+    let store = state.session_store.clone();
+    let history = state.sync_history.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        compute_availability_from(&store, &history, &record_ids)
+    })
+    .await
+    .map_err(|e| format!("session availability task failed: {e}"))
+}
+
+/// Clear all locally saved Emby / Jellyfin direct-replay sessions from both
+/// memory and disk. Works even during cold-start or paused OFFLINE states.
+#[tauri::command]
+pub async fn clear_media_server_sessions(
+    state: State<'_, GuiState>,
+) -> Result<usize, String> {
+    let store = state.session_store.clone();
+    tauri::async_runtime::spawn_blocking(move || store.clear_all())
+        .await
+        .map_err(|e| format!("clear sessions task failed: {e}"))?
+}
+
+pub(crate) async fn trigger_timeline_direct_replay_in_state(
+    state: &GuiState,
+    record_id: u64,
+) -> etlp_server::DirectReplayOutcome {
+    let meta = state.sync_history.lock().ok().and_then(|buf| {
+        buf.iter()
+            .find(|r| r.id == record_id)
+            .and_then(|r| r.playback.clone())
+    });
+    let Some(meta) = meta else {
+        return etlp_server::DirectReplayOutcome::Failed {
+            code: etlp_server::DirectReplayErrorCode::Unsupported,
+            message: "timeline record has no playback metadata".to_owned(),
+        };
+    };
+
+    let is_emby_like = meta.server.eq_ignore_ascii_case("emby")
+        || meta.server.eq_ignore_ascii_case("jellyfin");
+    let has_item_id = meta
+        .item_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if !is_emby_like || !has_item_id {
+        return etlp_server::DirectReplayOutcome::Failed {
+            code: etlp_server::DirectReplayErrorCode::Unsupported,
+            message: "record is not a direct-playable Emby/Jellyfin item"
+                .to_owned(),
+        };
+    }
+
+    // Check unique session availability BEFORE checking OFFLINE so records
+    // without a unique session still cleanly fall back to opening `web_url`
+    // even when the local service is stopped.
+    let store = state.session_store.clone();
+    let meta_check = meta.clone();
+    let has_session = tauri::async_runtime::spawn_blocking(move || {
+        store.resolve_unique_session(&meta_check).is_some()
+    })
+    .await
+    .unwrap_or(false);
+    if !has_session {
+        return etlp_server::DirectReplayOutcome::FallbackOpenWeb {
+            reason: etlp_server::DirectReplayFallbackReason::NoSession,
+            web_url: meta.web_url,
+            session_cleared: false,
+        };
+    }
+
+    // CRITICAL: Check `GuiState::running` rather than `app_state.is_none()`,
+    // because `stop_server_locked` preserves `Some(app_state)` while paused.
+    if !state.running.load(Ordering::Acquire) {
+        return etlp_server::DirectReplayOutcome::Failed {
+            code: etlp_server::DirectReplayErrorCode::ServiceOffline,
+            message: "local service is not running".to_owned(),
+        };
+    }
+
+    let app_state = state
+        .app_state
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().cloned());
+    let Some(app_state) = app_state else {
+        return etlp_server::DirectReplayOutcome::Failed {
+            code: etlp_server::DirectReplayErrorCode::ServiceOffline,
+            message: "local service is not running".to_owned(),
+        };
+    };
+
+    etlp_server::trigger_timeline_direct_replay(
+        app_state,
+        meta,
+        state.direct_replay_cancel.clone(),
+    )
+    .await
+}
+
+/// Trigger live direct playback for an Emby / Jellyfin timeline node.
+#[tauri::command]
+pub async fn trigger_timeline_direct_replay(
+    state: State<'_, GuiState>,
+    record_id: u64,
+) -> Result<etlp_server::DirectReplayOutcome, String> {
+    Ok(trigger_timeline_direct_replay_in_state(&state, record_id).await)
+}
+
 /// Push a playback failure into the bounded session-scoped Overview list.
 /// Returns the DTO that should be emitted to the frontend.
 pub(crate) fn push_playback_error(
@@ -1319,6 +1494,8 @@ pub struct ConfigDto {
     pub onboarding_completed: bool,
     pub persist_recent_syncs: bool,
     pub recent_sync_limit: usize,
+    pub timeline_node_action: String,
+    pub timeline_episode_target: String,
     // [trakt]
     pub trakt_client_id: String,
     pub trakt_client_secret: String,
@@ -1422,6 +1599,16 @@ impl From<&Config> for ConfigDto {
             onboarding_completed: c.gui.onboarding_completed,
             persist_recent_syncs: c.gui.persist_recent_syncs,
             recent_sync_limit: c.gui.recent_sync_limit,
+            timeline_node_action: c
+                .gui
+                .timeline_node_action
+                .as_str()
+                .to_string(),
+            timeline_episode_target: c
+                .gui
+                .timeline_episode_target
+                .as_str()
+                .to_string(),
             trakt_client_id: c.trakt.client_id.clone(),
             trakt_client_secret: c.trakt.client_secret.clone(),
             trakt_user_name: c.trakt.user_name.clone(),
@@ -1545,11 +1732,12 @@ fn build_new_app_state(
         clients.download,
     );
     dl_manager.start_update_db_loop(30);
-    let app_state = Arc::new(AppState::new(
+    let app_state = Arc::new(AppState::new_with_session_store(
         config,
         dl_manager,
         clients.http,
         data_dir.to_path_buf(),
+        state.session_store.clone(),
     ));
     if let Ok(tx_guard) = state.sync_notify_tx.lock() {
         app_state.set_sync_notify_sender(tx_guard.clone());
@@ -2251,6 +2439,22 @@ fn expand_config_patches(
                 serde_json::Value::Bool(legacy_bool),
             ),
         ]);
+    }
+    if section == "gui" && key == "timeline_node_action" {
+        let raw = value.as_str().ok_or_else(|| {
+            "gui.timeline_node_action must be a string".to_owned()
+        })?;
+        if !matches!(raw, "open_web" | "direct_play") {
+            return Err(format!("invalid gui.timeline_node_action: {raw}"));
+        }
+    }
+    if section == "gui" && key == "timeline_episode_target" {
+        let raw = value.as_str().ok_or_else(|| {
+            "gui.timeline_episode_target must be a string".to_owned()
+        })?;
+        if !matches!(raw, "exact_recorded" | "next_unwatched") {
+            return Err(format!("invalid gui.timeline_episode_target: {raw}"));
+        }
     }
     Ok(vec![(section.to_owned(), key.to_owned(), value.clone())])
 }
@@ -12432,5 +12636,218 @@ mod tests {
         );
         assert_eq!(std::fs::read(&path)?, before);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn timeline_replay_offline_checks_running_flag_and_no_session_falls_back()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let state = super::GuiState::from_initial_config(
+            None,
+            dir.path().to_path_buf(),
+        );
+        let origin = "https://emby.example.com";
+        let fp = etlp_server::session_fingerprint(
+            etlp_core::Server::Emby,
+            origin,
+            "user-1",
+        )
+        .expect("fp");
+        let sess = etlp_server::StoredMediaSession {
+            fingerprint: fp.clone(),
+            server: etlp_core::Server::Emby,
+            origin: origin.to_owned(),
+            api_key: "SECRET_KEY".to_owned(),
+            user_id: "user-1".to_owned(),
+            device_id: "dev-1".to_owned(),
+            client_name: None,
+            device_name: None,
+            client_version: None,
+            auth_header: None,
+            server_version: "4.9.0".to_owned(),
+            mount_disk_mode: false,
+            captured_at_ms: 1000,
+        };
+        state.session_store.upsert(sess)?;
+
+        // Seed two records: id=1 WITH matching session, id=2 WITHOUT session.
+        {
+            let mut hist = state.sync_history.lock().expect("hist");
+            hist.push_back(etlp_server::SyncRecord {
+                id: 1,
+                timestamp_ms: 1000,
+                title: "Show A".to_owned(),
+                series_title: "Show A".to_owned(),
+                season_label: Some("S1".to_owned()),
+                watched_summary: "E1".to_owned(),
+                backfill_count: 0,
+                is_movie: false,
+                results: vec![],
+                bangumi_diagnostic: None,
+                playback: Some(etlp_server::PlaybackMeta {
+                    server: "emby".to_owned(),
+                    item_id: Some("101".to_owned()),
+                    series_id: Some("10".to_owned()),
+                    season_number: Some(1),
+                    index: Some(1),
+                    item_type: Some("Episode".to_owned()),
+                    host_label: Some("emby.example.com".to_owned()),
+                    web_url: Some(
+                        "https://emby.example.com/web/index.html#!/item?id=101"
+                            .to_owned(),
+                    ),
+                    media_source_id: Some("ms_101".to_owned()),
+                    session_fingerprint: Some(fp.clone()),
+                }),
+            });
+            hist.push_back(etlp_server::SyncRecord {
+                id: 2,
+                timestamp_ms: 1001,
+                title: "Show B".to_owned(),
+                series_title: "Show B".to_owned(),
+                season_label: None,
+                watched_summary: String::new(),
+                backfill_count: 0,
+                is_movie: true,
+                results: vec![],
+                bangumi_diagnostic: None,
+                playback: Some(etlp_server::PlaybackMeta {
+                    server: "emby".to_owned(),
+                    item_id: Some("202".to_owned()),
+                    series_id: None,
+                    season_number: None,
+                    index: None,
+                    item_type: Some("Movie".to_owned()),
+                    host_label: Some("other.example.com".to_owned()),
+                    web_url: Some(
+                        "https://other.example.com/web/index.html#!/item?id=202"
+                            .to_owned(),
+                    ),
+                    media_source_id: None,
+                    session_fingerprint: None,
+                }),
+            });
+        }
+
+        // Availability works in cold-start OFFLINE (app_state is None).
+        let avail =
+            super::compute_timeline_session_availability(&state, &[1, 2]);
+        assert_eq!(avail.saved_session_count, 1);
+        assert_eq!(avail.by_record_id.get(&1), Some(&true));
+        assert_eq!(avail.by_record_id.get(&2), Some(&false));
+
+        // Simulate paused state: app_state is Some(...), running is false!
+        let cfg = etlp_config::Config::with_defaults(dir.path().join("c.toml"));
+        let http = etlp_net::HttpClient::new()?;
+        let dl = etlp_download::DownloadManager::new(
+            dir.path().to_path_buf(),
+            0,
+            2,
+            2,
+            reqwest::Client::new(),
+        );
+        let app_state =
+            std::sync::Arc::new(etlp_server::AppState::new_with_session_store(
+                cfg,
+                dl,
+                http,
+                dir.path().to_path_buf(),
+                state.session_store.clone(),
+            ));
+        *state.app_state.lock().expect("app_state") = Some(app_state);
+        state
+            .running
+            .store(false, std::sync::atomic::Ordering::Release);
+
+        // Record 1 HAS a unique session, so paused service MUST report ServiceOffline
+        // (checking `running`, NOT `app_state.is_none()`).
+        let res1 =
+            super::trigger_timeline_direct_replay_in_state(&state, 1).await;
+        assert!(matches!(
+            res1,
+            etlp_server::DirectReplayOutcome::Failed {
+                code: etlp_server::DirectReplayErrorCode::ServiceOffline,
+                ..
+            }
+        ));
+
+        // Record 2 has NO unique session -> MUST still fall back to web_url even when OFFLINE!
+        let res2 =
+            super::trigger_timeline_direct_replay_in_state(&state, 2).await;
+        assert!(matches!(
+            res2,
+            etlp_server::DirectReplayOutcome::FallbackOpenWeb {
+                reason: etlp_server::DirectReplayFallbackReason::NoSession,
+                web_url: Some(_),
+                session_cleared: false,
+            }
+        ));
+
+        // Clearing sessions works while OFFLINE.
+        assert_eq!(state.session_store.clear_all()?, 1);
+        assert_eq!(state.session_store.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostic_markdown_excludes_playback_anchors_and_os_notify_suppression_is_strict()
+     {
+        let cfg = diagnostic_test_config();
+        let mut rec = record_with_diagnostic(
+            77,
+            Some(etlp_server::BangumiSyncDiagnostic {
+                series_name: "Show X".to_owned(),
+                media_type: "tv".to_owned(),
+                episodes: vec![1],
+                season_number: Some(1),
+                original_title: None,
+                emby_series_premiere: None,
+                emby_episode_air_date: None,
+                tmdb_id: None,
+                tmdb_series_premiere: None,
+                tmdb_episode_air_date: None,
+                date_preference: "emby".to_owned(),
+                genres: "Anime".to_owned(),
+                title_search_fallback: false,
+                history_follow_media_server: false,
+                subject_map_hit: false,
+                reason: "unmatched".to_owned(),
+                timestamp_ms: sample_log_timestamp_ms() as u64,
+            }),
+        );
+        rec.playback = Some(etlp_server::PlaybackMeta {
+            server: "emby".to_owned(),
+            item_id: Some("999".to_owned()),
+            series_id: None,
+            season_number: Some(1),
+            index: Some(1),
+            item_type: Some("Episode".to_owned()),
+            host_label: Some("emby.local".to_owned()),
+            web_url: None,
+            media_source_id: Some("ANCHOR_SOURCE_ID_SECRET".to_owned()),
+            session_fingerprint: Some("FP_HASH_SHOULD_NOT_EXPORT".to_owned()),
+        });
+        let md = super::build_diagnostic_markdown(&cfg, &[rec], Some(77), &[])
+            .expect("markdown");
+        assert!(!md.contains("ANCHOR_SOURCE_ID_SECRET"));
+        assert!(!md.contains("FP_HASH_SHOULD_NOT_EXPORT"));
+
+        // OS notification suppression: ONLY true when window exists, visible,
+        // NOT minimized, AND foreground focused.
+        assert!(crate::should_suppress_playback_os_notification(
+            true, true, false, true
+        ));
+        assert!(!crate::should_suppress_playback_os_notification(
+            false, true, false, true
+        ));
+        assert!(!crate::should_suppress_playback_os_notification(
+            true, false, false, true
+        ));
+        assert!(!crate::should_suppress_playback_os_notification(
+            true, true, true, true
+        ));
+        assert!(!crate::should_suppress_playback_os_notification(
+            true, true, false, false
+        ));
     }
 }

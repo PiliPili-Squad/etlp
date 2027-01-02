@@ -16,7 +16,9 @@ import { useI18n, useLocale, type I18nKey, type T } from "../i18n";
 import { localizeSyncReason } from "../syncReason";
 import {
     mapBackendError,
+    type DirectReplayOutcome,
     type PlaybackErrorDto,
+    type TimelineSessionAvailabilityDto,
     type TraktStatus,
 } from "./settings/types";
 import {
@@ -125,6 +127,7 @@ interface SyncConfigFlags {
     trakt_enable_host?: string;
     trakt_token_present?: boolean;
     trakt_status?: TraktStatus;
+    timeline_node_action?: string;
 }
 
 // ── Recent playback errors (session-scoped; backend keeps the bounded list) ──
@@ -449,6 +452,26 @@ function SearchGlyph() {
     );
 }
 
+function ExternalLinkGlyph() {
+    return (
+        <svg
+            width="12"
+            height="12"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.9"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+        >
+            <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+            <polyline points="15 3 21 3 21 9" />
+            <line x1="10" y1="14" x2="21" y2="3" />
+        </svg>
+    );
+}
+
 function CopyGlyph() {
     return (
         <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -743,6 +766,12 @@ export default function Overview({
     const [todayTotal, setTodayTotal] = useState<number | null>(null);
     const [todayCutoff, setTodayCutoff] = useState<number>(() => startOfTodayMs());
     const [syncConfigured, setSyncConfigured] = useState(false);
+    const [timelineNodeAction, setTimelineNodeAction] = useState<string>("open_web");
+    const [sessionAvailableById, setSessionAvailableById] = useState<
+        Record<number, boolean>
+    >({});
+    const [replayingId, setReplayingId] = useState<number | null>(null);
+    const replayingRef = useRef<number | null>(null);
     const [traktNoticeState, setTraktNoticeState] = useState<
         "refresh_pending" | "reauth_required" | null
     >(null);
@@ -1552,6 +1581,10 @@ export default function Overview({
                 Boolean(cfg.trakt_enable_host?.trim());
             const next = bangumiReady || traktReady;
             setSyncConfigured((prev) => (prev === next ? prev : next));
+            const nextNodeAction = cfg.timeline_node_action || "open_web";
+            setTimelineNodeAction((prev) =>
+                prev === nextNodeAction ? prev : nextNodeAction,
+            );
             const nextTraktNotice =
                 Boolean(cfg.trakt_enabled) &&
                 (cfg.trakt_status === "reauth_required" ||
@@ -1831,6 +1864,125 @@ export default function Overview({
     const visibleRecords = useMemo(
         () => recentSyncs.filter(isTimelineRecord),
         [recentSyncs],
+    );
+
+    const directReplayRecordIds = useMemo(
+        () =>
+            visibleRecords
+                .filter((rec) => {
+                    const srv = rec.playback?.server?.toLowerCase();
+                    return (
+                        (srv === "emby" || srv === "jellyfin") &&
+                        Boolean(rec.playback?.item_id?.trim())
+                    );
+                })
+                .map((rec) => rec.id),
+        [visibleRecords],
+    );
+    const directReplayRecordIdsKey = directReplayRecordIds.join(",");
+
+    const refreshSessionAvailability = useCallback(async () => {
+        if (timelineNodeAction !== "direct_play" || directReplayRecordIds.length === 0) {
+            setSessionAvailableById({});
+            return;
+        }
+        try {
+            const dto = await invoke<TimelineSessionAvailabilityDto>(
+                "query_timeline_session_availability",
+                { recordIds: directReplayRecordIds },
+            );
+            const next: Record<number, boolean> = {};
+            if (dto?.by_record_id) {
+                for (const [k, v] of Object.entries(dto.by_record_id)) {
+                    next[Number(k)] = Boolean(v);
+                }
+            }
+            setSessionAvailableById(next);
+        } catch {
+            /* older backend without the command */
+        }
+    }, [timelineNodeAction, directReplayRecordIds]);
+
+    useEffect(() => {
+        void refreshSessionAvailability();
+    }, [refreshSessionAvailability, directReplayRecordIdsKey, configRev]);
+
+    const handleDirectReplay = useCallback(
+        async (recordId: number, fallbackUrl: string | null) => {
+            if (replayingRef.current !== null) return;
+            replayingRef.current = recordId;
+            setReplayingId(recordId);
+            try {
+                const outcome = await invoke<DirectReplayOutcome>(
+                    "trigger_timeline_direct_replay",
+                    { recordId },
+                );
+                if (!outcome) return;
+                if (outcome.status === "busy") {
+                    return;
+                }
+                if (outcome.status === "accepted") {
+                    const epTag =
+                        !outcome.is_movie && outcome.episode_index != null
+                            ? outcome.season_number != null
+                                ? ` S${outcome.season_number}E${outcome.episode_index}`
+                                : ` E${outcome.episode_index}`
+                            : "";
+                    addToast(
+                        t("ov_replay_starting", {
+                            title: `${outcome.title}${epTag}`.trim(),
+                        }),
+                    );
+                    return;
+                }
+                if (outcome.status === "fallback_open_web") {
+                    const targetUrl = outcome.web_url?.trim() || fallbackUrl || null;
+                    const safeUrl =
+                        targetUrl && /^https?:\/\//i.test(targetUrl) ? targetUrl : null;
+                    if (outcome.reason === "auth_expired_401") {
+                        void refreshSessionAvailability();
+                        if (safeUrl) {
+                            void handleOpenUrl(safeUrl);
+                            addToast(t("ov_replay_err_401_opened"), true);
+                        } else {
+                            addToast(t("ov_replay_err_401"), true);
+                        }
+                    } else if (outcome.reason === "forbidden_403") {
+                        if (safeUrl) {
+                            void handleOpenUrl(safeUrl);
+                            addToast(t("ov_replay_err_403_opened"), true);
+                        } else {
+                            addToast(t("ov_replay_err_403"), true);
+                        }
+                    } else if (safeUrl) {
+                        void handleOpenUrl(safeUrl);
+                    }
+                    return;
+                }
+                if (outcome.status === "failed") {
+                    const codeMap: Record<string, I18nKey> = {
+                        player_missing: "ov_replay_err_player_missing",
+                        service_offline: "ov_replay_err_offline",
+                        not_found_404: "ov_replay_err_404",
+                        no_media_sources: "ov_replay_err_no_sources",
+                        redirect_failed: "ov_replay_err_redirect",
+                        rate_limited_429: "ov_replay_err_429",
+                        server_error_5xx: "ov_replay_err_5xx",
+                        timeout: "ov_replay_err_timeout",
+                        network: "ov_replay_err_network",
+                    };
+                    if (outcome.code === "cancelled") return;
+                    const key = codeMap[outcome.code] ?? "ov_replay_err_network";
+                    addToast(t(key), true);
+                }
+            } catch (e) {
+                addToast(mapBackendError(e, t), true);
+            } finally {
+                replayingRef.current = null;
+                setReplayingId(null);
+            }
+        },
+        [addToast, handleOpenUrl, refreshSessionAvailability, t],
     );
 
     const dayGroups = useMemo(() => {
@@ -2306,6 +2458,30 @@ export default function Overview({
                                             const hasLink =
                                                 webUrl !== null &&
                                                 /^https?:\/\//i.test(webUrl);
+                                            const srvLower =
+                                                rec.playback?.server?.toLowerCase() ?? "";
+                                            const isEmbyLike =
+                                                srvLower === "emby" ||
+                                                srvLower === "jellyfin";
+                                            const hasItemId = Boolean(
+                                                rec.playback?.item_id?.trim(),
+                                            );
+                                            const directEligible =
+                                                timelineNodeAction === "direct_play" &&
+                                                isEmbyLike &&
+                                                hasItemId;
+                                            const hasUniqueSession =
+                                                directEligible &&
+                                                sessionAvailableById[rec.id] === true;
+                                            const nodeInteractive = directEligible
+                                                ? hasLink || hasUniqueSession
+                                                : hasLink;
+                                            const showSecondaryWebBtn =
+                                                directEligible &&
+                                                hasUniqueSession &&
+                                                hasLink;
+                                            const isReplaying = replayingId === rec.id;
+
                                             const srvName = rec.playback
                                                 ? serverDisplayName(rec.playback.server)
                                                 : "";
@@ -2317,11 +2493,28 @@ export default function Overview({
                                             ]
                                                 .filter(Boolean)
                                                 .join(" · ");
-                                            const jumpAriaLabel = hasLink
-                                                ? `${tipPrimary} · ${t(
-                                                      "ov_node_open_tip",
-                                                      { server: srvName },
-                                                  )}`
+                                            const tipNote = directEligible
+                                                ? hasUniqueSession
+                                                    ? hasLink
+                                                        ? t(
+                                                              "ov_node_direct_play_tip_with_web",
+                                                          )
+                                                        : t("ov_node_direct_play_tip")
+                                                    : hasLink
+                                                      ? t("ov_node_open_tip", {
+                                                            server: srvName,
+                                                        })
+                                                      : ""
+                                                : hasLink
+                                                  ? t("ov_node_open_tip", {
+                                                        server: srvName,
+                                                    })
+                                                  : "";
+                                            const nodeTooltip = tipNote
+                                                ? `${tipPrimary} · ${tipNote}`
+                                                : tipPrimary;
+                                            const jumpAriaLabel = nodeInteractive
+                                                ? nodeTooltip
                                                 : undefined;
 
                                             // Pick the primary watched Bangumi item for the main row;
@@ -2540,7 +2733,7 @@ export default function Overview({
                                             return (
                                                 <div
                                                     className={`tl-row hover-host ${rowToneClass}${
-                                                        hasLink ? " has-link" : ""
+                                                        nodeInteractive ? " has-link" : ""
                                                     }${isLocalOnly ? " is-local-only" : ""}${
                                                         flashId === rec.id
                                                             ? " is-flash"
@@ -2551,16 +2744,72 @@ export default function Overview({
                                                 >
                                                     <div className="tl-time">{clock}</div>
                                                     <div className="tl-axis">
-                                                        {hasLink ? (
+                                                        {nodeInteractive ? (
                                                             <button
                                                                 type="button"
-                                                                className="tl-node-btn"
-                                                                data-tip={tipPrimary}
+                                                                className={`tl-node-btn${
+                                                                    isReplaying
+                                                                        ? " is-replaying"
+                                                                        : ""
+                                                                }`}
+                                                                data-tip={nodeTooltip}
                                                                 aria-label={jumpAriaLabel}
-                                                                onClick={() =>
-                                                                    void handleOpenUrl(
-                                                                        webUrl,
-                                                                    )
+                                                                aria-busy={
+                                                                    isReplaying ||
+                                                                    undefined
+                                                                }
+                                                                onClick={(e) => {
+                                                                    if (
+                                                                        showSecondaryWebBtn &&
+                                                                        webUrl &&
+                                                                        (e.ctrlKey ||
+                                                                            e.metaKey ||
+                                                                            e.shiftKey ||
+                                                                            e.altKey)
+                                                                    ) {
+                                                                        e.preventDefault();
+                                                                        void handleOpenUrl(
+                                                                            webUrl,
+                                                                        );
+                                                                        return;
+                                                                    }
+                                                                    if (directEligible) {
+                                                                        void handleDirectReplay(
+                                                                            rec.id,
+                                                                            webUrl,
+                                                                        );
+                                                                    } else if (webUrl) {
+                                                                        void handleOpenUrl(
+                                                                            webUrl,
+                                                                        );
+                                                                    }
+                                                                }}
+                                                                onContextMenu={
+                                                                    showSecondaryWebBtn &&
+                                                                    webUrl
+                                                                        ? (e) => {
+                                                                              e.preventDefault();
+                                                                              void handleOpenUrl(
+                                                                                  webUrl,
+                                                                              );
+                                                                          }
+                                                                        : undefined
+                                                                }
+                                                                onAuxClick={
+                                                                    showSecondaryWebBtn &&
+                                                                    webUrl
+                                                                        ? (e) => {
+                                                                              if (
+                                                                                  e.button ===
+                                                                                  1
+                                                                              ) {
+                                                                                  e.preventDefault();
+                                                                                  void handleOpenUrl(
+                                                                                      webUrl,
+                                                                                  );
+                                                                              }
+                                                                          }
+                                                                        : undefined
                                                                 }
                                                             >
                                                                 <span
@@ -2688,29 +2937,62 @@ export default function Overview({
                                                                     </>
                                                                 )}
                                                             </div>
-                                                            {diagEligible && (
-                                                                <button
-                                                                    type="button"
-                                                                    className="btn-text hover-diag"
-                                                                    data-tip={
-                                                                        copyingId ===
-                                                                        rec.id
-                                                                            ? t(
-                                                                                  "ov_diag_copied",
-                                                                              )
-                                                                            : t(
-                                                                                  "ov_diag_copy_tip",
-                                                                              )
-                                                                    }
-                                                                    onClick={() =>
-                                                                        void handleCopyDiagnostic(
-                                                                            rec.id,
-                                                                        )
-                                                                    }
-                                                                >
-                                                                    <CopyGlyph />
-                                                                    {t("ov_diag_copy")}
-                                                                </button>
+                                                            {(showSecondaryWebBtn ||
+                                                                diagEligible) && (
+                                                                <div className="tl-row-actions">
+                                                                    {showSecondaryWebBtn &&
+                                                                        webUrl && (
+                                                                            <button
+                                                                                type="button"
+                                                                                className="btn-text hover-diag tl-open-web-btn"
+                                                                                aria-label={t(
+                                                                                    "ov_node_open_web_btn",
+                                                                                    {
+                                                                                        server: srvName,
+                                                                                    },
+                                                                                )}
+                                                                                data-tip={t(
+                                                                                    "ov_node_open_tip",
+                                                                                    {
+                                                                                        server: srvName,
+                                                                                    },
+                                                                                )}
+                                                                                onClick={() =>
+                                                                                    void handleOpenUrl(
+                                                                                        webUrl,
+                                                                                    )
+                                                                                }
+                                                                            >
+                                                                                <ExternalLinkGlyph />
+                                                                            </button>
+                                                                        )}
+                                                                    {diagEligible && (
+                                                                        <button
+                                                                            type="button"
+                                                                            className="btn-text hover-diag"
+                                                                            data-tip={
+                                                                                copyingId ===
+                                                                                rec.id
+                                                                                    ? t(
+                                                                                          "ov_diag_copied",
+                                                                                      )
+                                                                                    : t(
+                                                                                          "ov_diag_copy_tip",
+                                                                                      )
+                                                                            }
+                                                                            onClick={() =>
+                                                                                void handleCopyDiagnostic(
+                                                                                    rec.id,
+                                                                                )
+                                                                            }
+                                                                        >
+                                                                            <CopyGlyph />
+                                                                            {t(
+                                                                                "ov_diag_copy",
+                                                                            )}
+                                                                        </button>
+                                                                    )}
+                                                                </div>
                                                             )}
                                                         </div>
 

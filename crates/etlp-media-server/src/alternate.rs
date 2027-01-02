@@ -365,6 +365,90 @@ pub fn assemble_episodes_alt(
     finalize_playlist(ctx, &episodes)
 }
 
+/// Pick the initial media source for `target_item` during timeline direct
+/// replay, aligned with the active [`PlaylistVersionSelection`] strategy and
+/// optional anchor from the recorded episode.
+#[must_use]
+pub fn select_replay_initial_source<'a>(
+    target_item: &'a Item,
+    same_as_recorded: bool,
+    recorded_source_id: Option<&str>,
+    recorded_anchor: Option<(&Item, &MediaSource)>,
+    version_filter: &str,
+    version_prefer: &[String],
+    mode: PlaylistVersionSelection,
+) -> Option<&'a MediaSource> {
+    if target_item.media_sources.is_empty() {
+        return None;
+    }
+    if same_as_recorded
+        && let Some(anchor_id) =
+            recorded_source_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(found) =
+            target_item.media_sources.iter().find(|s| s.id == anchor_id)
+    {
+        return Some(found);
+    }
+
+    let has_effective_prefer = has_effective_version_prefer(version_prefer);
+    let effective_mode = match mode {
+        PlaylistVersionSelection::PreferOnly if !has_effective_prefer => {
+            PlaylistVersionSelection::FollowWithPrefer
+        }
+        other => other,
+    };
+
+    if effective_mode == PlaylistVersionSelection::PreferOnly {
+        return pick_alt_source(
+            target_item,
+            "",
+            "",
+            None,
+            &[],
+            None,
+            version_prefer,
+        );
+    }
+
+    let preference: &[String] =
+        if effective_mode == PlaylistVersionSelection::FollowWithPrefer {
+            version_prefer
+        } else {
+            &[]
+        };
+
+    if let Some((rec_item, rec_src)) = recorded_anchor {
+        let template_re = build_alt_template_regex(
+            rec_item.parent_index_number,
+            rec_item.index_number,
+            &rec_src.path,
+            &rec_src.name,
+        );
+        let from_path = extract_filter_tokens(version_filter, &rec_src.path)
+            .unwrap_or_default();
+        let filter_tokens = if !from_path.is_empty() {
+            from_path
+        } else {
+            extract_filter_tokens(version_filter, &rec_src.name)
+                .unwrap_or_default()
+        };
+        let label = version_label(rec_src);
+        pick_alt_source(
+            target_item,
+            "",
+            "",
+            template_re.as_ref(),
+            &filter_tokens,
+            Some(label.as_str()),
+            preference,
+        )
+    } else if !preference.is_empty() {
+        pick_alt_source(target_item, "", "", None, &[], None, preference)
+    } else {
+        target_item.media_sources.first()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use etlp_core::Server;

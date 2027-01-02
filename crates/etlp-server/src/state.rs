@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -189,18 +189,59 @@ pub struct AppState {
     /// Bounded, TTL-scoped map of pending single-use Trakt PKCE (`S256`)
     /// sessions keyed by CSRF `state`.
     trakt_pkce_pending: std::sync::Mutex<HashMap<String, PendingTraktPkce>>,
+    /// Isolated persistent store for Emby / Jellyfin direct-replay sessions.
+    /// Shared with the GUI host layer (`GuiState`) when running embedded so
+    /// cold-start OFFLINE, running, and paused states observe the exact same
+    /// source of truth.
+    pub session_store: crate::session_store::MediaSessionStore,
+    /// Single-flight lock preventing overlapping timeline direct-replay
+    /// resolutions from launching duplicate player processes.
+    direct_replay_in_flight: Arc<AtomicBool>,
+}
+
+/// RAII guard that clears `direct_replay_in_flight` on every exit path.
+pub(crate) struct DirectReplayGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for DirectReplayGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
 }
 
 /// The shared handle used by every route handler.
 pub type SharedState = Arc<AppState>;
 
 impl AppState {
-    /// Construct a new `AppState` from pre-built dependencies.
+    /// Construct a new `AppState` from pre-built dependencies, opening its own
+    /// [`MediaSessionStore`](crate::session_store::MediaSessionStore) under
+    /// `working_dir`.
     pub fn new(
         config: Config,
         dl_manager: DownloadManager,
         http_client: HttpClient,
         working_dir: PathBuf,
+    ) -> Self {
+        let session_store =
+            crate::session_store::MediaSessionStore::open(&working_dir);
+        Self::new_with_session_store(
+            config,
+            dl_manager,
+            http_client,
+            working_dir,
+            session_store,
+        )
+    }
+
+    /// Construct a new `AppState` injecting a host-owned shared
+    /// [`MediaSessionStore`](crate::session_store::MediaSessionStore).
+    pub fn new_with_session_store(
+        config: Config,
+        dl_manager: DownloadManager,
+        http_client: HttpClient,
+        working_dir: PathBuf,
+        session_store: crate::session_store::MediaSessionStore,
     ) -> Self {
         let initial_sessions =
             Self::load_active_sessions_from_disk(&working_dir);
@@ -222,7 +263,22 @@ impl AppState {
             sync_notify_tx: RwLock::new(None),
             playback_notify_tx: RwLock::new(None),
             trakt_pkce_pending: std::sync::Mutex::new(HashMap::new()),
+            session_store,
+            direct_replay_in_flight: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Attempt to claim the single-flight slot for timeline direct replay.
+    /// Returns `None` if another direct replay resolution is already in flight.
+    pub(crate) fn try_acquire_direct_replay_guard(
+        &self,
+    ) -> Option<DirectReplayGuard> {
+        self.direct_replay_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| DirectReplayGuard {
+                flag: self.direct_replay_in_flight.clone(),
+            })
     }
 
     /// Register a single-use Trakt PKCE session for the given CSRF `state`.

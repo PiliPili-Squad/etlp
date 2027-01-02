@@ -367,6 +367,59 @@ impl SyncNotifyMode {
     }
 }
 
+/// Primary action triggered when clicking an Emby / Jellyfin node in the Home
+/// Overview timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimelineNodeAction {
+    /// Open the media server item page in the external browser (default).
+    #[default]
+    OpenWeb,
+    /// Resolve live stream info and launch the local player directly.
+    DirectPlay,
+}
+
+impl TimelineNodeAction {
+    /// Stable TOML/DTO string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenWeb => "open_web",
+            Self::DirectPlay => "direct_play",
+        }
+    }
+
+    /// Whether direct local playback from timeline nodes is enabled.
+    #[must_use]
+    pub const fn is_direct_play(self) -> bool {
+        matches!(self, Self::DirectPlay)
+    }
+}
+
+/// Episode targeting strategy used when direct-playing a series episode node
+/// from the Home Overview timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimelineEpisodeTarget {
+    /// Strictly play the episode recorded on the clicked timeline node (default).
+    #[default]
+    ExactRecorded,
+    /// Advance to the next unwatched episode in the same season when the
+    /// recorded episode is already marked watched on the media server.
+    NextUnwatched,
+}
+
+impl TimelineEpisodeTarget {
+    /// Stable TOML/DTO string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExactRecorded => "exact_recorded",
+            Self::NextUnwatched => "next_unwatched",
+        }
+    }
+}
+
 /// Default number of recent sync records kept when local persistence is on.
 ///
 /// `0` in the config means "unlimited", so this is only the fallback used when
@@ -422,6 +475,12 @@ pub struct GuiSection {
     /// no artificial upper bound is applied.
     #[serde(default = "default_recent_sync_limit")]
     pub recent_sync_limit: usize,
+    /// Primary click behavior for Emby / Jellyfin timeline nodes.
+    #[serde(default)]
+    pub timeline_node_action: TimelineNodeAction,
+    /// Episode targeting strategy when `timeline_node_action = "direct_play"`.
+    #[serde(default)]
+    pub timeline_episode_target: TimelineEpisodeTarget,
 }
 
 impl Default for GuiSection {
@@ -438,6 +497,8 @@ impl Default for GuiSection {
             onboarding_completed: false,
             persist_recent_syncs: true,
             recent_sync_limit: DEFAULT_RECENT_SYNC_LIMIT,
+            timeline_node_action: TimelineNodeAction::default(),
+            timeline_episode_target: TimelineEpisodeTarget::default(),
         }
     }
 }
@@ -2012,6 +2073,52 @@ dst = 'F:\media'
         let err = Config::load_from_dir(dir.path());
         assert!(matches!(err, Err(ConfigError::Parse { .. })));
 
+        Ok(())
+    }
+
+    #[test]
+    fn gui_timeline_replay_options_default_and_parse_all_variants()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        write_config(dir.path(), "config.toml", "");
+        let cfg = Config::load_from_dir(dir.path())?;
+        assert_eq!(cfg.gui.timeline_node_action, TimelineNodeAction::OpenWeb);
+        assert_eq!(cfg.gui.timeline_node_action.as_str(), "open_web");
+        assert!(!cfg.gui.timeline_node_action.is_direct_play());
+        assert_eq!(
+            cfg.gui.timeline_episode_target,
+            TimelineEpisodeTarget::ExactRecorded
+        );
+        assert_eq!(cfg.gui.timeline_episode_target.as_str(), "exact_recorded");
+
+        write_config(
+            dir.path(),
+            "config.toml",
+            "[gui]\n\
+             timeline_node_action = \"direct_play\"\n\
+             timeline_episode_target = \"next_unwatched\"\n",
+        );
+        let cfg = Config::load_from_dir(dir.path())?;
+        assert_eq!(
+            cfg.gui.timeline_node_action,
+            TimelineNodeAction::DirectPlay
+        );
+        assert!(cfg.gui.timeline_node_action.is_direct_play());
+        assert_eq!(
+            cfg.gui.timeline_episode_target,
+            TimelineEpisodeTarget::NextUnwatched
+        );
+        assert_eq!(cfg.gui.timeline_episode_target.as_str(), "next_unwatched");
+
+        write_config(
+            dir.path(),
+            "config.toml",
+            "[gui]\ntimeline_node_action = \"bogus\"\n",
+        );
+        assert!(matches!(
+            Config::load_from_dir(dir.path()),
+            Err(ConfigError::Parse { .. })
+        ));
         Ok(())
     }
 }

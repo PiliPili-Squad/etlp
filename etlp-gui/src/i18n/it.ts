@@ -584,6 +584,25 @@ export const it: typeof zhCN = {
         "Turning this off clears the local file immediately and stops writing new records",
     sys_recent_sync_limit: "Retention Limit",
     sys_recent_sync_limit_desc: "Default 100 records; 0 means no limit",
+    sys_timeline_interaction: "Interazione nodi cronologia",
+    sys_timeline_node_action: "Azione clic sul nodo della cronologia",
+    sys_timeline_node_action_desc:
+        "Per impostazione predefinita apre la pagina dell'elemento sul server multimediale senza salvare credenziali; passando alla riproduzione diretta, le credenziali di sessione verranno salvate localmente in modo sicuro alle successive riproduzioni Emby / Jellyfin dal browser.",
+    sys_timeline_action_open_web: "Apri pagina multimediale",
+    sys_timeline_action_direct_play: "Avvia direttamente il player",
+    sys_timeline_episode_target: "Episodio di destinazione",
+    sys_timeline_episode_target_desc:
+        "Determina l'episodio di destinazione e il punto di ripresa rigorosamente dallo stato di visione in tempo reale del server multimediale.",
+    sys_timeline_target_exact: "Episodio esatto registrato",
+    sys_timeline_target_next_unwatched: "Prossimo episodio non visto della stagione",
+    sys_clear_sessions: "Cancella sessioni multimediali salvate",
+    sys_clear_sessions_desc:
+        "{count} sessione/i del server multimediale salvata/e su questo dispositivo",
+    sys_clear_sessions_empty:
+        "0 sessioni del server multimediale salvate su questo dispositivo",
+    sys_clear_sessions_btn: "Cancella",
+    sys_clear_sessions_done: "Cancellate {count} sessioni multimediali salvate",
+    sys_clear_sessions_failed: "Impossibile cancellare le sessioni multimediali salvate",
     sys_reopen_onboarding: "Reopen Setup Guide",
     sys_reopen_onboarding_desc:
         "Walk through the 3 steps again: local player, browser userscript and optional sync",
@@ -741,6 +760,37 @@ export const it: typeof zhCN = {
     ov_dial_start_tip: "Click to start the local service",
     ov_dial_stop_tip: "Click to stop the local service",
     ov_node_open_tip: "Open in {server}",
+    ov_node_direct_play_tip: "Clicca per riprodurre direttamente",
+    ov_node_direct_play_tip_with_web:
+        "Clicca per riprodurre direttamente · Clic destro per aprire la pagina",
+    ov_node_open_web_btn: "Apri pagina dell'elemento in {server}",
+    ov_replay_starting: "Avvio del player: {title}",
+    ov_replay_err_401_opened:
+        "Accesso al server multimediale scaduto — sessione locale cancellata e pagina dell'elemento aperta.",
+    ov_replay_err_401:
+        "Accesso al server multimediale scaduto — sessione locale cancellata.",
+    ov_replay_err_403_opened:
+        "Accesso negato dal server multimediale (limite di concorrenza, permessi o criteri) — pagina aperta per la verifica.",
+    ov_replay_err_403:
+        "Accesso negato dal server multimediale (limite di concorrenza, permessi o criteri).",
+    ov_replay_err_player_missing:
+        "Player locale configurato non trovato — controlla il percorso del player nelle Impostazioni.",
+    ov_replay_err_offline:
+        "Il servizio locale è offline — avvia il servizio prima della riproduzione diretta.",
+    ov_replay_err_404: "Elemento non trovato sul server multimediale (404).",
+    ov_replay_err_no_sources:
+        "Il server multimediale non ha restituito sorgenti riproducibili.",
+    ov_replay_err_redirect:
+        "Impossibile risolvere l'URL di reindirizzamento dello stream.",
+    ov_replay_err_429:
+        "Troppe richieste al server multimediale (429) — riprova tra poco.",
+    ov_replay_err_5xx:
+        "Il server multimediale ha restituito un errore (5xx) — riprova tra poco.",
+    ov_replay_err_timeout:
+        "Timeout di connessione al server multimediale (10 s) — controlla la connessione e riprova.",
+    ov_replay_err_network:
+        "Impossibile raggiungere il server multimediale — controlla rete e stato del server.",
+    ov_pb_failed_toast: "Avvio del player non riuscito: {title}",
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",

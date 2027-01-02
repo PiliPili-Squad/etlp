@@ -178,6 +178,9 @@ pub struct UserData {
     /// Whether the user has marked the item as played/watched.
     #[serde(rename = "Played", default)]
     pub played: bool,
+    /// Resume position in 100ns ticks (Emby / Jellyfin).
+    #[serde(rename = "PlaybackPositionTicks", default)]
+    pub playback_position_ticks: i64,
 }
 
 /// Response of `Items/{id}/PlaybackInfo`.

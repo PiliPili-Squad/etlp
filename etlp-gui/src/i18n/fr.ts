@@ -594,6 +594,25 @@ export const fr: typeof zhCN = {
         "Turning this off clears the local file immediately and stops writing new records",
     sys_recent_sync_limit: "Retention Limit",
     sys_recent_sync_limit_desc: "Default 100 records; 0 means no limit",
+    sys_timeline_interaction: "Interaction des nœuds de la chronologie",
+    sys_timeline_node_action: "Action au clic sur un nœud",
+    sys_timeline_node_action_desc:
+        "Ouvre par défaut la page de l'élément sur le serveur multimédia sans enregistrer d'identifiants ; passer à la lecture directe enregistre localement les identifiants de session lors des lectures suivantes sur Emby / Jellyfin dans le navigateur.",
+    sys_timeline_action_open_web: "Ouvrir la page média",
+    sys_timeline_action_direct_play: "Lancer le lecteur directement",
+    sys_timeline_episode_target: "Épisode cible",
+    sys_timeline_episode_target_desc:
+        "Détermine l'épisode cible et le point de reprise strictement d'après l'état de visionnage en direct du serveur multimédia.",
+    sys_timeline_target_exact: "Épisode exact enregistré",
+    sys_timeline_target_next_unwatched: "Prochain épisode non vu de la saison",
+    sys_clear_sessions: "Effacer les sessions média enregistrées",
+    sys_clear_sessions_desc:
+        "{count} session(s) de serveur multimédia enregistrée(s) sur cet appareil",
+    sys_clear_sessions_empty:
+        "0 session de serveur multimédia enregistrée sur cet appareil",
+    sys_clear_sessions_btn: "Effacer",
+    sys_clear_sessions_done: "{count} session(s) média enregistrée(s) effacée(s)",
+    sys_clear_sessions_failed: "Échec de la suppression des sessions média enregistrées",
     sys_reopen_onboarding: "Reopen Setup Guide",
     sys_reopen_onboarding_desc:
         "Walk through the 3 steps again: local player, browser userscript and optional sync",
@@ -751,6 +770,34 @@ export const fr: typeof zhCN = {
     ov_dial_start_tip: "Click to start the local service",
     ov_dial_stop_tip: "Click to stop the local service",
     ov_node_open_tip: "Open in {server}",
+    ov_node_direct_play_tip: "Cliquer pour lire directement",
+    ov_node_direct_play_tip_with_web:
+        "Cliquer pour lire directement · Clic droit pour ouvrir la page",
+    ov_node_open_web_btn: "Ouvrir la page de l'élément dans {server}",
+    ov_replay_starting: "Lancement du lecteur : {title}",
+    ov_replay_err_401_opened:
+        "Connexion au serveur multimédia expirée — session locale effacée et page de l'élément ouverte.",
+    ov_replay_err_401:
+        "Connexion au serveur multimédia expirée — session locale effacée.",
+    ov_replay_err_403_opened:
+        "Accès refusé par le serveur multimédia (limite de concurrence, permissions ou stratégie) — page ouverte pour vérification.",
+    ov_replay_err_403:
+        "Accès refusé par le serveur multimédia (limite de concurrence, permissions ou stratégie).",
+    ov_replay_err_player_missing:
+        "Lecteur local configuré introuvable — vérifiez le chemin du lecteur dans les Paramètres.",
+    ov_replay_err_offline:
+        "Le service local est hors ligne — démarrez le service avant la lecture directe.",
+    ov_replay_err_404: "Élément introuvable sur le serveur multimédia (404).",
+    ov_replay_err_no_sources: "Le serveur multimédia n'a renvoyé aucune source lisible.",
+    ov_replay_err_redirect: "Impossible de résoudre l'URL de redirection du flux.",
+    ov_replay_err_429:
+        "Trop de requêtes vers le serveur multimédia (429) — réessayez sous peu.",
+    ov_replay_err_5xx: "Erreur du serveur multimédia (5xx) — réessayez sous peu.",
+    ov_replay_err_timeout:
+        "Délai d'attente dépassé lors de la connexion au serveur multimédia (10 s) — vérifiez la connexion et réessayez.",
+    ov_replay_err_network:
+        "Impossible de joindre le serveur multimédia — vérifiez le réseau et l'état du serveur.",
+    ov_pb_failed_toast: "Échec du lancement du lecteur : {title}",
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",

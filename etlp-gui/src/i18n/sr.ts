@@ -573,6 +573,25 @@ export const sr: typeof zhCN = {
         "Turning this off clears the local file immediately and stops writing new records",
     sys_recent_sync_limit: "Retention Limit",
     sys_recent_sync_limit_desc: "Default 100 records; 0 means no limit",
+    sys_timeline_interaction: "Интеракција са чворовима временске линије",
+    sys_timeline_node_action: "Радња кликом на чвор временске линије",
+    sys_timeline_node_action_desc:
+        "Подразумевано отвара страницу ставке на медијском серверу без чувања акредитива; пребацивањем на директну репродукцију локално се безбедно чувају подаци сесије при наредним Emby / Jellyfin репродукцијама у прегледачу.",
+    sys_timeline_action_open_web: "Отвори страницу медија",
+    sys_timeline_action_direct_play: "Директно покрени плејер",
+    sys_timeline_episode_target: "Циљна епизода за репродукцију",
+    sys_timeline_episode_target_desc:
+        "Одређује циљну епизоду и позицију наставка строго на основу тренутног стања гледања на медијском серверу.",
+    sys_timeline_target_exact: "Тачно забележена епизода",
+    sys_timeline_target_next_unwatched: "Следећа непогледана епизода у сезони",
+    sys_clear_sessions: "Обриши сачуване медијске сесије",
+    sys_clear_sessions_desc:
+        "На овом уређају је тренутно сачувано сесија медијског сервера: {count}",
+    sys_clear_sessions_empty:
+        "На овом уређају је тренутно сачувано сесија медијског сервера: 0",
+    sys_clear_sessions_btn: "Обриши",
+    sys_clear_sessions_done: "Обрисано сачуваних медијских сесија: {count}",
+    sys_clear_sessions_failed: "Брисање сачуваних медијских сесија није успело",
     sys_reopen_onboarding: "Reopen Setup Guide",
     sys_reopen_onboarding_desc:
         "Walk through the 3 steps again: local player, browser userscript and optional sync",
@@ -730,6 +749,35 @@ export const sr: typeof zhCN = {
     ov_dial_start_tip: "Click to start the local service",
     ov_dial_stop_tip: "Click to stop the local service",
     ov_node_open_tip: "Open in {server}",
+    ov_node_direct_play_tip: "Кликните за директну репродукцију",
+    ov_node_direct_play_tip_with_web:
+        "Кликните за директну репродукцију · Десни клик за отварање странице",
+    ov_node_open_web_btn: "Отвори страницу ставке у {server}",
+    ov_replay_starting: "Покретање плејера: {title}",
+    ov_replay_err_401_opened:
+        "Пријава на медијски сервер је истекла — локална сесија је обрисана и страница ставке је отворена.",
+    ov_replay_err_401:
+        "Пријава на медијски сервер је истекла — локална сесија је обрисана.",
+    ov_replay_err_403_opened:
+        "Медијски сервер је одбио приступ (ограничење истовремености, дозвола или политике) — страница је отворена ради провере.",
+    ov_replay_err_403:
+        "Медијски сервер је одбио приступ (ограничење истовремености, дозвола или политике).",
+    ov_replay_err_player_missing:
+        "Подешени локални плејер није пронађен — проверите путању плејера у Подешавањима.",
+    ov_replay_err_offline:
+        "Локални сервис није покренут — покрените сервис пре директне репродукције.",
+    ov_replay_err_404: "Ставка није пронађена на медијском серверу (404).",
+    ov_replay_err_no_sources: "Медијски сервер није вратио изворе за репродукцију.",
+    ov_replay_err_redirect: "Разрешавање URL адресе преусмеравања стрима није успело.",
+    ov_replay_err_429:
+        "Медијски сервер је ограничио захтеве (429) — покушајте поново ускоро.",
+    ov_replay_err_5xx:
+        "Медијски сервер је вратио грешку сервера (5xx) — покушајте поново ускоро.",
+    ov_replay_err_timeout:
+        "Истекло је време за повезивање са медијским сервером (10 s) — проверите везу и покушајте поново.",
+    ov_replay_err_network:
+        "Није могуће повезивање са медијским сервером — проверите мрежу и статус сервера.",
+    ov_pb_failed_toast: "Покретање плејера није успело: {title}",
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",

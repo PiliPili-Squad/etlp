@@ -569,6 +569,26 @@ export const ja: typeof zhCN = {
         "オフにするとローカルファイルを即座に削除し、新しい記録の書き込みも停止します",
     sys_recent_sync_limit: "保存件数の上限",
     sys_recent_sync_limit_desc: "標準 100 件。0 で無制限",
+    sys_timeline_interaction: "タイムラインノードの操作",
+    sys_timeline_node_action: "タイムラインノードのクリック動作",
+    sys_timeline_node_action_desc:
+        "既定では認証情報を保存せずメディアサーバーの項目ページを開きます。直接再生に切り替えると、以降のブラウザでの Emby / Jellyfin 再生時にセッション認証情報をローカルに安全に保存します",
+    sys_timeline_action_open_web: "メディアページを開く",
+    sys_timeline_action_direct_play: "プレーヤーを直接起動",
+    sys_timeline_episode_target: "エピソードの再生対象",
+    sys_timeline_episode_target_desc:
+        "メディアサーバーのリアルタイムな視聴状態に厳密に従って再生対象エピソードと再開位置を決定します",
+    sys_timeline_target_exact: "記録されたエピソードをそのまま再生",
+    sys_timeline_target_next_unwatched: "同シーズンの次の未視聴エピソード",
+    sys_clear_sessions: "保存済みメディアサーバーセッションを削除",
+    sys_clear_sessions_desc:
+        "現在この端末に {count} 件のメディアサーバーセッション認証情報が保存されています",
+    sys_clear_sessions_empty:
+        "現在この端末に保存されているメディアサーバーセッション認証情報は 0 件です",
+    sys_clear_sessions_btn: "クリア",
+    sys_clear_sessions_done:
+        "保存済みのメディアサーバーセッション {count} 件を削除しました",
+    sys_clear_sessions_failed: "保存済みメディアサーバーセッションの削除に失敗しました",
     sys_reopen_onboarding: "セットアップガイドを再表示",
     sys_reopen_onboarding_desc:
         "3 ステップの流れ（ローカルプレーヤー、ブラウザスクリプト、任意の同期）をもう一度確認できます",
@@ -727,6 +747,35 @@ export const ja: typeof zhCN = {
     ov_dial_start_tip: "クリックしてローカルサービスを起動",
     ov_dial_stop_tip: "クリックしてローカルサービスを停止",
     ov_node_open_tip: "{server} を開く",
+    ov_node_direct_play_tip: "クリックして直接再生",
+    ov_node_direct_play_tip_with_web: "クリックして直接再生 · 右クリックでページを開く",
+    ov_node_open_web_btn: "{server} で項目ページを開く",
+    ov_replay_starting: "プレーヤーを起動中：{title}",
+    ov_replay_err_401_opened:
+        "メディアサーバーのログイン有効期限が切れました。ローカルセッションを削除し、項目ページを開きました。",
+    ov_replay_err_401:
+        "メディアサーバーのログイン有効期限が切れました。ローカルセッションを削除しました。",
+    ov_replay_err_403_opened:
+        "メディアサーバーへのアクセスが拒否されました（同時再生数・権限・ポリシー制限）。確認のためページを開きました。",
+    ov_replay_err_403:
+        "メディアサーバーへのアクセスが拒否されました（同時再生数・権限・ポリシー制限）。",
+    ov_replay_err_player_missing:
+        "設定されたローカルプレーヤーが見つかりません。設定でプレーヤーのパスを確認してください。",
+    ov_replay_err_offline:
+        "ローカルサービスが停止しています。直接再生の前にサービスを起動してください。",
+    ov_replay_err_404: "メディアサーバー上に項目が見つかりません（404）。",
+    ov_replay_err_no_sources:
+        "メディアサーバーから再生可能なソースが返されませんでした。",
+    ov_replay_err_redirect: "ストリームのリダイレクト URL の解決に失敗しました。",
+    ov_replay_err_429:
+        "メディアサーバーのリクエスト制限に達しました（429）。しばらくしてから再試行してください。",
+    ov_replay_err_5xx:
+        "メディアサーバーでエラーが発生しました（5xx）。しばらくしてから再試行してください。",
+    ov_replay_err_timeout:
+        "メディアサーバーへの接続がタイムアウトしました（10 秒）。ネットワークを確認して再試行してください。",
+    ov_replay_err_network:
+        "メディアサーバーに接続できません。ネットワークとサーバーの状態を確認してください。",
+    ov_pb_failed_toast: "プレーヤーの起動に失敗しました：{title}",
     ov_unmatched_short: "未一致",
     ov_search_in_bgm: "Bangumi で「{title}」を検索",
     logs_latest: "↓ 最新",

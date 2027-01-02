@@ -585,6 +585,24 @@ export const pt: typeof zhCN = {
         "Turning this off clears the local file immediately and stops writing new records",
     sys_recent_sync_limit: "Retention Limit",
     sys_recent_sync_limit_desc: "Default 100 records; 0 means no limit",
+    sys_timeline_interaction: "Interação dos nós da linha do tempo",
+    sys_timeline_node_action: "Ação ao clicar no nó da linha do tempo",
+    sys_timeline_node_action_desc:
+        "Por padrão, abre a página do item no servidor de mídia sem salvar credenciais; ao alternar para reprodução direta, as credenciais de sessão serão salvas localmente com segurança nas próximas reproduções do Emby / Jellyfin no navegador.",
+    sys_timeline_action_open_web: "Abrir página de mídia",
+    sys_timeline_action_direct_play: "Abrir player diretamente",
+    sys_timeline_episode_target: "Episódio de destino",
+    sys_timeline_episode_target_desc:
+        "Define o episódio de destino e o ponto de retomada estritamente pelo estado de reprodução em tempo real do servidor de mídia.",
+    sys_timeline_target_exact: "Episódio exato registrado",
+    sys_timeline_target_next_unwatched: "Próximo episódio não assistido da temporada",
+    sys_clear_sessions: "Limpar sessões de mídia salvas",
+    sys_clear_sessions_desc:
+        "{count} sessão(ões) de servidor de mídia salva(s) neste dispositivo",
+    sys_clear_sessions_empty: "0 sessões de servidor de mídia salvas neste dispositivo",
+    sys_clear_sessions_btn: "Limpar",
+    sys_clear_sessions_done: "{count} sessão(ões) de mídia salva(s) removida(s)",
+    sys_clear_sessions_failed: "Falha ao limpar as sessões de mídia salvas",
     sys_reopen_onboarding: "Reopen Setup Guide",
     sys_reopen_onboarding_desc:
         "Walk through the 3 steps again: local player, browser userscript and optional sync",
@@ -742,6 +760,34 @@ export const pt: typeof zhCN = {
     ov_dial_start_tip: "Click to start the local service",
     ov_dial_stop_tip: "Click to stop the local service",
     ov_node_open_tip: "Open in {server}",
+    ov_node_direct_play_tip: "Clique para reproduzir diretamente",
+    ov_node_direct_play_tip_with_web:
+        "Clique para reproduzir diretamente · Botão direito para abrir a página",
+    ov_node_open_web_btn: "Abrir página do item em {server}",
+    ov_replay_starting: "Iniciando player: {title}",
+    ov_replay_err_401_opened:
+        "Login no servidor de mídia expirado — sessão local limpa e página do item aberta.",
+    ov_replay_err_401: "Login no servidor de mídia expirado — sessão local limpa.",
+    ov_replay_err_403_opened:
+        "Acesso negado pelo servidor de mídia (limite de simultaneidade, permissão ou política) — página aberta para verificação.",
+    ov_replay_err_403:
+        "Acesso negado pelo servidor de mídia (limite de simultaneidade, permissão ou política).",
+    ov_replay_err_player_missing:
+        "Player local configurado não encontrado — verifique o caminho do player em Configurações.",
+    ov_replay_err_offline:
+        "O serviço local está offline — inicie o serviço antes da reprodução direta.",
+    ov_replay_err_404: "Item não encontrado no servidor de mídia (404).",
+    ov_replay_err_no_sources: "O servidor de mídia não retornou fontes reproduzíveis.",
+    ov_replay_err_redirect: "Falha ao resolver a URL de redirecionamento do stream.",
+    ov_replay_err_429:
+        "O servidor de mídia limitou a solicitação (429) — tente novamente em breve.",
+    ov_replay_err_5xx:
+        "O servidor de mídia retornou um erro interno (5xx) — tente novamente em breve.",
+    ov_replay_err_timeout:
+        "Tempo esgotado ao contatar o servidor de mídia (10s) — verifique a conexão e tente novamente.",
+    ov_replay_err_network:
+        "Não foi possível alcançar o servidor de mídia — verifique a rede e o status do servidor.",
+    ov_pb_failed_toast: "Falha ao iniciar o player: {title}",
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",

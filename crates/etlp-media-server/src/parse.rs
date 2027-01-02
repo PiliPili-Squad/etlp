@@ -224,16 +224,123 @@ fn query_map(url: &Url) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Parse a Jellyfin auth header (`MediaBrowser Token="x", DeviceId="y"`) into a
-/// key→value map. Quotes and surrounding whitespace are stripped.
-fn jellyfin_auth(raw: &str) -> BTreeMap<String, String> {
-    raw.split(',')
+/// Parse a whitelisted Jellyfin `MediaBrowser ` auth header into a key→value
+/// map. Rejects any header value not starting with `MediaBrowser `
+/// (case-insensitive), preventing `Cookie` / `Bearer` / `Basic` leakage.
+#[must_use]
+pub fn parse_jellyfin_auth_header(
+    raw: &str,
+) -> Option<BTreeMap<String, String>> {
+    let trimmed = raw.trim();
+    const PREFIX: &str = "MediaBrowser ";
+    if trimmed.len() < PREFIX.len()
+        || !trimmed
+            .get(..PREFIX.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(PREFIX))
+    {
+        return None;
+    }
+    let rest = trimmed.get(PREFIX.len()..).unwrap_or("");
+    let map: BTreeMap<String, String> = rest
+        .split(',')
         .filter_map(|part| {
             let cleaned = part.replace(['\'', '"'], "");
             let (k, v) = cleaned.trim().split_once('=')?;
-            Some((k.trim().to_owned(), v.trim().to_owned()))
+            let key = k.trim();
+            let val = v.trim();
+            if key.is_empty() {
+                None
+            } else {
+                Some((key.to_owned(), val.to_owned()))
+            }
         })
+        .collect();
+    if map.is_empty() { None } else { Some(map) }
+}
+
+fn sanitize_mb_param(v: &str) -> String {
+    v.chars()
+        .filter(|c| !matches!(c, '"' | '\r' | '\n'))
         .collect()
+}
+
+/// Build a canonical Jellyfin `MediaBrowser ` authorization header string.
+#[must_use]
+pub fn build_jellyfin_auth_header(
+    client: Option<&str>,
+    device: Option<&str>,
+    device_id: &str,
+    version: Option<&str>,
+    token: &str,
+) -> String {
+    let c = sanitize_mb_param(
+        client
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(etlp_net::DEVICE_NAME),
+    );
+    let d = sanitize_mb_param(
+        device
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(etlp_net::DEVICE_NAME),
+    );
+    let did = sanitize_mb_param(device_id.trim());
+    let ver = sanitize_mb_param(
+        version
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(env!("CARGO_PKG_VERSION")),
+    );
+    let tok = sanitize_mb_param(token.trim());
+    format!(
+        "MediaBrowser Client=\"{c}\", Device=\"{d}\", DeviceId=\"{did}\", Version=\"{ver}\", Token=\"{tok}\""
+    )
+}
+
+/// Extract a whitelisted `MediaBrowser ` header from `headers` (case-insensitive
+/// `X-Emby-Authorization` or `Authorization`) and rebuild a clean minimal
+/// `MediaBrowser ` header string. When `token_override` is `Some`, its value
+/// replaces the header's `Token` field (keeping rotated tokens synchronized).
+#[must_use]
+pub fn extract_whitelisted_jellyfin_auth_header(
+    headers: &BTreeMap<String, String>,
+    token_override: Option<&str>,
+) -> Option<String> {
+    let parsed = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("x-emby-authorization"))
+        .find_map(|(_, v)| parse_jellyfin_auth_header(v))
+        .or_else(|| {
+            headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .find_map(|(_, v)| parse_jellyfin_auth_header(v))
+        })?;
+    let get_ci = |target: &str| -> Option<&str> {
+        parsed
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(target))
+            .map(|(_, v)| v.as_str())
+            .filter(|v| !v.is_empty())
+    };
+    let token = token_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| get_ci("Token"))?;
+    Some(build_jellyfin_auth_header(
+        get_ci("Client"),
+        get_ci("Device"),
+        get_ci("DeviceId").unwrap_or(""),
+        get_ci("Version"),
+        token,
+    ))
+}
+
+/// Parse a Jellyfin auth header (`MediaBrowser Token="x", DeviceId="y"`) into a
+/// key→value map. Quotes and surrounding whitespace are stripped.
+fn jellyfin_auth(raw: &str) -> BTreeMap<String, String> {
+    parse_jellyfin_auth_header(raw).unwrap_or_default()
 }
 
 /// The path segment after `Items/` in the playback URL.
@@ -380,11 +487,29 @@ pub async fn parse_received_data_emby(
         BTreeMap::new()
     } else {
         let raw = headers
-            .get("X-Emby-Authorization")
-            .or_else(|| headers.get("Authorization"))
-            .map(String::as_str)
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-emby-authorization"))
+            .or_else(|| {
+                headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            })
+            .map(|(_, v)| v.as_str())
             .unwrap_or("");
         jellyfin_auth(raw)
+    };
+    let jf_field = |target: &str| -> Option<String> {
+        jf_auth
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(target))
+            .map(|(_, v)| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let query_opt = |key: &str| -> Option<String> {
+        query
+            .get(key)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
     };
 
     let item_id =
@@ -392,15 +517,30 @@ pub async fn parse_received_data_emby(
     let api_key = if is_emby {
         query.get("X-Emby-Token").cloned()
     } else {
-        jf_auth.get("Token").cloned()
+        jf_field("Token")
     }
     .ok_or(ParseError::MissingField("api_key"))?;
     let device_id = if is_emby {
         query.get("X-Emby-Device-Id").cloned()
     } else {
-        jf_auth.get("DeviceId").cloned()
+        jf_field("DeviceId")
     }
     .unwrap_or_default();
+    let client_name = if is_emby {
+        query_opt("X-Emby-Client")
+    } else {
+        jf_field("Client")
+    };
+    let device_name = if is_emby {
+        query_opt("X-Emby-Device-Name")
+    } else {
+        jf_field("Device")
+    };
+    let client_version = if is_emby {
+        query_opt("X-Emby-Client-Version")
+    } else {
+        jf_field("Version")
+    };
     let user_id = query.get("UserId").cloned().unwrap_or_default();
     let sub_index: i64 = query
         .get("SubtitleStreamIndex")
@@ -656,6 +796,9 @@ pub async fn parse_received_data_emby(
         netloc: netloc.to_owned(),
         api_key,
         device_id,
+        client_name,
+        device_name,
+        client_version,
         client_id: None,
         play_session_id: play_session_id.clone(),
         headers: headers.clone(),

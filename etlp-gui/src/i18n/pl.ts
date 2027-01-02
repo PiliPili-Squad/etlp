@@ -584,6 +584,25 @@ export const pl: typeof zhCN = {
         "Turning this off clears the local file immediately and stops writing new records",
     sys_recent_sync_limit: "Retention Limit",
     sys_recent_sync_limit_desc: "Default 100 records; 0 means no limit",
+    sys_timeline_interaction: "Interakcja z węzłami osi czasu",
+    sys_timeline_node_action: "Akcja kliknięcia węzła osi czasu",
+    sys_timeline_node_action_desc:
+        "Domyślnie otwiera stronę pozycji na serwerze multimediów bez zapisywania danych logowania; przełączenie na bezpośrednie odtwarzanie bezpiecznie zapisze lokalnie dane sesji przy kolejnych odtworzeniach Emby / Jellyfin w przeglądarce.",
+    sys_timeline_action_open_web: "Otwórz stronę multimediów",
+    sys_timeline_action_direct_play: "Uruchom odtwarzacz bezpośrednio",
+    sys_timeline_episode_target: "Docelowy odcinek odtwarzania",
+    sys_timeline_episode_target_desc:
+        "Wyznacza docelowy odcinek i miejsce wznowienia ściśle na podstawie bieżącego stanu oglądania na serwerze multimediów.",
+    sys_timeline_target_exact: "Dokładny zapisany odcinek",
+    sys_timeline_target_next_unwatched: "Następny nieobejrzany odcinek w sezonie",
+    sys_clear_sessions: "Wyczyść zapisane sesje multimediów",
+    sys_clear_sessions_desc:
+        "Na tym urządzeniu zapisano obecnie sesji serwera multimediów: {count}",
+    sys_clear_sessions_empty:
+        "Na tym urządzeniu zapisano obecnie 0 sesji serwera multimediów",
+    sys_clear_sessions_btn: "Wyczyść",
+    sys_clear_sessions_done: "Wyczyszczono zapisanych sesji multimediów: {count}",
+    sys_clear_sessions_failed: "Nie udało się wyczyścić zapisanych sesji multimediów",
     sys_reopen_onboarding: "Reopen Setup Guide",
     sys_reopen_onboarding_desc:
         "Walk through the 3 steps again: local player, browser userscript and optional sync",
@@ -741,6 +760,36 @@ export const pl: typeof zhCN = {
     ov_dial_start_tip: "Click to start the local service",
     ov_dial_stop_tip: "Click to stop the local service",
     ov_node_open_tip: "Open in {server}",
+    ov_node_direct_play_tip: "Kliknij, aby odtworzyć bezpośrednio",
+    ov_node_direct_play_tip_with_web:
+        "Kliknij, aby odtworzyć bezpośrednio · PPM, aby otworzyć stronę",
+    ov_node_open_web_btn: "Otwórz stronę pozycji w {server}",
+    ov_replay_starting: "Uruchamianie odtwarzacza: {title}",
+    ov_replay_err_401_opened:
+        "Logowanie na serwerze multimediów wygasło — wyczyszczono sesję lokalną i otwarto stronę pozycji.",
+    ov_replay_err_401:
+        "Logowanie na serwerze multimediów wygasło — wyczyszczono sesję lokalną.",
+    ov_replay_err_403_opened:
+        "Serwer multimediów odmówił dostępu (limit równoczesności, uprawnień lub zasad) — otwarto stronę do sprawdzenia.",
+    ov_replay_err_403:
+        "Serwer multimediów odmówił dostępu (limit równoczesności, uprawnień lub zasad).",
+    ov_replay_err_player_missing:
+        "Nie znaleziono skonfigurowanego lokalnego odtwarzacza — sprawdź ścieżkę w Ustawieniach.",
+    ov_replay_err_offline:
+        "Usługa lokalna jest wyłączona — uruchom usługę przed bezpośrednim odtwarzaniem.",
+    ov_replay_err_404: "Nie znaleziono pozycji na serwerze multimediów (404).",
+    ov_replay_err_no_sources:
+        "Serwer multimediów nie zwrócił żadnych źródeł do odtworzenia.",
+    ov_replay_err_redirect: "Nie udało się rozpoznać adresu przekierowania strumienia.",
+    ov_replay_err_429:
+        "Serwer multimediów ograniczył liczbę żądań (429) — spróbuj ponownie za chwilę.",
+    ov_replay_err_5xx:
+        "Serwer multimediów zwrócił błąd serwera (5xx) — spróbuj ponownie za chwilę.",
+    ov_replay_err_timeout:
+        "Przekroczono limit czasu połączenia z serwerem multimediów (10 s) — sprawdź połączenie i spróbuj ponownie.",
+    ov_replay_err_network:
+        "Nie można połączyć się z serwerem multimediów — sprawdź sieć i stan serwera.",
+    ov_pb_failed_toast: "Nie udało się uruchomić odtwarzacza: {title}",
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",

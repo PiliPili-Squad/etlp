@@ -579,6 +579,25 @@ export const sk: typeof zhCN = {
         "Turning this off clears the local file immediately and stops writing new records",
     sys_recent_sync_limit: "Retention Limit",
     sys_recent_sync_limit_desc: "Default 100 records; 0 means no limit",
+    sys_timeline_interaction: "Interakcia uzlov časovej osi",
+    sys_timeline_node_action: "Akcia po kliknutí na uzol časovej osi",
+    sys_timeline_node_action_desc:
+        "Predvolene otvorí stránku položky na mediálnom serveri bez ukladania prihlasovacích údajov; prepnutím na priame prehrávanie sa pri ďalšom prehrávaní Emby / Jellyfin v prehliadači bezpečne lokálne uložia údaje relácie.",
+    sys_timeline_action_open_web: "Otvoriť stránku médií",
+    sys_timeline_action_direct_play: "Spustiť prehrávač priamo",
+    sys_timeline_episode_target: "Cieľová epizóda prehrávania",
+    sys_timeline_episode_target_desc:
+        "Určuje cieľovú epizódu a pozíciu pokračovania prísne podľa aktuálneho stavu sledovania na mediálnom serveri.",
+    sys_timeline_target_exact: "Presne zaznamenaná epizóda",
+    sys_timeline_target_next_unwatched: "Ďalšia nepozretá epizóda v sérii",
+    sys_clear_sessions: "Vymazať uložené mediálne relácie",
+    sys_clear_sessions_desc:
+        "Na tomto zariadení je aktuálne uložených {count} relácií mediálneho servera",
+    sys_clear_sessions_empty:
+        "Na tomto zariadení je aktuálne uložených 0 relácií mediálneho servera",
+    sys_clear_sessions_btn: "Vymazať",
+    sys_clear_sessions_done: "Vymazaných uložených mediálnych relácií: {count}",
+    sys_clear_sessions_failed: "Nepodarilo sa vymazať uložené mediálne relácie",
     sys_reopen_onboarding: "Reopen Setup Guide",
     sys_reopen_onboarding_desc:
         "Walk through the 3 steps again: local player, browser userscript and optional sync",
@@ -736,6 +755,35 @@ export const sk: typeof zhCN = {
     ov_dial_start_tip: "Click to start the local service",
     ov_dial_stop_tip: "Click to stop the local service",
     ov_node_open_tip: "Open in {server}",
+    ov_node_direct_play_tip: "Kliknutím spustíte priame prehrávanie",
+    ov_node_direct_play_tip_with_web:
+        "Kliknutím spustíte priame prehrávanie · Pravým kliknutím otvoríte stránku",
+    ov_node_open_web_btn: "Otvoriť stránku položky v {server}",
+    ov_replay_starting: "Spúšťanie prehrávača: {title}",
+    ov_replay_err_401_opened:
+        "Prihlásenie na mediálnom serveri vypršalo — lokálna relácia bola vymazaná a stránka položky otvorená.",
+    ov_replay_err_401:
+        "Prihlásenie na mediálnom serveri vypršalo — lokálna relácia bola vymazaná.",
+    ov_replay_err_403_opened:
+        "Mediálny server odmietol prístup (limit súbežnosti, oprávnenia alebo politiky) — stránka bola otvorená na kontrolu.",
+    ov_replay_err_403:
+        "Mediálny server odmietol prístup (limit súbežnosti, oprávnenia alebo politiky).",
+    ov_replay_err_player_missing:
+        "Nakonfigurovaný lokálny prehrávač sa nenašiel — skontrolujte cestu k prehrávaču v Nastaveniach.",
+    ov_replay_err_offline:
+        "Lokálna služba je offline — pred priamym prehrávaním službu spustite.",
+    ov_replay_err_404: "Položka sa na mediálnom serveri nenašla (404).",
+    ov_replay_err_no_sources: "Mediálny server nevrátil žiadne prehrávateľné zdroje.",
+    ov_replay_err_redirect: "Nepodarilo sa vyhodnotiť presmerovanú URL adresu streamu.",
+    ov_replay_err_429:
+        "Mediálny server obmedzil požiadavky (429) — skúste to znova o chvíľu.",
+    ov_replay_err_5xx:
+        "Mediálny server vrátil chybu servera (5xx) — skúste to znova o chvíľu.",
+    ov_replay_err_timeout:
+        "Časový limit spojenia s mediálnym serverom vypršal (10 s) — skontrolujte pripojenie a skúste znova.",
+    ov_replay_err_network:
+        "Nepodarilo sa pripojiť k mediálnemu serveru — skontrolujte sieť a stav servera.",
+    ov_pb_failed_toast: "Spustenie prehrávača zlyhalo: {title}",
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",

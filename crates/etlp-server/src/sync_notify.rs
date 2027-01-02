@@ -273,6 +273,14 @@ pub struct PlaybackMeta {
     /// Validated `http`/`https` item page URL for Emby or Jellyfin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_url: Option<String>,
+    /// Optional non-sensitive media source anchor used by local direct replay
+    /// to preserve version continuity. Excluded from diagnostic Markdown export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_source_id: Option<String>,
+    /// Optional token-independent, irreversible account fingerprint derived from
+    /// `(server, canonical_origin, user_id)`. Excluded from diagnostic export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_fingerprint: Option<String>,
 }
 
 /// Sanitize a media-server `netloc` down to a credential-free `host[:port]`
@@ -5291,6 +5299,8 @@ mod tests {
                     "http://emby.home:8096/web/index.html#!/item?id=48219"
                         .to_owned(),
                 ),
+                media_source_id: None,
+                session_fingerprint: None,
             }),
         };
         assert!(rec.is_actionable());

@@ -17,6 +17,10 @@ pub use progress::{
     realtime_progress, update_progress,
 };
 pub use redirect::{RedirectCache, cache_key};
+pub use url_tools::{
+    is_sensitive_header, is_sensitive_query_key, redact_sensitive_url,
+    sanitize_user_agent,
+};
 
 use thiserror::Error;
 

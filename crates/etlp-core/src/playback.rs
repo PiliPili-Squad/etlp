@@ -36,6 +36,15 @@ pub struct PlaybackData {
     /// Emby/Jellyfin device id.
     #[serde(default)]
     pub device_id: String,
+    /// Optional Emby/Jellyfin client name (`X-Emby-Client` / `MediaBrowser Client`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
+    /// Optional Emby/Jellyfin device name (`X-Emby-Device-Name` / `MediaBrowser Device`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    /// Optional Emby/Jellyfin client version (`X-Emby-Client-Version` / `MediaBrowser Version`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
     /// Plex client identifier.
     #[serde(default)]
     pub client_id: Option<String>,

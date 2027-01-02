@@ -615,6 +615,24 @@ export const en: typeof zhCN = {
         "Turning this off clears the local file immediately and stops writing new records",
     sys_recent_sync_limit: "Retention Limit",
     sys_recent_sync_limit_desc: "Default 100 records; 0 means no limit",
+    sys_timeline_interaction: "Timeline Node Interaction",
+    sys_timeline_node_action: "Timeline Node Click Action",
+    sys_timeline_node_action_desc:
+        "Defaults to opening the media server item page with no saved credentials; switching to direct playback saves local session credentials on subsequent Emby / Jellyfin browser plays.",
+    sys_timeline_action_open_web: "Open Media Page",
+    sys_timeline_action_direct_play: "Launch Player Directly",
+    sys_timeline_episode_target: "Episode Playback Target",
+    sys_timeline_episode_target_desc:
+        "Determines the target episode and resume position strictly from live media server watch state.",
+    sys_timeline_target_exact: "Exact Recorded Episode",
+    sys_timeline_target_next_unwatched: "Next Unwatched in Season",
+    sys_clear_sessions: "Clear Saved Media Sessions",
+    sys_clear_sessions_desc:
+        "{count} media server session(s) currently saved on this device",
+    sys_clear_sessions_empty: "0 media server sessions currently saved on this device",
+    sys_clear_sessions_btn: "Clear",
+    sys_clear_sessions_done: "Cleared {count} saved media session(s)",
+    sys_clear_sessions_failed: "Failed to clear saved media sessions",
     sys_reopen_onboarding: "Reopen Setup Guide",
     sys_reopen_onboarding_desc:
         "Walk through the 3 steps again: local player, browser userscript and optional sync",
@@ -782,6 +800,31 @@ export const en: typeof zhCN = {
     ov_dial_start_tip: "Click to start the local service",
     ov_dial_stop_tip: "Click to stop the local service",
     ov_node_open_tip: "Open in {server}",
+    ov_node_direct_play_tip: "Click to play directly",
+    ov_node_direct_play_tip_with_web: "Click to play directly · Right-click to open page",
+    ov_node_open_web_btn: "Open item page in {server}",
+    ov_replay_starting: "Launching player: {title}",
+    ov_replay_err_401_opened:
+        "Media server login expired — local session cleared and item page opened.",
+    ov_replay_err_401: "Media server login expired — local session cleared.",
+    ov_replay_err_403_opened:
+        "Media server denied access (concurrency, permission, or policy limit) — opened page to inspect.",
+    ov_replay_err_403:
+        "Media server denied access (concurrency, permission, or policy limit).",
+    ov_replay_err_player_missing:
+        "Configured local player not found — check player path in Settings.",
+    ov_replay_err_offline:
+        "Local service is offline — start the service before direct playback.",
+    ov_replay_err_404: "Item not found on the media server (404).",
+    ov_replay_err_no_sources: "Media server returned no playable sources.",
+    ov_replay_err_redirect: "Failed to resolve stream redirect URL.",
+    ov_replay_err_429: "Media server rate-limited the request (429) — try again shortly.",
+    ov_replay_err_5xx: "Media server returned a server error (5xx) — try again shortly.",
+    ov_replay_err_timeout:
+        "Timed out contacting the media server (10s) — check connection and retry.",
+    ov_replay_err_network:
+        "Could not reach the media server — check network and server status.",
+    ov_pb_failed_toast: "Player launch failed: {title}",
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",

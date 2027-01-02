@@ -572,6 +572,23 @@ export const tr: typeof zhCN = {
         "Turning this off clears the local file immediately and stops writing new records",
     sys_recent_sync_limit: "Retention Limit",
     sys_recent_sync_limit_desc: "Default 100 records; 0 means no limit",
+    sys_timeline_interaction: "Zaman Çizelgesi Düğüm Etkileşimi",
+    sys_timeline_node_action: "Zaman Çizelgesi Düğüm Tıklama Eylemi",
+    sys_timeline_node_action_desc:
+        "Varsayılan olarak kimlik bilgisi kaydetmeden medya sunucusu öğe sayfasını açar; doğrudan oynatmaya geçildiğinde sonraki tarayıcı Emby / Jellyfin oynatmalarında oturum bilgileri cihazda güvenle kaydedilir.",
+    sys_timeline_action_open_web: "Medya Sayfasını Aç",
+    sys_timeline_action_direct_play: "Oynatıcıyı Doğrudan Başlat",
+    sys_timeline_episode_target: "Bölüm Oynatma Hedefi",
+    sys_timeline_episode_target_desc:
+        "Hedef bölümü ve devam etme noktasını yalnızca medya sunucusunun anlık izleme durumuna göre belirler.",
+    sys_timeline_target_exact: "Tam Kayıtlı Bölüm",
+    sys_timeline_target_next_unwatched: "Sezondaki Sonraki İzlenmemiş Bölüm",
+    sys_clear_sessions: "Kayıtlı Medya Oturumlarını Temizle",
+    sys_clear_sessions_desc: "Bu cihazda şu anda {count} medya sunucusu oturumu kayıtlı",
+    sys_clear_sessions_empty: "Bu cihazda şu anda kayıtlı 0 medya sunucusu oturumu var",
+    sys_clear_sessions_btn: "Temizle",
+    sys_clear_sessions_done: "{count} kayıtlı medya oturumu temizlendi",
+    sys_clear_sessions_failed: "Kayıtlı medya oturumları temizlenemedi",
     sys_reopen_onboarding: "Reopen Setup Guide",
     sys_reopen_onboarding_desc:
         "Walk through the 3 steps again: local player, browser userscript and optional sync",
@@ -729,6 +746,34 @@ export const tr: typeof zhCN = {
     ov_dial_start_tip: "Click to start the local service",
     ov_dial_stop_tip: "Click to stop the local service",
     ov_node_open_tip: "Open in {server}",
+    ov_node_direct_play_tip: "Doğrudan oynatmak için tıklayın",
+    ov_node_direct_play_tip_with_web:
+        "Doğrudan oynatmak için tıklayın · Sayfayı açmak için sağ tıklayın",
+    ov_node_open_web_btn: "{server} içinde öğe sayfasını aç",
+    ov_replay_starting: "Oynatıcı başlatılıyor: {title}",
+    ov_replay_err_401_opened:
+        "Medya sunucusu oturumu sona erdi — yerel oturum temizlendi ve öğe sayfası açıldı.",
+    ov_replay_err_401: "Medya sunucusu oturumu sona erdi — yerel oturum temizlendi.",
+    ov_replay_err_403_opened:
+        "Medya sunucusu erişimi reddetti (eşzamanlılık, izin veya ilke sınırı) — incelemek için sayfa açıldı.",
+    ov_replay_err_403:
+        "Medya sunucusu erişimi reddetti (eşzamanlılık, izin veya ilke sınırı).",
+    ov_replay_err_player_missing:
+        "Yapılandırılan yerel oynatıcı bulunamadı — Ayarlar'dan oynatıcı yolunu kontrol edin.",
+    ov_replay_err_offline:
+        "Yerel hizmet çevrimdışı — doğrudan oynatmadan önce hizmeti başlatın.",
+    ov_replay_err_404: "Öğe medya sunucusunda bulunamadı (404).",
+    ov_replay_err_no_sources: "Medya sunucusu oynatılabilir kaynak döndürmedi.",
+    ov_replay_err_redirect: "Akış yönlendirme URL'si çözümlenemedi.",
+    ov_replay_err_429:
+        "Medya sunucusu isteği hız sınırına takıldı (429) — biraz sonra tekrar deneyin.",
+    ov_replay_err_5xx:
+        "Medya sunucusu bir sunucu hatası döndürdü (5xx) — biraz sonra tekrar deneyin.",
+    ov_replay_err_timeout:
+        "Medya sunucusuna bağlanma zaman aşımına uğradı (10 sn) — bağlantıyı kontrol edip tekrar deneyin.",
+    ov_replay_err_network:
+        "Medya sunucusuna ulaşılamadı — ağı ve sunucu durumunu kontrol edin.",
+    ov_pb_failed_toast: "Oynatıcı başlatılamadı: {title}",
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",

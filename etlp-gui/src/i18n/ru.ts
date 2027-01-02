@@ -580,6 +580,23 @@ export const ru: typeof zhCN = {
         "Turning this off clears the local file immediately and stops writing new records",
     sys_recent_sync_limit: "Retention Limit",
     sys_recent_sync_limit_desc: "Default 100 records; 0 means no limit",
+    sys_timeline_interaction: "Взаимодействие с узлами ленты",
+    sys_timeline_node_action: "Действие при клике по узлу ленты",
+    sys_timeline_node_action_desc:
+        "По умолчанию открывает страницу элемента на медиасервере без сохранения учётных данных; при переключении на прямой запуск учётные данные сессии будут локально сохраняться при следующих воспроизведениях Emby / Jellyfin в браузере.",
+    sys_timeline_action_open_web: "Открыть страницу медиасервера",
+    sys_timeline_action_direct_play: "Запустить плеер напрямую",
+    sys_timeline_episode_target: "Целевая серия для воспроизведения",
+    sys_timeline_episode_target_desc:
+        "Определяет целевую серию и точку продолжения строго по актуальному состоянию просмотра на медиасервере.",
+    sys_timeline_target_exact: "Точно записанная серия",
+    sys_timeline_target_next_unwatched: "Следующая непросмотренная серия сезона",
+    sys_clear_sessions: "Очистить сохранённые сессии медиасервера",
+    sys_clear_sessions_desc: "На этом устройстве сохранено сессий медиасервера: {count}",
+    sys_clear_sessions_empty: "На этом устройстве сохранено сессий медиасервера: 0",
+    sys_clear_sessions_btn: "Очистить",
+    sys_clear_sessions_done: "Очищено сохранённых сессий медиасервера: {count}",
+    sys_clear_sessions_failed: "Не удалось очистить сохранённые сессии медиасервера",
     sys_reopen_onboarding: "Reopen Setup Guide",
     sys_reopen_onboarding_desc:
         "Walk through the 3 steps again: local player, browser userscript and optional sync",
@@ -737,6 +754,35 @@ export const ru: typeof zhCN = {
     ov_dial_start_tip: "Click to start the local service",
     ov_dial_stop_tip: "Click to stop the local service",
     ov_node_open_tip: "Open in {server}",
+    ov_node_direct_play_tip: "Нажмите для прямого воспроизведения",
+    ov_node_direct_play_tip_with_web:
+        "Нажмите для прямого воспроизведения · ПКМ — открыть страницу",
+    ov_node_open_web_btn: "Открыть страницу элемента в {server}",
+    ov_replay_starting: "Запуск плеера: {title}",
+    ov_replay_err_401_opened:
+        "Сессия входа на медиасервере истекла — локальная сессия очищена, страница элемента открыта.",
+    ov_replay_err_401: "Сессия входа на медиасервере истекла — локальная сессия очищена.",
+    ov_replay_err_403_opened:
+        "Медиасервер отклонил доступ (ограничение одновременных потоков, прав или политик) — открыта страница для проверки.",
+    ov_replay_err_403:
+        "Медиасервер отклонил доступ (ограничение одновременных потоков, прав или политик).",
+    ov_replay_err_player_missing:
+        "Настроенный локальный плеер не найден — проверьте путь к плееру в настройках.",
+    ov_replay_err_offline:
+        "Локальная служба не запущена — запустите её перед прямым воспроизведением.",
+    ov_replay_err_404: "Элемент не найден на медиасервере (404).",
+    ov_replay_err_no_sources:
+        "Медиасервер не вернул доступных источников для воспроизведения.",
+    ov_replay_err_redirect: "Не удалось разрешить URL перенаправления потока.",
+    ov_replay_err_429:
+        "Медиасервер ограничил частоту запросов (429) — повторите попытку чуть позже.",
+    ov_replay_err_5xx:
+        "Медиасервер вернул ошибку сервера (5xx) — повторите попытку чуть позже.",
+    ov_replay_err_timeout:
+        "Превышено время ожидания ответа медиасервера (10 с) — проверьте сеть и повторите попытку.",
+    ov_replay_err_network:
+        "Не удалось подключиться к медиасерверу — проверьте сеть и состояние сервера.",
+    ov_pb_failed_toast: "Не удалось запустить плеер: {title}",
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",

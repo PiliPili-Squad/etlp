@@ -71,7 +71,54 @@ export interface ConfigDto {
     persist_recent_syncs: boolean;
     /** `0` means unlimited retention. */
     recent_sync_limit: number;
+    timeline_node_action?: string;
+    timeline_episode_target?: string;
 }
+
+/** Strict whitelist DTO returned by `query_timeline_session_availability`. */
+export interface TimelineSessionAvailabilityDto {
+    by_record_id: Record<string, boolean>;
+    saved_session_count: number;
+}
+
+export type DirectReplayFallbackReason =
+    | "no_session"
+    | "auth_expired_401"
+    | "forbidden_403";
+
+export type DirectReplayErrorCode =
+    | "player_missing"
+    | "service_offline"
+    | "not_found_404"
+    | "no_media_sources"
+    | "redirect_failed"
+    | "rate_limited_429"
+    | "server_error_5xx"
+    | "timeout"
+    | "network"
+    | "cancelled"
+    | "unsupported";
+
+export type DirectReplayOutcome =
+    | {
+          status: "accepted";
+          title: string;
+          episode_index?: number | null;
+          season_number?: number | null;
+          is_movie: boolean;
+      }
+    | { status: "busy" }
+    | {
+          status: "fallback_open_web";
+          reason: DirectReplayFallbackReason;
+          web_url?: string | null;
+          session_cleared: boolean;
+      }
+    | {
+          status: "failed";
+          code: DirectReplayErrorCode;
+          message: string;
+      };
 
 /** Locally-derived Trakt authorization state; never requires a network call. */
 export type TraktStatus =

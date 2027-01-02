@@ -567,6 +567,25 @@ export const ko: typeof zhCN = {
         "Turning this off clears the local file immediately and stops writing new records",
     sys_recent_sync_limit: "Retention Limit",
     sys_recent_sync_limit_desc: "Default 100 records; 0 means no limit",
+    sys_timeline_interaction: "타임라인 노드 상호작용",
+    sys_timeline_node_action: "타임라인 노드 클릭 동작",
+    sys_timeline_node_action_desc:
+        "기본값은 자격 증명을 저장하지 않고 미디어 서버 항목 페이지를 엽니다. 직접 재생으로 전환하면 이후 브라우저에서 Emby / Jellyfin을 재생할 때 세션 자격 증명이 이 기기에 안전하게 저장됩니다.",
+    sys_timeline_action_open_web: "미디어 페이지 열기",
+    sys_timeline_action_direct_play: "플레이어 바로 실행",
+    sys_timeline_episode_target: "에피소드 재생 대상",
+    sys_timeline_episode_target_desc:
+        "미디어 서버의 실시간 시청 상태를 기준으로 대상 에피소드와 이어보기 위치를 엄격하게 결정합니다.",
+    sys_timeline_target_exact: "기록된 에피소드 그대로 재생",
+    sys_timeline_target_next_unwatched: "같은 시즌의 다음 미시청 에피소드",
+    sys_clear_sessions: "저장된 미디어 세션 지우기",
+    sys_clear_sessions_desc:
+        "현재 이 기기에 {count}개의 미디어 서버 세션 자격 증명이 저장되어 있습니다",
+    sys_clear_sessions_empty:
+        "현재 이 기기에 저장된 미디어 서버 세션 자격 증명이 0개입니다",
+    sys_clear_sessions_btn: "지우기",
+    sys_clear_sessions_done: "저장된 미디어 세션 {count}개를 지웠습니다",
+    sys_clear_sessions_failed: "저장된 미디어 세션 지우기에 실패했습니다",
     sys_reopen_onboarding: "Reopen Setup Guide",
     sys_reopen_onboarding_desc:
         "Walk through the 3 steps again: local player, browser userscript and optional sync",
@@ -724,6 +743,32 @@ export const ko: typeof zhCN = {
     ov_dial_start_tip: "Click to start the local service",
     ov_dial_stop_tip: "Click to stop the local service",
     ov_node_open_tip: "Open in {server}",
+    ov_node_direct_play_tip: "클릭하여 바로 재생",
+    ov_node_direct_play_tip_with_web: "클릭하여 바로 재생 · 우클릭하여 페이지 열기",
+    ov_node_open_web_btn: "{server}에서 항목 페이지 열기",
+    ov_replay_starting: "플레이어 실행 중: {title}",
+    ov_replay_err_401_opened:
+        "미디어 서버 로그인이 만료되어 로컬 세션을 삭제하고 항목 페이지를 열었습니다.",
+    ov_replay_err_401: "미디어 서버 로그인이 만료되어 로컬 세션을 삭제했습니다.",
+    ov_replay_err_403_opened:
+        "미디어 서버에서 접근을 거부했습니다(동시 재생, 권한 또는 정책 제한). 확인할 수 있도록 페이지를 열었습니다.",
+    ov_replay_err_403:
+        "미디어 서버에서 접근을 거부했습니다(동시 재생, 권한 또는 정책 제한).",
+    ov_replay_err_player_missing:
+        "설정된 로컬 플레이어를 찾을 수 없습니다. 설정에서 플레이어 경로를 확인하세요.",
+    ov_replay_err_offline:
+        "로컬 서비스가 오프라인 상태입니다. 바로 재생하려면 먼저 서비스를 시작하세요.",
+    ov_replay_err_404: "미디어 서버에서 해당 항목을 찾을 수 없습니다(404).",
+    ov_replay_err_no_sources: "미디어 서버가 재생 가능한 소스를 반환하지 않았습니다.",
+    ov_replay_err_redirect: "스트림 리디렉션 URL을 확인하지 못했습니다.",
+    ov_replay_err_429: "미디어 서버 요청이 너무 많습니다(429). 잠시 후 다시 시도하세요.",
+    ov_replay_err_5xx:
+        "미디어 서버에 일시적인 오류가 발생했습니다(5xx). 잠시 후 다시 시도하세요.",
+    ov_replay_err_timeout:
+        "미디어 서버 연결 시간이 초과되었습니다(10초). 네트워크를 확인한 뒤 다시 시도하세요.",
+    ov_replay_err_network:
+        "미디어 서버에 연결할 수 없습니다. 네트워크와 서버 상태를 확인하세요.",
+    ov_pb_failed_toast: "플레이어 실행 실패: {title}",
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",

@@ -7,13 +7,94 @@
 use std::time::Duration;
 
 use crate::UA_KISEKI;
-use crate::url_tools::{build_referer, safe_url};
-use reqwest::header::{ACCEPT, CONTENT_TYPE, LOCATION, REFERER, USER_AGENT};
+use crate::url_tools::{
+    build_referer, is_sensitive_header, is_sensitive_query_key,
+    redact_sensitive_url, safe_url, sanitize_user_agent,
+};
+use reqwest::header::{
+    ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue, LOCATION, REFERER,
+    USER_AGENT,
+};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Method, Proxy};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
+
+/// Format a DEBUG-level curl equivalent for an outgoing request with all
+/// sensitive URL tokens, query params, `UserId`, and auth headers redacted.
+fn redact_json_value(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, val) in map.iter_mut() {
+                if is_sensitive_query_key(k) || is_sensitive_header(k) {
+                    *val = serde_json::Value::String("<redacted>".to_owned());
+                } else {
+                    redact_json_value(val);
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                redact_json_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_curl_body(body: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(mut val) => {
+            redact_json_value(&mut val);
+            val.to_string()
+        }
+        Err(_) => "<redacted-body>".to_owned(),
+    }
+}
+
+fn format_redacted_curl(
+    ua: &str,
+    method: &str,
+    url: &str,
+    params: &[(&str, &str)],
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> String {
+    let redacted_url = redact_sensitive_url(url);
+    let full_url = if params.is_empty() {
+        redacted_url
+    } else {
+        let qs: String = params
+            .iter()
+            .map(|(k, v)| {
+                if is_sensitive_query_key(k) {
+                    format!("{k}=<redacted>")
+                } else {
+                    format!("{k}={v}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        let sep = if redacted_url.contains('?') { '&' } else { '?' };
+        format!("{redacted_url}{sep}{qs}")
+    };
+    let mut parts = vec![format!("curl -X {method} '{full_url}'")];
+    parts.push(format!("-H 'User-Agent: {ua}'"));
+    for (k, v) in extra_headers {
+        let safe_val = if is_sensitive_header(k) {
+            "<redacted>"
+        } else {
+            *v
+        };
+        parts.push(format!("-H '{k}: {safe_val}'"));
+    }
+    if let Some(b) = body {
+        let safe_body = redact_curl_body(b);
+        parts.push(format!("-d '{safe_body}'"));
+    }
+    parts.join(" ")
+}
 
 /// Emit a DEBUG-level curl equivalent for the outgoing request.
 fn log_curl(
@@ -27,25 +108,10 @@ fn log_curl(
     if !tracing::enabled!(tracing::Level::DEBUG) {
         return;
     }
-    let full_url = if params.is_empty() {
-        url.to_owned()
-    } else {
-        let qs: String = params
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("&");
-        format!("{url}?{qs}")
-    };
-    let mut parts = vec![format!("curl -X {method} '{full_url}'")];
-    parts.push(format!("-H 'User-Agent: {ua}'"));
-    for (k, v) in extra_headers {
-        parts.push(format!("-H '{k}: {v}'"));
-    }
-    if let Some(b) = body {
-        parts.push(format!("-d '{b}'"));
-    }
-    tracing::debug!("{}", parts.join(" "));
+    tracing::debug!(
+        "{}",
+        format_redacted_curl(ua, method, url, params, extra_headers, body)
+    );
 }
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -156,10 +222,11 @@ impl HttpClientBuilder {
 
     /// Override the User-Agent for normal requests.
     ///
-    /// Empty strings fall back to [`UA_KISEKI`].
+    /// Whitespace is trimmed; empty or invalid HTTP header values fall back to
+    /// [`UA_KISEKI`] (logging a warning on invalid values).
     #[must_use]
     pub fn user_agent(mut self, ua: Option<String>) -> Self {
-        self.user_agent = ua.filter(|s| !s.is_empty());
+        self.user_agent = ua;
         self
     }
 
@@ -175,7 +242,7 @@ impl HttpClientBuilder {
         let follow = build_inner(&proxies, self.cert_verify, timeout, true)?;
         let no_follow =
             build_inner(&proxies, self.cert_verify, timeout, false)?;
-        let ua = self.user_agent.unwrap_or_else(|| UA_KISEKI.to_owned());
+        let ua = sanitize_user_agent(self.user_agent.as_deref(), UA_KISEKI);
         Ok(HttpClient {
             follow,
             no_follow,
@@ -359,6 +426,7 @@ impl HttpClient {
         method: Method,
         url: &str,
         params: &[(&str, &str)],
+        extra_headers: &[(&str, &str)],
     ) -> reqwest::RequestBuilder {
         let safe = safe_url(url);
         let referer = build_referer(&safe);
@@ -370,6 +438,19 @@ impl HttpClient {
         if let Some(referer) = referer {
             rb = rb.header(REFERER, referer);
         }
+        for (name, value) in extra_headers {
+            match (name.parse::<HeaderName>(), HeaderValue::from_str(value)) {
+                (Ok(h_name), Ok(h_val)) => {
+                    rb = rb.header(h_name, h_val);
+                }
+                _ => {
+                    tracing::warn!(
+                        header = %name,
+                        "skipping invalid outgoing HTTP header"
+                    );
+                }
+            }
+        }
         rb
     }
 
@@ -378,14 +459,15 @@ impl HttpClient {
         url: &str,
         rb: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response> {
+        let redacted = redact_sensitive_url(url);
         let mut last: Option<reqwest::Error> = None;
         for _ in 0..self.retry {
             let Some(attempt) = rb.try_clone() else {
                 // Non-cloneable (streaming) body: send once.
                 return rb.send().await.map_err(|source| NetError::Request {
-                    url: url.to_owned(),
+                    url: redacted,
                     tries: 1,
-                    source,
+                    source: source.without_url(),
                 });
             };
             match attempt.send().await {
@@ -395,9 +477,9 @@ impl HttpClient {
         }
         match last {
             Some(source) => Err(NetError::Request {
-                url: url.to_owned(),
+                url: redacted,
                 tries: self.retry,
-                source,
+                source: source.without_url(),
             }),
             None => Err(NetError::Build("retry count was zero".to_owned())),
         }
@@ -409,31 +491,38 @@ impl HttpClient {
         url: &str,
         params: &[(&str, &str)],
     ) -> Result<T> {
-        log_curl(
-            &self.user_agent,
-            "GET",
-            url,
-            params,
-            &[("Accept", "application/json")],
-            None,
-        );
+        self.get_json_with_headers(url, params, &[]).await
+    }
+
+    /// GET a URL with custom headers and decode the JSON body into `T`.
+    pub async fn get_json_with_headers<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        params: &[(&str, &str)],
+        headers: &[(&str, &str)],
+    ) -> Result<T> {
+        let mut logged_headers = Vec::with_capacity(headers.len() + 1);
+        logged_headers.push(("Accept", "application/json"));
+        logged_headers.extend_from_slice(headers);
+        log_curl(&self.user_agent, "GET", url, params, &logged_headers, None);
         let net_start = std::time::Instant::now();
         let rb = self
-            .prepare(&self.follow, Method::GET, url, params)
+            .prepare(&self.follow, Method::GET, url, params, headers)
             .header(ACCEPT, "application/json");
         let resp = self.send_with_retry(url, rb).await;
         let elapsed = net_start.elapsed().as_millis();
+        let redacted = redact_sensitive_url(url);
         tracing::debug!(
             method = "GET_JSON",
-            url,
+            url = %redacted,
             elapsed_ms = elapsed,
             ok = resp.is_ok(),
             "http_elapsed"
         );
-        let resp = error_for_status(resp?, url)?;
+        let resp = error_for_status(resp?, &redacted)?;
         resp.json::<T>().await.map_err(|source| NetError::Decode {
-            url: url.to_owned(),
-            source,
+            url: redacted,
+            source: source.without_url(),
         })
     }
 
@@ -445,20 +534,21 @@ impl HttpClient {
     ) -> Result<String> {
         log_curl(&self.user_agent, "GET", url, params, &[], None);
         let net_start = std::time::Instant::now();
-        let rb = self.prepare(&self.follow, Method::GET, url, params);
+        let rb = self.prepare(&self.follow, Method::GET, url, params, &[]);
         let resp = self.send_with_retry(url, rb).await;
         let elapsed = net_start.elapsed().as_millis();
+        let redacted = redact_sensitive_url(url);
         tracing::debug!(
             method = "GET_TEXT",
-            url,
+            url = %redacted,
             elapsed_ms = elapsed,
             ok = resp.is_ok(),
             "http_elapsed"
         );
-        let resp = error_for_status(resp?, url)?;
+        let resp = error_for_status(resp?, &redacted)?;
         resp.text().await.map_err(|source| NetError::Decode {
-            url: url.to_owned(),
-            source,
+            url: redacted,
+            source: source.without_url(),
         })
     }
 
@@ -470,35 +560,97 @@ impl HttpClient {
         params: &[(&str, &str)],
         body: &B,
     ) -> Result<()> {
+        self.post_json_with_headers(url, params, &[], body).await
+    }
+
+    /// POST a JSON body with custom headers. The response body is ignored.
+    pub async fn post_json_with_headers<B: Serialize + ?Sized>(
+        &self,
+        url: &str,
+        params: &[(&str, &str)],
+        headers: &[(&str, &str)],
+        body: &B,
+    ) -> Result<()> {
         let body_str = serde_json::to_string(body).unwrap_or_default();
+        let mut logged_headers = Vec::with_capacity(headers.len() + 2);
+        logged_headers
+            .push(("Content-Type", "application/json; charset=utf-8"));
+        logged_headers.push(("Accept", "application/json"));
+        logged_headers.extend_from_slice(headers);
         log_curl(
             &self.user_agent,
             "POST",
             url,
             params,
-            &[
-                ("Content-Type", "application/json; charset=utf-8"),
-                ("Accept", "application/json"),
-            ],
+            &logged_headers,
             Some(&body_str),
         );
         let net_start = std::time::Instant::now();
         let rb = self
-            .prepare(&self.follow, Method::POST, url, params)
+            .prepare(&self.follow, Method::POST, url, params, headers)
             .header(CONTENT_TYPE, "application/json; charset=utf-8")
             .header(ACCEPT, "application/json")
             .json(body);
         let resp = self.send_with_retry(url, rb).await;
         let elapsed = net_start.elapsed().as_millis();
+        let redacted = redact_sensitive_url(url);
         tracing::debug!(
             method = "POST_JSON",
-            url,
+            url = %redacted,
             elapsed_ms = elapsed,
             ok = resp.is_ok(),
             "http_elapsed"
         );
-        error_for_status(resp?, url)?;
+        error_for_status(resp?, &redacted)?;
         Ok(())
+    }
+
+    /// POST a JSON body with custom headers and decode the JSON response into `T`.
+    pub async fn post_json_decode_with_headers<
+        B: Serialize + ?Sized,
+        T: DeserializeOwned,
+    >(
+        &self,
+        url: &str,
+        params: &[(&str, &str)],
+        headers: &[(&str, &str)],
+        body: &B,
+    ) -> Result<T> {
+        let body_str = serde_json::to_string(body).unwrap_or_default();
+        let mut logged_headers = Vec::with_capacity(headers.len() + 2);
+        logged_headers
+            .push(("Content-Type", "application/json; charset=utf-8"));
+        logged_headers.push(("Accept", "application/json"));
+        logged_headers.extend_from_slice(headers);
+        log_curl(
+            &self.user_agent,
+            "POST",
+            url,
+            params,
+            &logged_headers,
+            Some(&body_str),
+        );
+        let net_start = std::time::Instant::now();
+        let rb = self
+            .prepare(&self.follow, Method::POST, url, params, headers)
+            .header(CONTENT_TYPE, "application/json; charset=utf-8")
+            .header(ACCEPT, "application/json")
+            .json(body);
+        let resp = self.send_with_retry(url, rb).await;
+        let elapsed = net_start.elapsed().as_millis();
+        let redacted = redact_sensitive_url(url);
+        tracing::debug!(
+            method = "POST_JSON_DECODE",
+            url = %redacted,
+            elapsed_ms = elapsed,
+            ok = resp.is_ok(),
+            "http_elapsed"
+        );
+        let resp = error_for_status(resp?, &redacted)?;
+        resp.json::<T>().await.map_err(|source| NetError::Decode {
+            url: redacted,
+            source: source.without_url(),
+        })
     }
 
     /// Resolve a single redirect hop without following it, returning the
@@ -507,12 +659,13 @@ impl HttpClient {
     pub async fn resolve_redirect(&self, url: &str) -> Result<String> {
         log_curl(&self.user_agent, "GET", url, &[], &[], None);
         let net_start = std::time::Instant::now();
-        let rb = self.prepare(&self.no_follow, Method::GET, url, &[]);
+        let rb = self.prepare(&self.no_follow, Method::GET, url, &[], &[]);
         let resp = self.send_with_retry(url, rb).await;
         let elapsed = net_start.elapsed().as_millis();
+        let redacted = redact_sensitive_url(url);
         tracing::debug!(
             method = "GET_REDIRECT",
-            url,
+            url = %redacted,
             elapsed_ms = elapsed,
             ok = resp.is_ok(),
             "http_elapsed"
@@ -536,12 +689,13 @@ impl HttpClient {
     pub async fn head_probe(&self, url: &str) -> Result<(u16, Option<String>)> {
         log_curl(&self.user_agent, "HEAD", url, &[], &[], None);
         let net_start = std::time::Instant::now();
-        let rb = self.prepare(&self.no_follow, Method::HEAD, url, &[]);
+        let rb = self.prepare(&self.no_follow, Method::HEAD, url, &[], &[]);
         let resp = self.send_with_retry(url, rb).await;
         let elapsed = net_start.elapsed().as_millis();
+        let redacted = redact_sensitive_url(url);
         tracing::debug!(
             method = "HEAD_PROBE",
-            url,
+            url = %redacted,
             elapsed_ms = elapsed,
             ok = resp.is_ok(),
             "http_elapsed"
@@ -559,7 +713,7 @@ impl HttpClient {
 
 fn error_for_status(
     resp: reqwest::Response,
-    url: &str,
+    redacted_url: &str,
 ) -> Result<reqwest::Response> {
     let status = resp.status();
     if status.is_success() {
@@ -567,7 +721,7 @@ fn error_for_status(
     } else {
         Err(NetError::Status {
             status: status.as_u16(),
-            url: url.to_owned(),
+            url: redacted_url.to_owned(),
         })
     }
 }
@@ -804,5 +958,115 @@ mod tests {
             .expect("head_probe missing");
         assert_eq!(missing_status, 404);
         assert!(missing_loc.is_none());
+    }
+
+    #[test]
+    fn user_agent_trims_and_rejects_invalid_header_characters() {
+        let trimmed = HttpClientBuilder::new()
+            .user_agent(Some("  MyClient/2.0  ".to_owned()))
+            .build()
+            .expect("trimmed");
+        assert_eq!(trimmed.user_agent, "MyClient/2.0");
+
+        let blank = HttpClientBuilder::new()
+            .user_agent(Some("   ".to_owned()))
+            .build()
+            .expect("blank");
+        assert_eq!(blank.user_agent, UA_KISEKI);
+
+        let crlf = HttpClientBuilder::new()
+            .user_agent(Some("Bad\r\nX-Inject: 1".to_owned()))
+            .build()
+            .expect("crlf");
+        assert_eq!(crlf.user_agent, UA_KISEKI);
+
+        let non_ascii = HttpClientBuilder::new()
+            .user_agent(Some("Kiseki/中文".to_owned()))
+            .build()
+            .expect("non-ascii");
+        assert_eq!(non_ascii.user_agent, UA_KISEKI);
+    }
+
+    #[tokio::test]
+    async fn post_json_decode_and_redacted_curl_and_errors_never_leak_tokens() {
+        use wiremock::matchers::header;
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/Items/99/PlaybackInfo"))
+            .and(header(
+                "X-Emby-Authorization",
+                "MediaBrowser Token=\"TOPSECRET\"",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"a": 42, "name": "ok"})),
+            )
+            .mount(&server)
+            .await;
+
+        let client = HttpClient::new().expect("client");
+        let got: Payload = client
+            .post_json_decode_with_headers(
+                &format!("{}/Items/99/PlaybackInfo", server.uri()),
+                &[("X-Emby-Token", "TOK999"), ("UserId", "USER_PRIVATE")],
+                &[("X-Emby-Authorization", "MediaBrowser Token=\"TOPSECRET\"")],
+                &serde_json::json!({"IsPlayback": true}),
+            )
+            .await
+            .expect("post decode");
+        assert_eq!(got.a, 42);
+
+        // Redacted curl string hides query tokens, UserId, path user id, auth headers, and JSON body secrets.
+        let curl = format_redacted_curl(
+            UA_KISEKI,
+            "POST",
+            "https://user:pw@media.example/emby/Users/SECRET_UID/Items/1?api_key=K1&PlayGrant=PG1&token=T1",
+            &[
+                ("X-Emby-Token", "TOK2"),
+                ("UserId", "UID2"),
+                ("Fields", "Path"),
+            ],
+            &[
+                ("X-Emby-Authorization", "MediaBrowser Token=\"HDR_SECRET\""),
+                ("Accept", "application/json"),
+            ],
+            Some(
+                r#"{"UserId":"BODY_UID","token":"BODY_TOK","IsPlayback":true}"#,
+            ),
+        );
+        for secret in [
+            "user:pw",
+            "SECRET_UID",
+            "K1",
+            "PG1",
+            "T1",
+            "TOK2",
+            "UID2",
+            "HDR_SECRET",
+            "BODY_UID",
+            "BODY_TOK",
+        ] {
+            assert!(!curl.contains(secret), "curl leaked {secret}: {curl}");
+        }
+        assert!(curl.contains("Fields=Path"));
+        assert!(curl.contains("Accept: application/json"));
+        assert!(curl.contains(r#""IsPlayback":true"#));
+
+        // Non-success status error never leaks URL tokens or UserId.
+        let err = client
+            .get_json::<Payload>(
+                &format!(
+                    "{}/Users/UID_ERR/Missing?api_key=KEY_ERR&PlayGrant=GRANT_ERR",
+                    server.uri()
+                ),
+                &[("X-Emby-Token", "TOK_ERR")],
+            )
+            .await
+            .expect_err("404");
+        let msg = format!("{err} | {err:?}");
+        for secret in ["UID_ERR", "KEY_ERR", "GRANT_ERR", "TOK_ERR"] {
+            assert!(!msg.contains(secret), "NetError leaked {secret}: {msg}");
+        }
     }
 }

@@ -566,6 +566,24 @@ export const th: typeof zhCN = {
         "Turning this off clears the local file immediately and stops writing new records",
     sys_recent_sync_limit: "Retention Limit",
     sys_recent_sync_limit_desc: "Default 100 records; 0 means no limit",
+    sys_timeline_interaction: "การโต้ตอบโหนดไทม์ไลน์",
+    sys_timeline_node_action: "การทำงานเมื่อคลิกโหนดไทม์ไลน์",
+    sys_timeline_node_action_desc:
+        "ค่าเริ่มต้นจะเปิดหน้ารายการบนเซิร์ฟเวอร์สื่อโดยไม่บันทึกข้อมูลรับรอง หากเปลี่ยนเป็นการเล่นโดยตรง ระบบจะบันทึกข้อมูลรับรองเซสชันไว้ในเครื่องอย่างปลอดภัยเมื่อเล่น Emby / Jellyfin ในเบราว์เซอร์ครั้งถัดไป",
+    sys_timeline_action_open_web: "เปิดหน้าเซิร์ฟเวอร์สื่อ",
+    sys_timeline_action_direct_play: "เปิดโปรแกรมเล่นโดยตรง",
+    sys_timeline_episode_target: "เป้าหมายการเล่นตอน",
+    sys_timeline_episode_target_desc:
+        "กำหนดตอนเป้าหมายและตำแหน่งเล่นต่อตามสถานะการรับชมแบบเรียลไทม์ของเซิร์ฟเวอร์สื่ออย่างเคร่งครัด",
+    sys_timeline_target_exact: "เล่นตอนที่บันทึกไว้ตรงตามเดิม",
+    sys_timeline_target_next_unwatched: "ตอนที่ยังไม่ได้ดูถัดไปในซีซันเดียวกัน",
+    sys_clear_sessions: "ล้างเซสชันเซิร์ฟเวอร์สื่อที่บันทึกไว้",
+    sys_clear_sessions_desc:
+        "ขณะนี้บันทึกเซสชันเซิร์ฟเวอร์สื่อไว้ในอุปกรณ์นี้ {count} รายการ",
+    sys_clear_sessions_empty: "ขณะนี้บันทึกเซสชันเซิร์ฟเวอร์สื่อไว้ในอุปกรณ์นี้ 0 รายการ",
+    sys_clear_sessions_btn: "ล้าง",
+    sys_clear_sessions_done: "ล้างเซสชันเซิร์ฟเวอร์สื่อที่บันทึกไว้แล้ว {count} รายการ",
+    sys_clear_sessions_failed: "ล้างเซสชันเซิร์ฟเวอร์สื่อที่บันทึกไว้ไม่สำเร็จ",
     sys_reopen_onboarding: "Reopen Setup Guide",
     sys_reopen_onboarding_desc:
         "Walk through the 3 steps again: local player, browser userscript and optional sync",
@@ -723,6 +741,33 @@ export const th: typeof zhCN = {
     ov_dial_start_tip: "Click to start the local service",
     ov_dial_stop_tip: "Click to stop the local service",
     ov_node_open_tip: "Open in {server}",
+    ov_node_direct_play_tip: "คลิกเพื่อเล่นโดยตรง",
+    ov_node_direct_play_tip_with_web: "คลิกเพื่อเล่นโดยตรง · คลิกขวาเพื่อเปิดหน้าเว็บ",
+    ov_node_open_web_btn: "เปิดหน้ารายการใน {server}",
+    ov_replay_starting: "กำลังเปิดโปรแกรมเล่น: {title}",
+    ov_replay_err_401_opened:
+        "สถานะเข้าสู่ระบบเซิร์ฟเวอร์สื่อหมดอายุแล้ว — ล้างเซสชันในเครื่องและเปิดหน้ารายการแล้ว",
+    ov_replay_err_401:
+        "สถานะเข้าสู่ระบบเซิร์ฟเวอร์สื่อหมดอายุแล้ว — ล้างเซสชันในเครื่องแล้ว",
+    ov_replay_err_403_opened:
+        "เซิร์ฟเวอร์สื่อปฏิเสธการเข้าถึง (ข้อจำกัดจำนวนการเล่นพร้อมกัน สิทธิ์ หรือนโยบาย) — เปิดหน้าเว็บเพื่อตรวจสอบแล้ว",
+    ov_replay_err_403:
+        "เซิร์ฟเวอร์สื่อปฏิเสธการเข้าถึง (ข้อจำกัดจำนวนการเล่นพร้อมกัน สิทธิ์ หรือนโยบาย)",
+    ov_replay_err_player_missing:
+        "ไม่พบโปรแกรมเล่นในเครื่องที่ตั้งค่าไว้ — โปรดตรวจสอบเส้นทางโปรแกรมเล่นในการตั้งค่า",
+    ov_replay_err_offline: "บริการในเครื่องออฟไลน์อยู่ — โปรดเริ่มบริการก่อนเล่นโดยตรง",
+    ov_replay_err_404: "ไม่พบรายการนี้บนเซิร์ฟเวอร์สื่อ (404)",
+    ov_replay_err_no_sources: "เซิร์ฟเวอร์สื่อไม่ได้ส่งคืนแหล่งสื่อที่เล่นได้",
+    ov_replay_err_redirect: "ไม่สามารถแยกวิเคราะห์ URL เปลี่ยนเส้นทางสตรีมได้",
+    ov_replay_err_429:
+        "เซิร์ฟเวอร์สื่อจำกัดอัตราคำขอ (429) — โปรดลองอีกครั้งในอีกสักครู่",
+    ov_replay_err_5xx:
+        "เซิร์ฟเวอร์สื่อส่งคืนข้อผิดพลาดของเซิร์ฟเวอร์ (5xx) — โปรดลองอีกครั้งในอีกสักครู่",
+    ov_replay_err_timeout:
+        "หมดเวลาเชื่อมต่อเซิร์ฟเวอร์สื่อ (10 วินาที) — โปรดตรวจสอบเครือข่ายแล้วลองใหม่",
+    ov_replay_err_network:
+        "ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์สื่อได้ — โปรดตรวจสอบเครือข่ายและสถานะเซิร์ฟเวอร์",
+    ov_pb_failed_toast: "เปิดโปรแกรมเล่นไม่สำเร็จ: {title}",
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",

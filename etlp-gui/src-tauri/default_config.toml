@@ -159,3 +159,13 @@ check_update = true
 # "nightly" (development builds with upstream stable fallback).
 # Omit to follow the running build's channel automatically.
 # update_channel = "stable"
+
+# Primary action when clicking an Emby / Jellyfin node in the Home timeline:
+# - "open_web" (default): open the item page in the external browser (no credentials stored).
+# - "direct_play": resolve live stream & playlist and launch the local player directly.
+timeline_node_action = "open_web"
+
+# Episode targeting strategy when timeline_node_action = "direct_play":
+# - "exact_recorded" (default): always play the recorded episode (resuming if unwatched with progress).
+# - "next_unwatched": advance to the next unwatched episode in the same season when watched.
+timeline_episode_target = "exact_recorded"

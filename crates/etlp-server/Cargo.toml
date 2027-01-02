@@ -30,10 +30,14 @@ regex.workspace         = true
 uuid.workspace          = true
 url.workspace           = true
 dirs.workspace          = true
+sha2.workspace          = true
+tempfile.workspace      = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Threading",
 ] }
@@ -41,7 +45,6 @@ windows = { version = "0.62", features = [
 [dev-dependencies]
 tower.workspace    = true
 http.workspace     = true
-tempfile.workspace = true
 reqwest.workspace  = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 wiremock = "0.6"

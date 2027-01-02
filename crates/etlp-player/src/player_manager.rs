@@ -2676,7 +2676,11 @@ pub async fn redirect_next_ep_loop(
                 break 'outer;
             }
 
-            info!("redirect_next_ep: resolved {next_key:?} → {ne_re_url}");
+            info!(
+                "redirect_next_ep: resolved {:?} → {}",
+                etlp_net::redact_sensitive_url(next_key),
+                etlp_net::redact_sensitive_url(&ne_re_url)
+            );
             resolved_urls.insert(next_key.clone(), ne_re_url);
             done.insert(key.clone());
         }
@@ -2721,6 +2725,9 @@ mod tests {
             netloc: "localhost:8096".into(),
             api_key: "key".into(),
             device_id: "dev".into(),
+            client_name: None,
+            device_name: None,
+            client_version: None,
             client_id: None,
             play_session_id: "session".into(),
             headers: BTreeMap::new(),

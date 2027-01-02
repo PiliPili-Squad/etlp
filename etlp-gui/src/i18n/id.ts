@@ -577,6 +577,24 @@ export const id: typeof zhCN = {
         "Turning this off clears the local file immediately and stops writing new records",
     sys_recent_sync_limit: "Retention Limit",
     sys_recent_sync_limit_desc: "Default 100 records; 0 means no limit",
+    sys_timeline_interaction: "Interaksi Node Linimasa",
+    sys_timeline_node_action: "Tindakan Klik Node Linimasa",
+    sys_timeline_node_action_desc:
+        "Secara default membuka halaman item server media tanpa menyimpan kredensial; beralih ke pemutaran langsung akan menyimpan kredensial sesi secara lokal dengan aman saat pemutaran Emby / Jellyfin berikutnya di browser.",
+    sys_timeline_action_open_web: "Buka Halaman Media",
+    sys_timeline_action_direct_play: "Jalankan Pemutar Langsung",
+    sys_timeline_episode_target: "Target Pemutaran Episode",
+    sys_timeline_episode_target_desc:
+        "Menentukan episode target dan posisi lanjutan secara ketat berdasarkan status tontonan langsung di server media.",
+    sys_timeline_target_exact: "Episode Tepat yang Tercatat",
+    sys_timeline_target_next_unwatched: "Episode Belum Ditonton Berikutnya di Musim Ini",
+    sys_clear_sessions: "Hapus Sesi Media Tersimpan",
+    sys_clear_sessions_desc:
+        "{count} sesi server media saat ini tersimpan di perangkat ini",
+    sys_clear_sessions_empty: "0 sesi server media saat ini tersimpan di perangkat ini",
+    sys_clear_sessions_btn: "Hapus",
+    sys_clear_sessions_done: "{count} sesi media tersimpan telah dihapus",
+    sys_clear_sessions_failed: "Gagal menghapus sesi media tersimpan",
     sys_reopen_onboarding: "Reopen Setup Guide",
     sys_reopen_onboarding_desc:
         "Walk through the 3 steps again: local player, browser userscript and optional sync",
@@ -734,6 +752,35 @@ export const id: typeof zhCN = {
     ov_dial_start_tip: "Click to start the local service",
     ov_dial_stop_tip: "Click to stop the local service",
     ov_node_open_tip: "Open in {server}",
+    ov_node_direct_play_tip: "Klik untuk memutar langsung",
+    ov_node_direct_play_tip_with_web:
+        "Klik untuk memutar langsung · Klik kanan untuk membuka halaman",
+    ov_node_open_web_btn: "Buka halaman item di {server}",
+    ov_replay_starting: "Menjalankan pemutar: {title}",
+    ov_replay_err_401_opened:
+        "Login server media kedaluwarsa — sesi lokal dihapus dan halaman item dibuka.",
+    ov_replay_err_401: "Login server media kedaluwarsa — sesi lokal dihapus.",
+    ov_replay_err_403_opened:
+        "Server media menolak akses (batas konkurensi, izin, atau kebijakan) — halaman dibuka untuk diperiksa.",
+    ov_replay_err_403:
+        "Server media menolak akses (batas konkurensi, izin, atau kebijakan).",
+    ov_replay_err_player_missing:
+        "Pemutar lokal yang dikonfigurasi tidak ditemukan — periksa jalur pemutar di Pengaturan.",
+    ov_replay_err_offline:
+        "Layanan lokal sedang offline — mulai layanan sebelum pemutaran langsung.",
+    ov_replay_err_404: "Item tidak ditemukan di server media (404).",
+    ov_replay_err_no_sources:
+        "Server media tidak mengembalikan sumber yang dapat diputar.",
+    ov_replay_err_redirect: "Gagal menyelesaikan URL pengalihan streaming.",
+    ov_replay_err_429:
+        "Server media membatasi laju permintaan (429) — coba lagi sebentar lagi.",
+    ov_replay_err_5xx:
+        "Server media mengembalikan kesalahan server (5xx) — coba lagi sebentar lagi.",
+    ov_replay_err_timeout:
+        "Waktu habis saat menghubungi server media (10 dtk) — periksa koneksi lalu coba lagi.",
+    ov_replay_err_network:
+        "Tidak dapat menjangkau server media — periksa jaringan dan status server.",
+    ov_pb_failed_toast: "Gagal menjalankan pemutar: {title}",
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",

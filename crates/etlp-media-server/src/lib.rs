@@ -28,16 +28,23 @@ pub use path_map::translate_path;
 pub use resolve::{ResolveInput, StreamResolution, resolve_stream};
 pub use stream_url::{StreamUrlInput, build_stream_url, server_media_url};
 
-pub use alternate::{assemble_episodes_alt, looks_like_legacy_shape};
+pub use alternate::{
+    assemble_episodes_alt, looks_like_legacy_shape,
+    select_replay_initial_source,
+};
 pub use dto::{
-    Chapter, Item, ItemList, MediaSource, MediaStream, PlaybackInfo,
+    Chapter, Item, ItemList, MediaSource, MediaStream, PlaybackInfo, UserData,
 };
 pub use emby::EmbyClient;
 pub use episodes::{
     EpisodeContext, TitleIntroMaps, build_title_intro_maps, parse_episode_item,
 };
 pub use list_episodes::{ListContext, assemble_episodes};
-pub use parse::{EmbyParseConfig, ParseError, parse_received_data_emby};
+pub use parse::{
+    EmbyParseConfig, ParseError, build_jellyfin_auth_header,
+    extract_whitelisted_jellyfin_auth_header, parse_jellyfin_auth_header,
+    parse_received_data_emby,
+};
 pub use playlist::{
     PlaylistWindow, build_window, locate_current, playlist_window,
 };

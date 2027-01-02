@@ -585,6 +585,26 @@ export const de: typeof zhCN = {
         "Turning this off clears the local file immediately and stops writing new records",
     sys_recent_sync_limit: "Retention Limit",
     sys_recent_sync_limit_desc: "Default 100 records; 0 means no limit",
+    sys_timeline_interaction: "Interaktion mit Zeitleisten-Knoten",
+    sys_timeline_node_action: "Klickaktion für Zeitleisten-Knoten",
+    sys_timeline_node_action_desc:
+        "Öffnet standardmäßig die Medienserver-Elementseite ohne gespeicherte Anmeldedaten; bei Wechsel auf direkte Wiedergabe werden bei künftigen Emby-/Jellyfin-Browserwiedergaben lokale Sitzungsdaten sicher gespeichert.",
+    sys_timeline_action_open_web: "Medienseite öffnen",
+    sys_timeline_action_direct_play: "Player direkt starten",
+    sys_timeline_episode_target: "Wiedergabeziel für Episoden",
+    sys_timeline_episode_target_desc:
+        "Bestimmt Zielepisode und Fortsetzungspunkt strikt anhand des Live-Wiedergabestatus auf dem Medienserver.",
+    sys_timeline_target_exact: "Exakt aufgezeichnete Episode",
+    sys_timeline_target_next_unwatched: "Nächste ungesehene Episode der Staffel",
+    sys_clear_sessions: "Gespeicherte Mediensitzungen löschen",
+    sys_clear_sessions_desc:
+        "Derzeit sind {count} Medienserver-Sitzung(en) auf diesem Gerät gespeichert",
+    sys_clear_sessions_empty:
+        "Derzeit sind 0 Medienserver-Sitzungen auf diesem Gerät gespeichert",
+    sys_clear_sessions_btn: "Löschen",
+    sys_clear_sessions_done: "{count} gespeicherte Mediensitzung(en) gelöscht",
+    sys_clear_sessions_failed:
+        "Gespeicherte Mediensitzungen konnten nicht gelöscht werden",
     sys_reopen_onboarding: "Reopen Setup Guide",
     sys_reopen_onboarding_desc:
         "Walk through the 3 steps again: local player, browser userscript and optional sync",
@@ -742,6 +762,35 @@ export const de: typeof zhCN = {
     ov_dial_start_tip: "Click to start the local service",
     ov_dial_stop_tip: "Click to stop the local service",
     ov_node_open_tip: "Open in {server}",
+    ov_node_direct_play_tip: "Klicken für direkte Wiedergabe",
+    ov_node_direct_play_tip_with_web:
+        "Klicken für direkte Wiedergabe · Rechtsklick für Webseite",
+    ov_node_open_web_btn: "Elementseite in {server} öffnen",
+    ov_replay_starting: "Player wird gestartet: {title}",
+    ov_replay_err_401_opened:
+        "Anmeldung am Medienserver abgelaufen — lokale Sitzung gelöscht und Elementseite geöffnet.",
+    ov_replay_err_401: "Anmeldung am Medienserver abgelaufen — lokale Sitzung gelöscht.",
+    ov_replay_err_403_opened:
+        "Medienserver hat den Zugriff verweigert (Parallelitäts-, Berechtigungs- oder Richtlinienlimit) — Seite zur Prüfung geöffnet.",
+    ov_replay_err_403:
+        "Medienserver hat den Zugriff verweigert (Parallelitäts-, Berechtigungs- oder Richtlinienlimit).",
+    ov_replay_err_player_missing:
+        "Konfigurierter lokaler Player nicht gefunden — Player-Pfad in den Einstellungen prüfen.",
+    ov_replay_err_offline:
+        "Lokaler Dienst ist offline — Dienst vor der direkten Wiedergabe starten.",
+    ov_replay_err_404: "Element auf dem Medienserver nicht gefunden (404).",
+    ov_replay_err_no_sources:
+        "Medienserver hat keine abspielbaren Quellen zurückgegeben.",
+    ov_replay_err_redirect: "Stream-Weiterleitungs-URL konnte nicht aufgelöst werden.",
+    ov_replay_err_429:
+        "Medienserver hat die Anfrage gedrosselt (429) — kurz darauf erneut versuchen.",
+    ov_replay_err_5xx:
+        "Medienserver meldete einen Serverfehler (5xx) — kurz darauf erneut versuchen.",
+    ov_replay_err_timeout:
+        "Zeitüberschreitung beim Verbinden mit dem Medienserver (10 s) — Verbindung prüfen und erneut versuchen.",
+    ov_replay_err_network:
+        "Medienserver nicht erreichbar — Netzwerk und Serverstatus prüfen.",
+    ov_pb_failed_toast: "Player-Start fehlgeschlagen: {title}",
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",

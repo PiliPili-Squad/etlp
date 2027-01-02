@@ -1405,6 +1405,40 @@ body.platform-unknown .right-area {
     border-radius: 50%;
 }
 
+/* In-place loading ring strictly inside the 24×24 node hit area (zero CLS). */
+.tl-node-btn.is-replaying {
+    cursor: progress;
+}
+
+.tl-node-btn.is-replaying::after {
+    content: "";
+    position: absolute;
+    inset: 3px;
+    border-radius: 50%;
+    border: 1.5px solid rgba(var(--node-rgb), 0.25);
+    border-top-color: rgba(var(--node-rgb), 0.92);
+    pointer-events: none;
+    animation: tlNodeSpin 0.8s linear infinite;
+}
+
+@keyframes tlNodeSpin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+[data-orbit="static"] .tl-node-btn.is-replaying::after {
+    animation: none;
+    border-color: rgba(var(--node-rgb), 0.78);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .tl-node-btn.is-replaying::after {
+        animation: none;
+        border-color: rgba(var(--node-rgb), 0.78);
+    }
+}
+
 .tl-node-btn:focus-visible,
 .tl-node-wrap:focus-visible {
     outline: none;
@@ -1950,7 +1984,14 @@ body.platform-unknown .right-area {
     font: 500 10.5px / 1 var(--font-sans);
 }
 
-/* Zero daily noise: the diagnostic copy control is invisible at rest. */
+/* Zero daily noise: right-slot row actions are invisible at rest. */
+.tl-row-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
 .hover-diag {
     opacity: 0;
     pointer-events: none;
@@ -1961,6 +2002,11 @@ body.platform-unknown .right-area {
 .hover-host:focus-within .hover-diag {
     opacity: 1;
     pointer-events: auto;
+}
+
+.tl-open-web-btn {
+    padding: 2px 4px;
+    line-height: 1;
 }
 
 /* R1 expandable backfill drawer */

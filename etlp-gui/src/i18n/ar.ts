@@ -568,6 +568,23 @@ export const ar: typeof zhCN = {
         "Turning this off clears the local file immediately and stops writing new records",
     sys_recent_sync_limit: "Retention Limit",
     sys_recent_sync_limit_desc: "Default 100 records; 0 means no limit",
+    sys_timeline_interaction: "تفاعل عقد الجدول الزمني",
+    sys_timeline_node_action: "إجراء النقر على عقدة الجدول الزمني",
+    sys_timeline_node_action_desc:
+        "يفتح افتراضيًا صفحة العنصر على خادم الوسائط دون حفظ بيانات الاعتماد؛ عند التبديل إلى التشغيل المباشر سيتم حفظ بيانات الجلسة محليًا بأمان عند تشغيل Emby / Jellyfin لاحقًا في المتصفح.",
+    sys_timeline_action_open_web: "فتح صفحة الوسائط",
+    sys_timeline_action_direct_play: "تشغيل المشغّل مباشرة",
+    sys_timeline_episode_target: "هدف تشغيل الحلقات",
+    sys_timeline_episode_target_desc:
+        "يحدد الحلقة المستهدفة وموضع الاستئناف بدقة وفق حالة المشاهدة الفورية على خادم الوسائط.",
+    sys_timeline_target_exact: "الحلقة المسجّلة نفسها",
+    sys_timeline_target_next_unwatched: "الحلقة غير المشاهدة التالية في الموسم",
+    sys_clear_sessions: "مسح جلسات خادم الوسائط المحفوظة",
+    sys_clear_sessions_desc: "يوجد حاليًا {count} جلسة خادم وسائط محفوظة على هذا الجهاز",
+    sys_clear_sessions_empty: "لا توجد جلسات خادم وسائط محفوظة على هذا الجهاز (0)",
+    sys_clear_sessions_btn: "مسح",
+    sys_clear_sessions_done: "تم مسح {count} جلسة وسائط محفوظة",
+    sys_clear_sessions_failed: "فشل مسح جلسات الوسائط المحفوظة",
     sys_reopen_onboarding: "Reopen Setup Guide",
     sys_reopen_onboarding_desc:
         "Walk through the 3 steps again: local player, browser userscript and optional sync",
@@ -725,6 +742,30 @@ export const ar: typeof zhCN = {
     ov_dial_start_tip: "Click to start the local service",
     ov_dial_stop_tip: "Click to stop the local service",
     ov_node_open_tip: "Open in {server}",
+    ov_node_direct_play_tip: "انقر للتشغيل المباشر",
+    ov_node_direct_play_tip_with_web:
+        "انقر للتشغيل المباشر · انقر بزر الفأرة الأيمن لفتح الصفحة",
+    ov_node_open_web_btn: "فتح صفحة العنصر في {server}",
+    ov_replay_starting: "جارٍ تشغيل المشغّل: {title}",
+    ov_replay_err_401_opened:
+        "انتهت صلاحية تسجيل الدخول في خادم الوسائط — تم مسح الجلسة المحلية وفتح صفحة العنصر.",
+    ov_replay_err_401:
+        "انتهت صلاحية تسجيل الدخول في خادم الوسائط — تم مسح الجلسة المحلية.",
+    ov_replay_err_403_opened:
+        "رفض خادم الوسائط الوصول (قيود التزامن أو الصلاحيات أو السياسة) — تم فتح الصفحة للتحقق.",
+    ov_replay_err_403: "رفض خادم الوسائط الوصول (قيود التزامن أو الصلاحيات أو السياسة).",
+    ov_replay_err_player_missing:
+        "تعذّر العثور على المشغّل المحلي المحدد — تحقق من مسار المشغّل في الإعدادات.",
+    ov_replay_err_offline: "الخدمة المحلية متوقفة — شغّل الخدمة قبل التشغيل المباشر.",
+    ov_replay_err_404: "تعذّر العثور على العنصر في خادم الوسائط (404).",
+    ov_replay_err_no_sources: "لم يُرجِع خادم الوسائط أي مصادر قابلة للتشغيل.",
+    ov_replay_err_redirect: "فشل تحليل رابط إعادة توجيه البث.",
+    ov_replay_err_429: "تجاوزت الطلبات حد خادم الوسائط (429) — أعد المحاولة بعد قليل.",
+    ov_replay_err_5xx: "أرجع خادم الوسائط خطأ في الخادم (5xx) — أعد المحاولة بعد قليل.",
+    ov_replay_err_timeout:
+        "انتهت مهلة الاتصال بخادم الوسائط (10 ثوانٍ) — تحقق من الشبكة وأعد المحاولة.",
+    ov_replay_err_network: "تعذّر الاتصال بخادم الوسائط — تحقق من الشبكة وحالة الخادم.",
+    ov_pb_failed_toast: "فشل تشغيل المشغّل: {title}",
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",

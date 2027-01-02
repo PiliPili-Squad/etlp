@@ -589,6 +589,25 @@ export const es: typeof zhCN = {
         "Turning this off clears the local file immediately and stops writing new records",
     sys_recent_sync_limit: "Retention Limit",
     sys_recent_sync_limit_desc: "Default 100 records; 0 means no limit",
+    sys_timeline_interaction: "Interacción de nodos de la cronología",
+    sys_timeline_node_action: "Acción al hacer clic en un nodo",
+    sys_timeline_node_action_desc:
+        "Por defecto abre la página del elemento en el servidor multimedia sin guardar credenciales; al cambiar a reproducción directa se guardarán localmente las credenciales de sesión en las próximas reproducciones de Emby / Jellyfin en el navegador.",
+    sys_timeline_action_open_web: "Abrir página multimedia",
+    sys_timeline_action_direct_play: "Iniciar reproductor directamente",
+    sys_timeline_episode_target: "Episodio de destino",
+    sys_timeline_episode_target_desc:
+        "Determina el episodio de destino y el punto de reanudación estrictamente según el estado de visualización en vivo del servidor multimedia.",
+    sys_timeline_target_exact: "Episodio exacto registrado",
+    sys_timeline_target_next_unwatched: "Siguiente episodio no visto de la temporada",
+    sys_clear_sessions: "Borrar sesiones multimedia guardadas",
+    sys_clear_sessions_desc:
+        "{count} sesión(es) de servidor multimedia guardada(s) en este dispositivo",
+    sys_clear_sessions_empty:
+        "0 sesiones de servidor multimedia guardadas en este dispositivo",
+    sys_clear_sessions_btn: "Borrar",
+    sys_clear_sessions_done: "Se borraron {count} sesión(es) multimedia guardada(s)",
+    sys_clear_sessions_failed: "No se pudieron borrar las sesiones multimedia guardadas",
     sys_reopen_onboarding: "Reopen Setup Guide",
     sys_reopen_onboarding_desc:
         "Walk through the 3 steps again: local player, browser userscript and optional sync",
@@ -746,6 +765,35 @@ export const es: typeof zhCN = {
     ov_dial_start_tip: "Click to start the local service",
     ov_dial_stop_tip: "Click to stop the local service",
     ov_node_open_tip: "Open in {server}",
+    ov_node_direct_play_tip: "Haz clic para reproducir directamente",
+    ov_node_direct_play_tip_with_web:
+        "Haz clic para reproducir directamente · Clic derecho para abrir la página",
+    ov_node_open_web_btn: "Abrir página del elemento en {server}",
+    ov_replay_starting: "Iniciando reproductor: {title}",
+    ov_replay_err_401_opened:
+        "La sesión en el servidor multimedia caducó — se borró la sesión local y se abrió la página del elemento.",
+    ov_replay_err_401:
+        "La sesión en el servidor multimedia caducó — se borró la sesión local.",
+    ov_replay_err_403_opened:
+        "El servidor multimedia denegó el acceso (límite de concurrencia, permisos o directivas) — se abrió la página para revisarlo.",
+    ov_replay_err_403:
+        "El servidor multimedia denegó el acceso (límite de concurrencia, permisos o directivas).",
+    ov_replay_err_player_missing:
+        "No se encontró el reproductor local configurado — comprueba la ruta del reproductor en Ajustes.",
+    ov_replay_err_offline:
+        "El servicio local está desconectado — inicia el servicio antes de reproducir directamente.",
+    ov_replay_err_404: "Elemento no encontrado en el servidor multimedia (404).",
+    ov_replay_err_no_sources: "El servidor multimedia no devolvió fuentes reproducibles.",
+    ov_replay_err_redirect: "No se pudo resolver la URL de redirección del flujo.",
+    ov_replay_err_429:
+        "El servidor multimedia limitó la solicitud (429) — inténtalo de nuevo en unos momentos.",
+    ov_replay_err_5xx:
+        "El servidor multimedia devolvió un error del servidor (5xx) — inténtalo de nuevo en unos momentos.",
+    ov_replay_err_timeout:
+        "Se agotó el tiempo de espera al conectar con el servidor multimedia (10 s) — comprueba la conexión y reintenta.",
+    ov_replay_err_network:
+        "No se pudo contactar con el servidor multimedia — comprueba la red y el estado del servidor.",
+    ov_pb_failed_toast: "Error al iniciar el reproductor: {title}",
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",
