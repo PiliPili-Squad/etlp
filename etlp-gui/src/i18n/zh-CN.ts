@@ -761,7 +761,7 @@ export const zhCN = {
     ov_dial_stop_tip: "停止本地服务",
     ov_node_open_tip: "点击前往 {server}",
     ov_node_direct_play_tip: "点击尝试直接播放",
-    ov_node_direct_play_tip_with_web: "点击尝试直接播放 · 右键打开网页",
+    ov_node_direct_play_tip_with_web: "点击尝试直接播放 · Ctrl+点击或中键打开网页",
     ov_node_open_web_btn: "在 {server} 中打开条目页",
     ov_replay_starting: "正在启动播放器：{title}",
     ov_replay_err_401_opened: "媒体服登录状态已失效，已清除本地会话并打开网页",

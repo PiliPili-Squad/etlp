@@ -754,7 +754,7 @@ export const uk: typeof zhCN = {
     ov_node_open_tip: "Open in {server}",
     ov_node_direct_play_tip: "Натисніть для прямого відтворення",
     ov_node_direct_play_tip_with_web:
-        "Натисніть для прямого відтворення · ПКМ — відкрити сторінку",
+        "Натисніть для прямого відтворення · Ctrl+клік або СКМ — відкрити сторінку",
     ov_node_open_web_btn: "Відкрити сторінку елемента в {server}",
     ov_replay_starting: "Запуск плеєра: {title}",
     ov_replay_err_401_opened:

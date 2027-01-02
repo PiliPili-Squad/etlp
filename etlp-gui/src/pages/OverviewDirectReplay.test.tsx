@@ -130,7 +130,7 @@ describe("Overview timeline direct replay interactions", () => {
         });
     }
 
-    it("launches direct replay on left-click, opens web on right-click/secondary button, ignores Plex, and refreshes on 401", async () => {
+    it("launches direct replay on left-click, opens web on Ctrl+click/middle-click/secondary button (not right-click/Shift/Alt), ignores Plex, and refreshes on focus & 401", async () => {
         let availabilityCount = 0;
         const hasSession101 = true;
         const addToast = vi.fn();
@@ -235,13 +235,46 @@ describe("Overview timeline direct replay interactions", () => {
         );
         expect(openUrlMock).not.toHaveBeenCalled();
 
-        // Right-click Emby node -> opens web_url directly.
+        // Ctrl+left-click and middle-click Emby node -> open web_url directly.
+        await act(async () => {
+            embyNode?.dispatchEvent(
+                new MouseEvent("click", {
+                    bubbles: true,
+                    cancelable: true,
+                    ctrlKey: true,
+                }),
+            );
+        });
+        expect(openUrlMock).toHaveBeenCalledWith(EMBY_REC.playback.web_url);
+
+        openUrlMock.mockClear();
+        await act(async () => {
+            embyNode?.dispatchEvent(
+                new MouseEvent("auxclick", {
+                    bubbles: true,
+                    cancelable: true,
+                    button: 1,
+                }),
+            );
+        });
+        expect(openUrlMock).toHaveBeenCalledWith(EMBY_REC.playback.web_url);
+
+        // Right-click / Shift+click / Alt+click must NOT open web_url.
+        openUrlMock.mockClear();
         await act(async () => {
             embyNode?.dispatchEvent(
                 new MouseEvent("contextmenu", { bubbles: true, cancelable: true }),
             );
         });
-        expect(openUrlMock).toHaveBeenCalledWith(EMBY_REC.playback.web_url);
+        expect(openUrlMock).not.toHaveBeenCalled();
+
+        // Window focus refreshes session availability immediately.
+        const beforeFocusAvail = availabilityCount;
+        await act(async () => {
+            window.dispatchEvent(new Event("focus"));
+        });
+        await flush();
+        expect(availabilityCount).toBeGreaterThan(beforeFocusAvail);
 
         // Secondary stealth button -> opens web_url directly.
         openUrlMock.mockClear();

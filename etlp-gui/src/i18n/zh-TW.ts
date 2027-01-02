@@ -728,7 +728,7 @@ export const zhTW: typeof zhCN = {
     ov_dial_stop_tip: "點擊停止本地服務",
     ov_node_open_tip: "點擊前往 {server}",
     ov_node_direct_play_tip: "點擊嘗試直接播放",
-    ov_node_direct_play_tip_with_web: "點擊嘗試直接播放 · 右鍵開啟網頁",
+    ov_node_direct_play_tip_with_web: "點擊嘗試直接播放 · Ctrl+點擊或中鍵開啟網頁",
     ov_node_open_web_btn: "在 {server} 中開啟項目頁",
     ov_replay_starting: "正在啟動播放器：{title}",
     ov_replay_err_401_opened: "媒體伺服器登入狀態已失效，已清除本機工作階段並開啟網頁",

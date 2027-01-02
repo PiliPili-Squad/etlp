@@ -42,10 +42,11 @@ describe("SyncRecordsSection timeline direct replay controls", () => {
         container.remove();
     });
 
-    it("hides episode target in open_web mode, disables clear button at 0 sessions, and reveals target in direct_play mode", async () => {
+    it("hides episode target in open_web mode, disables clear button at 0 sessions, refreshes on focus, and reveals target in direct_play mode", async () => {
+        let sessionCount = 0;
         invokeMock.mockImplementation(async (cmd: string) => {
             if (cmd === "query_timeline_session_availability") {
-                return { by_record_id: {}, saved_session_count: 0 };
+                return { by_record_id: {}, saved_session_count: sessionCount };
             }
             return undefined;
         });
@@ -71,6 +72,15 @@ describe("SyncRecordsSection timeline direct replay controls", () => {
         expect(clearBtn).toBeDefined();
         expect(clearBtn?.disabled).toBe(true);
         expect(container.textContent).toContain("0 条");
+
+        // Returning focus after a browser play captures a session refreshes count.
+        sessionCount = 1;
+        await act(async () => {
+            window.dispatchEvent(new Event("focus"));
+            await Promise.resolve();
+        });
+        expect(clearBtn?.disabled).toBe(false);
+        expect(container.textContent).toContain("1 条");
 
         // Switch to direct_play -> episode target row appears.
         await act(async () => {

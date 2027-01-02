@@ -757,7 +757,7 @@ export const sk: typeof zhCN = {
     ov_node_open_tip: "Open in {server}",
     ov_node_direct_play_tip: "Kliknutím spustíte priame prehrávanie",
     ov_node_direct_play_tip_with_web:
-        "Kliknutím spustíte priame prehrávanie · Pravým kliknutím otvoríte stránku",
+        "Kliknutím spustíte priame prehrávanie · Ctrl+kliknutím alebo stredným kliknutím otvoríte stránku",
     ov_node_open_web_btn: "Otvoriť stránku položky v {server}",
     ov_replay_starting: "Spúšťanie prehrávača: {title}",
     ov_replay_err_401_opened:

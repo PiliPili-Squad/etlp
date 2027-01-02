@@ -801,7 +801,8 @@ export const en: typeof zhCN = {
     ov_dial_stop_tip: "Click to stop the local service",
     ov_node_open_tip: "Open in {server}",
     ov_node_direct_play_tip: "Click to play directly",
-    ov_node_direct_play_tip_with_web: "Click to play directly · Right-click to open page",
+    ov_node_direct_play_tip_with_web:
+        "Click to play directly · Ctrl+click or middle-click to open page",
     ov_node_open_web_btn: "Open item page in {server}",
     ov_replay_starting: "Launching player: {title}",
     ov_replay_err_401_opened:

@@ -744,7 +744,7 @@ export const ar: typeof zhCN = {
     ov_node_open_tip: "Open in {server}",
     ov_node_direct_play_tip: "انقر للتشغيل المباشر",
     ov_node_direct_play_tip_with_web:
-        "انقر للتشغيل المباشر · انقر بزر الفأرة الأيمن لفتح الصفحة",
+        "انقر للتشغيل المباشر · Ctrl+نقر أو زر الفأرة الأوسط لفتح الصفحة",
     ov_node_open_web_btn: "فتح صفحة العنصر في {server}",
     ov_replay_starting: "جارٍ تشغيل المشغّل: {title}",
     ov_replay_err_401_opened:

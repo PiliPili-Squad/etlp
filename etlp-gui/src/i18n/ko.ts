@@ -744,7 +744,8 @@ export const ko: typeof zhCN = {
     ov_dial_stop_tip: "Click to stop the local service",
     ov_node_open_tip: "Open in {server}",
     ov_node_direct_play_tip: "클릭하여 바로 재생",
-    ov_node_direct_play_tip_with_web: "클릭하여 바로 재생 · 우클릭하여 페이지 열기",
+    ov_node_direct_play_tip_with_web:
+        "클릭하여 바로 재생 · Ctrl+클릭 또는 가운데 클릭으로 페이지 열기",
     ov_node_open_web_btn: "{server}에서 항목 페이지 열기",
     ov_replay_starting: "플레이어 실행 중: {title}",
     ov_replay_err_401_opened:

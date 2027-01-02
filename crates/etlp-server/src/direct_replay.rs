@@ -441,17 +441,30 @@ async fn resolve_live_replay(
             && target_item.index_number == recorded_item.index_number);
 
     // 4. Live POST /Items/{target_id}/PlaybackInfo with valid JSON body.
-    let playback_info = emby
-        .post_playback_info(&target_item.id)
-        .await
-        .map_err(|e| {
-            classify_net_error(
-                &state.session_store,
-                session,
-                &e,
-                meta.web_url.as_deref(),
-            )
-        })?;
+    // For Emby, concurrently query `/emby/System/Info/Public` (best-effort) so
+    // `original.<ext>` vs `stream.<ext>` reflects any post-capture server
+    // upgrade across 4.8.0.40 without adding critical-path latency.
+    let (playback_info_res, live_server_version) =
+        if session.server == Server::Emby {
+            let (pb_res, ver_res) = tokio::join!(
+                emby.post_playback_info(&target_item.id),
+                emby.public_server_version(),
+            );
+            (pb_res, ver_res.ok().flatten())
+        } else {
+            (emby.post_playback_info(&target_item.id).await, None)
+        };
+    let playback_info = playback_info_res.map_err(|e| {
+        classify_net_error(
+            &state.session_store,
+            session,
+            &e,
+            meta.web_url.as_deref(),
+        )
+    })?;
+    let effective_server_version = live_server_version
+        .as_deref()
+        .unwrap_or(session.server_version.as_str());
 
     if playback_info.media_sources.is_empty() {
         return Err(DirectReplayOutcome::Failed {
@@ -497,6 +510,7 @@ async fn resolve_live_replay(
     //    (handles stream URL, mount_disk_mode, 302 redirect, subtitles, chapters).
     let received = build_synthetic_received_data(
         session,
+        effective_server_version,
         &effective_device_id,
         &target_item,
         &playback_info,
@@ -862,8 +876,10 @@ fn pick_target_item_from_candidates(
         .unwrap_or_else(|| recorded_item.clone())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_synthetic_received_data(
     session: &StoredMediaSession,
+    server_version: &str,
     device_id: &str,
     target_item: &Item,
     playback_info: &etlp_media_server::PlaybackInfo,
@@ -940,7 +956,7 @@ fn build_synthetic_received_data(
         },
         api_client: ApiClient {
             server_address: session.origin.clone(),
-            server_version: session.server_version.clone(),
+            server_version: server_version.to_owned(),
         },
         request: RequestData { headers },
         playback_url,
@@ -1707,6 +1723,111 @@ mod tests {
         assert_eq!(
             data.premiere_date.as_deref(),
             Some("2024-02-09T00:00:00.0000000Z")
+        );
+    }
+
+    #[tokio::test]
+    async fn live_public_server_version_overrides_stale_session_version_for_emby_original_stream()
+     {
+        let dir = tempfile::tempdir().expect("dir");
+        let server = MockServer::start().await;
+        let state = make_state(dir.path(), |_| {});
+        // Seed a session captured when Emby was still on 4.7.14.0 (< 4.8.0.40).
+        let canonical = canonicalize_origin(&server.uri()).expect("origin");
+        let fp =
+            session_fingerprint(Server::Emby, &canonical, "U_VER").expect("fp");
+        let stale_sess = StoredMediaSession {
+            fingerprint: fp.clone(),
+            server: Server::Emby,
+            origin: canonical,
+            api_key: "K_VER".to_owned(),
+            user_id: "U_VER".to_owned(),
+            device_id: "dev-ver".to_owned(),
+            client_name: None,
+            device_name: None,
+            client_version: None,
+            auth_header: None,
+            server_version: "4.7.14.0".to_owned(),
+            mount_disk_mode: false,
+            captured_at_ms: 1000,
+        };
+        state.session_store.upsert(stale_sess).expect("upsert");
+
+        Mock::given(method("GET"))
+            .and(path("/emby/Users/U_VER/Items/mov_v"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "Id": "mov_v",
+                    "Name": "Upgraded Server Movie",
+                    "Type": "Movie",
+                    "UserData": { "Played": false, "PlaybackPositionTicks": 0 },
+                    "MediaSources": [{ "Id": "ms_v", "Name": "1080p", "Path": "/m/film.mkv" }]
+                }),
+            ))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/emby/Items/mov_v/PlaybackInfo"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "PlaySessionId": "ps_ver",
+                    "MediaSources": [{
+                        "Id": "ms_v",
+                        "Name": "1080p",
+                        "Path": "/m/film.mkv",
+                        "Container": "mkv"
+                    }]
+                }),
+            ))
+            .mount(&server)
+            .await;
+
+        // Live server has upgraded to 4.8.10.0 (>= 4.8.0.40 -> `original.mkv`).
+        Mock::given(method("GET"))
+            .and(path("/emby/System/Info/Public"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "Version": "4.8.10.0" }),
+                ),
+            )
+            .mount(&server)
+            .await;
+
+        let meta = PlaybackMeta {
+            server: "emby".to_owned(),
+            item_id: Some("mov_v".to_owned()),
+            series_id: None,
+            season_number: None,
+            index: None,
+            item_type: Some("Movie".to_owned()),
+            host_label: Some("127.0.0.1".to_owned()),
+            web_url: None,
+            media_source_id: None,
+            session_fingerprint: Some(fp),
+        };
+        let outcome = trigger_timeline_direct_replay_with_launcher(
+            state,
+            meta,
+            CancellationToken::new(),
+            Duration::from_secs(5),
+            fake_launcher,
+        )
+        .await;
+        assert!(matches!(outcome, DirectReplayOutcome::Accepted { .. }));
+
+        let data = CAPTURED_LAUNCHES
+            .lock()
+            .expect("cap")
+            .iter()
+            .rev()
+            .find(|(d, _)| d.item_id == "mov_v")
+            .map(|(d, _)| d.clone())
+            .expect("launcher called with mov_v");
+        assert!(
+            data.stream_url.contains("/videos/mov_v/original.mkv"),
+            "expected live 4.8.10.0 to build original.mkv, got: {}",
+            data.stream_url
         );
     }
 }

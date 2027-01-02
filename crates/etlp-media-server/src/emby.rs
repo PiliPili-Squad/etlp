@@ -241,6 +241,26 @@ impl EmbyClient {
             .await
     }
 
+    /// `GET System/Info/Public` — lightweight public endpoint returning the
+    /// server's live version string (e.g. `"4.8.10.0"`). Used by Emby direct
+    /// replay so static stream URL naming (`original.<ext>` vs `stream.<ext>`)
+    /// stays accurate even after a server upgrade across `4.8.0.40`.
+    pub async fn public_server_version(
+        &self,
+    ) -> Result<Option<String>, NetError> {
+        #[derive(serde::Deserialize)]
+        struct PublicSystemInfo {
+            #[serde(rename = "Version", default)]
+            version: Option<String>,
+        }
+        let url = self.url("System/Info/Public");
+        let info: PublicSystemInfo = self.http.get_json(&url, &[]).await?;
+        Ok(info
+            .version
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty()))
+    }
+
     /// `Shows/{show_id}/Episodes` — the episodes of a season.
     ///
     /// Mirrors `list_episodes`: `show_id` is the season id (falling back to the

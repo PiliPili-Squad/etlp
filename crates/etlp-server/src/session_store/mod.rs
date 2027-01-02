@@ -385,7 +385,10 @@ impl MediaSessionStore {
     pub fn open(data_dir: &Path) -> Self {
         let path = data_dir.join(SESSION_STORE_FILE_NAME);
         let lock_path = data_dir.join(SESSION_STORE_LOCK_NAME);
-        let initial = load_from_disk_unlocked(&path);
+        let initial = match load_from_disk_unlocked(&path) {
+            DiskLoad::Loaded(map) => map,
+            DiskLoad::Missing | DiskLoad::Unreadable(_) => HashMap::new(),
+        };
         Self {
             inner: Arc::new(StoreInner {
                 path,
@@ -407,11 +410,21 @@ impl MediaSessionStore {
     #[must_use]
     pub fn snapshot(&self) -> HashMap<String, StoredMediaSession> {
         let _guard = self.inner.op_lock.lock();
-        let disk = load_from_disk_unlocked(&self.inner.path);
-        if let Ok(mut cache) = self.inner.cache.write() {
-            *cache = disk.clone();
+        match load_from_disk_unlocked(&self.inner.path) {
+            DiskLoad::Loaded(disk) => {
+                if let Ok(mut cache) = self.inner.cache.write() {
+                    *cache = disk.clone();
+                }
+                disk
+            }
+            DiskLoad::Missing => {
+                if let Ok(mut cache) = self.inner.cache.write() {
+                    cache.clear();
+                }
+                HashMap::new()
+            }
+            DiskLoad::Unreadable(_) => HashMap::new(),
         }
-        disk
     }
 
     /// Number of currently stored valid sessions (freshly read from disk).
@@ -426,7 +439,7 @@ impl MediaSessionStore {
         let Some(clean) = session.normalized() else {
             return Err("invalid media server session".to_owned());
         };
-        self.with_file_lock(|map| {
+        self.with_file_lock(false, |map| {
             map.insert(clean.fingerprint.clone(), clean);
             (true, ())
         })
@@ -440,7 +453,7 @@ impl MediaSessionStore {
         fingerprint: &str,
         failed_token: &str,
     ) -> Result<bool, String> {
-        self.with_file_lock(|map| {
+        self.with_file_lock(false, |map| {
             let should_remove = map
                 .get(fingerprint)
                 .is_some_and(|entry| entry.api_key == failed_token);
@@ -454,9 +467,10 @@ impl MediaSessionStore {
     }
 
     /// Clear all stored sessions from memory and disk. Returns the number of
-    /// entries cleared.
+    /// entries cleared. Even if the existing file is unreadable/corrupted,
+    /// an explicit user clear resets it cleanly.
     pub fn clear_all(&self) -> Result<usize, String> {
-        self.with_file_lock(|map| {
+        self.with_file_lock(true, |map| {
             let removed = map.len();
             map.clear();
             let dirty = removed > 0 || self.inner.path.exists();
@@ -500,6 +514,7 @@ impl MediaSessionStore {
 
     fn with_file_lock<T>(
         &self,
+        allow_unreadable_reset: bool,
         mutate: impl FnOnce(&mut HashMap<String, StoredMediaSession>) -> (bool, T),
     ) -> Result<T, String> {
         let _inproc = self
@@ -524,7 +539,19 @@ impl MediaSessionStore {
             .lock()
             .map_err(|e| format!("lock session store: {e}"))?;
 
-        let mut map = load_from_disk_unlocked(&self.inner.path);
+        let mut map = match load_from_disk_unlocked(&self.inner.path) {
+            DiskLoad::Missing => HashMap::new(),
+            DiskLoad::Loaded(m) => m,
+            DiskLoad::Unreadable(reason) => {
+                if allow_unreadable_reset {
+                    HashMap::new()
+                } else {
+                    return Err(format!(
+                        "refusing to overwrite unreadable session store: {reason}"
+                    ));
+                }
+            }
+        };
         let (dirty, output) = mutate(&mut map);
         if dirty {
             write_to_disk_atomic(&self.inner.path, &map)?;
@@ -582,19 +609,25 @@ pub fn resolve_unique_from_map(
     Some(first.clone())
 }
 
-fn load_from_disk_unlocked(path: &Path) -> HashMap<String, StoredMediaSession> {
+enum DiskLoad {
+    Missing,
+    Loaded(HashMap<String, StoredMediaSession>),
+    Unreadable(String),
+}
+
+fn load_from_disk_unlocked(path: &Path) -> DiskLoad {
     let raw_bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return HashMap::new();
+            return DiskLoad::Missing;
         }
         Err(e) => {
             warn!("session_store: failed to read store file: {e}");
-            return HashMap::new();
+            return DiskLoad::Unreadable(format!("read store file: {e}"));
         }
     };
     if raw_bytes.is_empty() {
-        return HashMap::new();
+        return DiskLoad::Missing;
     }
 
     #[cfg(target_os = "windows")]
@@ -604,7 +637,7 @@ fn load_from_disk_unlocked(path: &Path) -> HashMap<String, StoredMediaSession> {
             warn!(
                 "session_store: DPAPI decrypt failed; degrading to empty ({e})"
             );
-            return HashMap::new();
+            return DiskLoad::Unreadable(format!("DPAPI decrypt failed: {e}"));
         }
     };
     #[cfg(not(target_os = "windows"))]
@@ -619,13 +652,18 @@ fn load_from_disk_unlocked(path: &Path) -> HashMap<String, StoredMediaSession> {
                 version = env.version,
                 "session_store: unsupported schema version; degrading to empty"
             );
-            return HashMap::new();
+            return DiskLoad::Unreadable(format!(
+                "unsupported schema version {}",
+                env.version
+            ));
         }
         Err(e) => {
             warn!(
                 "session_store: corrupt container JSON; degrading to empty ({e})"
             );
-            return HashMap::new();
+            return DiskLoad::Unreadable(format!(
+                "corrupt container JSON: {e}"
+            ));
         }
     };
 
@@ -644,7 +682,7 @@ fn load_from_disk_unlocked(path: &Path) -> HashMap<String, StoredMediaSession> {
             }
         }
     }
-    out
+    DiskLoad::Loaded(out)
 }
 
 fn write_to_disk_atomic(
@@ -990,10 +1028,22 @@ mod tests {
         assert_eq!(loaded.count(), 1);
         assert!(loaded.snapshot().contains_key(&sess_b.fingerprint));
 
-        // Corrupt container bytes degrade safely to empty.
-        fs::write(store1.path(), b"not-valid-dpapi-or-json")?;
+        // Corrupt container bytes degrade safely to empty on read...
+        let corrupt_bytes = b"not-valid-dpapi-or-json".to_vec();
+        fs::write(store1.path(), &corrupt_bytes)?;
         let degraded = MediaSessionStore::open(dir.path());
         assert_eq!(degraded.count(), 0);
+
+        // ...and `upsert` MUST refuse to clobber an unreadable store file.
+        let sess_c = mk_session(Server::Emby, "https://c.example", "u3", "t3");
+        assert!(degraded.upsert(sess_c.clone()).is_err());
+        assert_eq!(fs::read(store1.path())?, corrupt_bytes);
+
+        // Explicit `clear_all` resets an unreadable store so future upserts succeed.
+        let _ = degraded.clear_all()?;
+        degraded.upsert(sess_c.clone())?;
+        assert_eq!(degraded.count(), 1);
+        assert!(degraded.snapshot().contains_key(&sess_c.fingerprint));
         Ok(())
     }
 }

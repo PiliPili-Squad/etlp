@@ -734,7 +734,8 @@ export const he: typeof zhCN = {
     ov_dial_stop_tip: "Click to stop the local service",
     ov_node_open_tip: "Open in {server}",
     ov_node_direct_play_tip: "לחץ להפעלה ישירה",
-    ov_node_direct_play_tip_with_web: "לחץ להפעלה ישירה · לחיצה ימנית לפתיחת הדף",
+    ov_node_direct_play_tip_with_web:
+        "לחץ להפעלה ישירה · Ctrl+לחיצה או לחיצה אמצעית לפתיחת הדף",
     ov_node_open_web_btn: "פתח את דף הפריט ב-{server}",
     ov_replay_starting: "מפעיל נגן: {title}",
     ov_replay_err_401_opened:

@@ -751,7 +751,7 @@ export const sr: typeof zhCN = {
     ov_node_open_tip: "Open in {server}",
     ov_node_direct_play_tip: "Кликните за директну репродукцију",
     ov_node_direct_play_tip_with_web:
-        "Кликните за директну репродукцију · Десни клик за отварање странице",
+        "Кликните за директну репродукцију · Ctrl+клик или средњи клик за отварање странице",
     ov_node_open_web_btn: "Отвори страницу ставке у {server}",
     ov_replay_starting: "Покретање плејера: {title}",
     ov_replay_err_401_opened:

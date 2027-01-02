@@ -46,19 +46,37 @@ function SyncRecordsSection({
 
     useEffect(() => {
         let cancelled = false;
-        invoke<TimelineSessionAvailabilityDto>("query_timeline_session_availability", {
-            recordIds: [],
-        })
-            .then((dto) => {
-                if (!cancelled && typeof dto?.saved_session_count === "number") {
-                    setSavedSessionCount(dto.saved_session_count);
-                }
-            })
-            .catch(() => {
-                /* older backend without the command */
-            });
+        const load = () => {
+            invoke<TimelineSessionAvailabilityDto>(
+                "query_timeline_session_availability",
+                {
+                    recordIds: [],
+                },
+            )
+                .then((dto) => {
+                    if (!cancelled && typeof dto?.saved_session_count === "number") {
+                        setSavedSessionCount(dto.saved_session_count);
+                    }
+                })
+                .catch(() => {
+                    /* older backend without the command */
+                });
+        };
+        load();
+        const onFocus = () => {
+            load();
+        };
+        const onVisibilityChange = () => {
+            if (document.visibilityState === "visible") {
+                load();
+            }
+        };
+        window.addEventListener("focus", onFocus);
+        document.addEventListener("visibilitychange", onVisibilityChange);
         return () => {
             cancelled = true;
+            window.removeEventListener("focus", onFocus);
+            document.removeEventListener("visibilitychange", onVisibilityChange);
         };
     }, [cfg.timeline_node_action]);
 

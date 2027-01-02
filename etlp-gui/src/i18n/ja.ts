@@ -748,7 +748,8 @@ export const ja: typeof zhCN = {
     ov_dial_stop_tip: "クリックしてローカルサービスを停止",
     ov_node_open_tip: "{server} を開く",
     ov_node_direct_play_tip: "クリックして直接再生",
-    ov_node_direct_play_tip_with_web: "クリックして直接再生 · 右クリックでページを開く",
+    ov_node_direct_play_tip_with_web:
+        "クリックして直接再生 · Ctrl+クリックまたは中クリックでページを開く",
     ov_node_open_web_btn: "{server} で項目ページを開く",
     ov_replay_starting: "プレーヤーを起動中：{title}",
     ov_replay_err_401_opened:

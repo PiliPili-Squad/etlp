@@ -2572,7 +2572,8 @@ pub async fn redirect_next_ep_loop(
             let Some(cur_mpv_idx) = cur_mpv_idx else {
                 info!(
                     "redirect_next_ep: current entry not found in mpv \
-                     playlist for {key:?}"
+                     playlist for {:?}",
+                    etlp_net::redact_sensitive_url(key)
                 );
                 done.insert(key.clone());
                 continue;
@@ -2588,9 +2589,9 @@ pub async fn redirect_next_ep_loop(
                 .unwrap_or("");
             if next_filename != next_ep.stream_url {
                 debug!(
-                    next_key = ?next_key,
-                    expected = %next_ep.stream_url,
-                    got = %next_filename,
+                    next_key = %etlp_net::redact_sensitive_url(next_key),
+                    expected = %etlp_net::redact_sensitive_url(&next_ep.stream_url),
+                    got = %etlp_net::redact_sensitive_url(next_filename),
                     "redirect_next_ep: next entry filename mismatch, skip"
                 );
                 continue;

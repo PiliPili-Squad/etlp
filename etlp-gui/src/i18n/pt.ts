@@ -762,7 +762,7 @@ export const pt: typeof zhCN = {
     ov_node_open_tip: "Open in {server}",
     ov_node_direct_play_tip: "Clique para reproduzir diretamente",
     ov_node_direct_play_tip_with_web:
-        "Clique para reproduzir diretamente · Botão direito para abrir a página",
+        "Clique para reproduzir diretamente · Ctrl+clique ou botão do meio para abrir a página",
     ov_node_open_web_btn: "Abrir página do item em {server}",
     ov_replay_starting: "Iniciando player: {title}",
     ov_replay_err_401_opened:

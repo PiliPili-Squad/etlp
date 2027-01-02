@@ -742,7 +742,8 @@ export const th: typeof zhCN = {
     ov_dial_stop_tip: "Click to stop the local service",
     ov_node_open_tip: "Open in {server}",
     ov_node_direct_play_tip: "คลิกเพื่อเล่นโดยตรง",
-    ov_node_direct_play_tip_with_web: "คลิกเพื่อเล่นโดยตรง · คลิกขวาเพื่อเปิดหน้าเว็บ",
+    ov_node_direct_play_tip_with_web:
+        "คลิกเพื่อเล่นโดยตรง · Ctrl+คลิก หรือคลิกกลางเพื่อเปิดหน้าเว็บ",
     ov_node_open_web_btn: "เปิดหน้ารายการใน {server}",
     ov_replay_starting: "กำลังเปิดโปรแกรมเล่น: {title}",
     ov_replay_err_401_opened:

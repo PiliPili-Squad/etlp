@@ -1905,7 +1905,27 @@ export default function Overview({
 
     useEffect(() => {
         void refreshSessionAvailability();
-    }, [refreshSessionAvailability, directReplayRecordIdsKey, configRev]);
+        if (timelineNodeAction !== "direct_play") return;
+        const onFocus = () => {
+            void refreshSessionAvailability();
+        };
+        const onVisibilityChange = () => {
+            if (document.visibilityState === "visible") {
+                void refreshSessionAvailability();
+            }
+        };
+        window.addEventListener("focus", onFocus);
+        document.addEventListener("visibilitychange", onVisibilityChange);
+        return () => {
+            window.removeEventListener("focus", onFocus);
+            document.removeEventListener("visibilitychange", onVisibilityChange);
+        };
+    }, [
+        refreshSessionAvailability,
+        directReplayRecordIdsKey,
+        configRev,
+        timelineNodeAction,
+    ]);
 
     const handleDirectReplay = useCallback(
         async (recordId: number, fallbackUrl: string | null) => {
@@ -2763,9 +2783,7 @@ export default function Overview({
                                                                         showSecondaryWebBtn &&
                                                                         webUrl &&
                                                                         (e.ctrlKey ||
-                                                                            e.metaKey ||
-                                                                            e.shiftKey ||
-                                                                            e.altKey)
+                                                                            e.metaKey)
                                                                     ) {
                                                                         e.preventDefault();
                                                                         void handleOpenUrl(
@@ -2784,17 +2802,6 @@ export default function Overview({
                                                                         );
                                                                     }
                                                                 }}
-                                                                onContextMenu={
-                                                                    showSecondaryWebBtn &&
-                                                                    webUrl
-                                                                        ? (e) => {
-                                                                              e.preventDefault();
-                                                                              void handleOpenUrl(
-                                                                                  webUrl,
-                                                                              );
-                                                                          }
-                                                                        : undefined
-                                                                }
                                                                 onAuxClick={
                                                                     showSecondaryWebBtn &&
                                                                     webUrl

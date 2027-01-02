@@ -748,7 +748,7 @@ export const tr: typeof zhCN = {
     ov_node_open_tip: "Open in {server}",
     ov_node_direct_play_tip: "Doğrudan oynatmak için tıklayın",
     ov_node_direct_play_tip_with_web:
-        "Doğrudan oynatmak için tıklayın · Sayfayı açmak için sağ tıklayın",
+        "Doğrudan oynatmak için tıklayın · Sayfayı açmak için Ctrl+tıklayın veya orta tıklayın",
     ov_node_open_web_btn: "{server} içinde öğe sayfasını aç",
     ov_replay_starting: "Oynatıcı başlatılıyor: {title}",
     ov_replay_err_401_opened:

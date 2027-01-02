@@ -754,7 +754,7 @@ export const id: typeof zhCN = {
     ov_node_open_tip: "Open in {server}",
     ov_node_direct_play_tip: "Klik untuk memutar langsung",
     ov_node_direct_play_tip_with_web:
-        "Klik untuk memutar langsung · Klik kanan untuk membuka halaman",
+        "Klik untuk memutar langsung · Ctrl+klik atau klik tengah untuk membuka halaman",
     ov_node_open_web_btn: "Buka halaman item di {server}",
     ov_replay_starting: "Menjalankan pemutar: {title}",
     ov_replay_err_401_opened:
