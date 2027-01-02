@@ -460,7 +460,8 @@ impl MediaSessionStore {
         })
     }
 
-    /// Clear all stored sessions from disk. Returns the number of entries
+    /// Clear all stored sessions from disk (including any quarantined
+    /// `media_sessions.dat.corrupt` backup). Returns the number of live entries
     /// cleared. Even if the existing file is corrupted/undecryptable, an
     /// explicit user clear resets it cleanly.
     pub fn clear_all(&self) -> Result<usize, String> {
@@ -565,6 +566,9 @@ impl MediaSessionStore {
         if dirty {
             write_to_disk_atomic(&self.inner.path, &map)?;
         }
+        if matches!(corrupt_policy, CorruptPolicy::ResetWithoutBackup) {
+            remove_corrupt_backup_if_present(&self.inner.path)?;
+        }
         drop(lock_file);
         Ok(output)
     }
@@ -577,12 +581,24 @@ enum CorruptPolicy {
     ResetWithoutBackup,
 }
 
-fn quarantine_corrupt_file(path: &Path) -> Result<(), String> {
-    let corrupt_path = path
-        .parent()
+fn corrupt_backup_path(path: &Path) -> PathBuf {
+    path.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|dir| dir.join(SESSION_STORE_CORRUPT_NAME))
-        .unwrap_or_else(|| PathBuf::from(SESSION_STORE_CORRUPT_NAME));
+        .unwrap_or_else(|| PathBuf::from(SESSION_STORE_CORRUPT_NAME))
+}
+
+fn remove_corrupt_backup_if_present(path: &Path) -> Result<(), String> {
+    let corrupt_path = corrupt_backup_path(path);
+    match fs::remove_file(&corrupt_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("remove corrupt session store backup: {e}")),
+    }
+}
+
+fn quarantine_corrupt_file(path: &Path) -> Result<(), String> {
+    let corrupt_path = corrupt_backup_path(path);
     if corrupt_path.exists() {
         let _ = fs::remove_file(&corrupt_path);
     }
@@ -1082,6 +1098,12 @@ mod tests {
         );
         assert_eq!(degraded.count(), 1);
         assert!(degraded.snapshot().contains_key(&sess_c.fingerprint));
+
+        // Explicit `clear_all` removes live sessions AND any quarantined
+        // `media_sessions.dat.corrupt` credential copy under the same lock.
+        assert_eq!(degraded.clear_all()?, 1);
+        assert_eq!(degraded.count(), 0);
+        assert!(!dir.path().join(SESSION_STORE_CORRUPT_NAME).exists());
 
         // Transient I/O read failure (simulated by a directory at the store
         // path) MUST fail `upsert` without quarantining or overwriting.
