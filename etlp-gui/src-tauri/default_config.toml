@@ -77,6 +77,10 @@ subtitle_priority = [
 ]
 skip_certificate_verify = false
 
+# Disabled by default on fresh installs; legacy configs that set proxy URLs
+# without this key remain enabled for upgrade compatibility.
+proxy_enabled = false
+
 # Extra hostnames accepted by the local HTTP server when bound to loopback
 # (localhost, IP literals, and server_side_href host are always allowed).
 # allowed_hosts = ["nas.local"]

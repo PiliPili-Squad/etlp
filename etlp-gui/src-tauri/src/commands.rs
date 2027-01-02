@@ -9327,6 +9327,7 @@ mod tests {
         assert!(cfg.dev.log_file.is_none());
         assert_eq!(cfg.server.listen_port, 58_000);
         assert!(!cfg.gui.onboarding_completed);
+        assert!(!cfg.dev.proxy_enabled);
     }
 
     #[test]
@@ -12524,6 +12525,7 @@ mod tests {
             cfg.dev.proxy_https.as_deref(),
             Some("http://127.0.0.1:7890")
         );
+        assert!(!cfg.dev.proxy_enabled);
 
         // Clearing removes both keys in one write.
         super::update_proxy_url_in_dir(

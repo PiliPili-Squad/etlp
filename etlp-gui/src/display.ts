@@ -79,6 +79,13 @@ const VALID_BG_ATMOS: ReadonlySet<string> = new Set<BgAtmos>(["none", "corners",
 
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
+function normalizeThemeMode(value: unknown): ThemeMode {
+    if (value === "system" || value === "light" || value === "dark") {
+        return value;
+    }
+    return "dark";
+}
+
 function normalizeUiStyle(value: unknown): UiStyle {
     if (value === "glass") return "slate";
     if (typeof value === "string" && VALID_UI_STYLES.has(value)) {
@@ -237,7 +244,7 @@ export interface DisplaySettings {
 
 export function defaultDisplay(): DisplaySettings {
     return {
-        theme: "system",
+        theme: "dark",
         uiStyle: "kiseki",
         accentColor: "",
         lang: "system",
@@ -266,11 +273,27 @@ function clampNumber(value: unknown, min: number, max: number, fallback: number)
 }
 
 const UI_STYLE_FORCED_RESET_KEY = "kiseki-ui-style-forced-reset-v7";
+const THEME_DARK_DEFAULT_KEY = "kiseki-theme-dark-default-v1";
+
+function markDisplayMigrationsDone() {
+    try {
+        localStorage.setItem(UI_STYLE_FORCED_RESET_KEY, "1");
+    } catch {
+        /* ignore */
+    }
+    try {
+        localStorage.setItem(THEME_DARK_DEFAULT_KEY, "1");
+    } catch {
+        /* ignore */
+    }
+}
 
 export function loadDisplay(): DisplaySettings {
     let forcedResetDone = false;
+    let themeDarkMigrated = false;
     try {
         forcedResetDone = localStorage.getItem(UI_STYLE_FORCED_RESET_KEY) === "1";
+        themeDarkMigrated = localStorage.getItem(THEME_DARK_DEFAULT_KEY) === "1";
     } catch {
         /* storage unavailable */
     }
@@ -280,7 +303,7 @@ export function loadDisplay(): DisplaySettings {
             const parsed = JSON.parse(raw) as Partial<DisplaySettings>;
             const base = defaultDisplay();
             const loaded: DisplaySettings = {
-                theme: parsed.theme ?? base.theme,
+                theme: normalizeThemeMode(parsed.theme),
                 uiStyle: normalizeUiStyle(parsed.uiStyle),
                 accentColor: normalizeAccentColor(parsed.accentColor),
                 lang: parsed.lang ?? base.lang,
@@ -303,34 +326,33 @@ export function loadDisplay(): DisplaySettings {
                 showTopbarStatus: parsed.showTopbarStatus === true,
                 centerNav: false,
             };
-            if (!forcedResetDone) {
-                // One-time upgrade migration: reset to brand default kiseki and
-                // monochrome ink once so legacy green accents / old styles don't
-                // stick unintentionally.
-                loaded.uiStyle = "kiseki";
-                loaded.accentColor = "";
+            if (!forcedResetDone || !themeDarkMigrated) {
+                if (!forcedResetDone) {
+                    // One-time upgrade migration: reset to brand default kiseki and
+                    // monochrome ink once so legacy green accents / old styles don't
+                    // stick unintentionally.
+                    loaded.uiStyle = "kiseki";
+                    loaded.accentColor = "";
+                }
+                if (!themeDarkMigrated) {
+                    // One-time upgrade migration: move existing records to dark as
+                    // the new default theme once; later manual switches are kept.
+                    loaded.theme = "dark";
+                }
                 try {
                     localStorage.setItem("etlp-display", JSON.stringify(loaded));
-                    localStorage.setItem(UI_STYLE_FORCED_RESET_KEY, "1");
+                    markDisplayMigrationsDone();
                 } catch {
-                    /* storage unavailable: still apply kiseki for this run */
+                    /* storage unavailable: still apply migrated values for this run */
                 }
             }
             return loaded;
         }
-        if (!forcedResetDone) {
-            try {
-                localStorage.setItem(UI_STYLE_FORCED_RESET_KEY, "1");
-            } catch {
-                /* ignore */
-            }
+        if (!forcedResetDone || !themeDarkMigrated) {
+            markDisplayMigrationsDone();
         }
     } catch {
-        try {
-            localStorage.setItem(UI_STYLE_FORCED_RESET_KEY, "1");
-        } catch {
-            /* ignore */
-        }
+        markDisplayMigrationsDone();
     }
     return defaultDisplay();
 }

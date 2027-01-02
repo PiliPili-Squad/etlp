@@ -999,7 +999,20 @@ impl Config {
                 path: path.to_path_buf(),
                 source,
             })?;
-        Ok(Self::from_raw(inner, path.to_path_buf()))
+        let proxy_enabled_explicit = toml::from_str::<toml::Table>(content)
+            .ok()
+            .and_then(|table| {
+                table
+                    .get("dev")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|dev| dev.get("proxy_enabled"))
+                    .and_then(toml::Value::as_bool)
+            });
+        Ok(Self::from_raw(
+            inner,
+            path.to_path_buf(),
+            proxy_enabled_explicit,
+        ))
     }
 
     /// Reload from the originally loaded path.
@@ -1038,10 +1051,14 @@ impl Config {
     /// Use this when the config file exists but cannot be parsed — the caller
     /// gets a safe in-memory default without touching the user's file on disk.
     pub fn with_defaults(path: PathBuf) -> Self {
-        Self::from_raw(RawConfig::default(), path)
+        Self::from_raw(RawConfig::default(), path, None)
     }
 
-    fn from_raw(raw: RawConfig, path: PathBuf) -> Self {
+    fn from_raw(
+        raw: RawConfig,
+        path: PathBuf,
+        proxy_enabled_explicit: Option<bool>,
+    ) -> Self {
         // Clamp every range-bounded field at the single load boundary that all
         // entry points (file, reload, in-memory defaults) funnel through, so a
         // hand-edited config can never bypass a GUI-enforced limit: the stored
@@ -1058,6 +1075,14 @@ impl Config {
         {
             dev.player_path = None;
         }
+        // Legacy configs written before `proxy_enabled` defaulted to `false`
+        // only persisted `proxy_http`/`proxy_https` when enabling a proxy.
+        // Preserve any explicit `proxy_enabled` value; when the key is omitted,
+        // treat a non-empty configured proxy URL as enabled for upgrade compat.
+        dev.proxy_enabled = match proxy_enabled_explicit {
+            Some(explicit) => explicit,
+            None => has_configured_proxy(&dev),
+        };
         dev.log_max_size_mb = dev
             .log_max_size_mb
             .clamp(LOG_MAX_SIZE_MB_MIN, LOG_MAX_SIZE_MB_MAX);
@@ -1107,6 +1132,14 @@ impl Config {
             path,
         }
     }
+}
+
+/// Returns `true` when either legacy proxy URL field contains a non-blank
+/// value.
+fn has_configured_proxy(dev: &DevSection) -> bool {
+    let non_blank =
+        |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+    non_blank(&dev.proxy_http) || non_blank(&dev.proxy_https)
 }
 
 /// Minimal default configuration written on first run.
@@ -1218,6 +1251,68 @@ speed_dummy = 1.5
         write_config(dir.path(), "config.toml", "[emby]\nplayer = \"mpv\"\n");
         let cfg = Config::load_from_dir(dir.path()).expect("load");
         assert!(!cfg.dev.proxy_enabled);
+    }
+
+    #[test]
+    fn legacy_configured_proxy_without_flag_stays_enabled() {
+        let dir = tempdir().expect("tempdir");
+
+        // Legacy HTTP-only proxy without `proxy_enabled` migrates as enabled.
+        write_config(
+            dir.path(),
+            "config.toml",
+            "[dev]\nproxy_http = \"http://127.0.0.1:7890\"\n",
+        );
+        let http_only = Config::load_from_dir(dir.path()).expect("load");
+        assert!(http_only.dev.proxy_enabled);
+
+        // Legacy HTTPS-only proxy without `proxy_enabled` migrates as enabled.
+        write_config(
+            dir.path(),
+            "config.toml",
+            "[dev]\nproxy_https = \"http://127.0.0.1:7890\"\n",
+        );
+        let https_only = Config::load_from_dir(dir.path()).expect("load");
+        assert!(https_only.dev.proxy_enabled);
+
+        // Dotted key without `proxy_enabled` also migrates as enabled.
+        write_config(
+            dir.path(),
+            "config.toml",
+            "dev.proxy_http = \"http://127.0.0.1:7890\"\n",
+        );
+        let dotted = Config::load_from_dir(dir.path()).expect("load");
+        assert!(dotted.dev.proxy_enabled);
+
+        // Blank proxy URLs without `proxy_enabled` stay disabled.
+        write_config(
+            dir.path(),
+            "config.toml",
+            "[dev]\nproxy_http = \"   \"\nproxy_https = \"\"\n",
+        );
+        let blank = Config::load_from_dir(dir.path()).expect("load");
+        assert!(!blank.dev.proxy_enabled);
+
+        // Explicit `proxy_enabled = false` always wins even with URLs set.
+        write_config(
+            dir.path(),
+            "config.toml",
+            "[dev]\n\
+             proxy_http = \"http://127.0.0.1:7890\"\n\
+             proxy_https = \"http://127.0.0.1:7890\"\n\
+             proxy_enabled = false\n",
+        );
+        let explicit_false = Config::load_from_dir(dir.path()).expect("load");
+        assert!(!explicit_false.dev.proxy_enabled);
+
+        // Explicit `proxy_enabled = true` always wins even with no URLs set.
+        write_config(
+            dir.path(),
+            "config.toml",
+            "[dev]\nproxy_enabled = true\n",
+        );
+        let explicit_true = Config::load_from_dir(dir.path()).expect("load");
+        assert!(explicit_true.dev.proxy_enabled);
     }
 
     #[test]
