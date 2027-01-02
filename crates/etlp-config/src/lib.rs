@@ -250,6 +250,42 @@ impl Default for DevSection {
     }
 }
 
+/// Strategy for selecting sibling episode versions in an Emby / Jellyfin
+/// season playlist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaylistVersionSelection {
+    /// Follow the currently playing episode's version without falling back to
+    /// `dev.version_prefer`.
+    FollowOnly,
+    /// Follow the currently playing episode's version, falling back to
+    /// `dev.version_prefer` when a sibling lacks the matching version.
+    #[default]
+    FollowWithPrefer,
+    /// Keep the currently playing episode anchored and pick every sibling
+    /// episode directly by `dev.version_prefer` priority.
+    PreferOnly,
+}
+
+impl PlaylistVersionSelection {
+    /// Stable TOML / DTO string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FollowOnly => "follow_only",
+            Self::FollowWithPrefer => "follow_with_prefer",
+            Self::PreferOnly => "prefer_only",
+        }
+    }
+
+    /// Equivalent legacy `[dev].version_prefer_for_playlist` boolean value
+    /// written alongside `version_selection` for rollback compatibility.
+    #[must_use]
+    pub const fn legacy_prefer_enabled(self) -> bool {
+        !matches!(self, Self::FollowOnly)
+    }
+}
+
 /// `[playlist]` section — playlist assembly options.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -258,6 +294,20 @@ pub struct PlaylistSection {
     pub item_limit: u32,
     /// Regex that selects one version per episode (empty = no filter).
     pub version_filter: String,
+    /// Multi-version selection strategy for season playlists.
+    pub version_selection: PlaylistVersionSelection,
+}
+
+/// Internal deserialisation target for `[playlist]` that distinguishes an
+/// omitted `version_selection` key (derived from legacy
+/// `dev.version_prefer_for_playlist`) from an explicit value (which always
+/// takes precedence).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct RawPlaylistSection {
+    item_limit: u32,
+    version_filter: String,
+    version_selection: Option<PlaylistVersionSelection>,
 }
 
 /// `[dandan]` section — local DanDanPlay integration.
@@ -726,7 +776,7 @@ struct RawConfig {
     server: ServerSection,
     emby: EmbySection,
     dev: DevSection,
-    playlist: PlaylistSection,
+    playlist: RawPlaylistSection,
     dandan: DanDanSection,
     gui: GuiSection,
     trakt: TraktSection,
@@ -959,7 +1009,18 @@ impl Config {
         dev.resume_rewind_sec =
             dev.resume_rewind_sec.min(RESUME_REWIND_SEC_MAX);
 
-        let playlist = raw.playlist;
+        let version_selection = raw.playlist.version_selection.unwrap_or(
+            if dev.version_prefer_for_playlist {
+                PlaylistVersionSelection::FollowWithPrefer
+            } else {
+                PlaylistVersionSelection::FollowOnly
+            },
+        );
+        let playlist = PlaylistSection {
+            item_limit: raw.playlist.item_limit,
+            version_filter: raw.playlist.version_filter,
+            version_selection,
+        };
 
         let mut trakt = raw.trakt;
         trakt.duplicate_throttle_secs = trakt
@@ -1863,6 +1924,93 @@ dst = 'F:\media'
         assert_eq!(cfg.trakt.redirect_uri, "http://localhost:58000/trakt_auth");
         assert!(cfg.trakt.using_custom_client_id());
         assert_eq!(cfg.trakt.effective_client_id(), Some("legacy-id"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn playlist_version_selection_derives_from_legacy_bool_when_omitted()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+
+        // Default config (both omitted): legacy default true -> follow_with_prefer.
+        write_config(dir.path(), "config.toml", "");
+        let cfg = Config::load_from_dir(dir.path())?;
+        assert_eq!(
+            cfg.playlist.version_selection,
+            PlaylistVersionSelection::FollowWithPrefer
+        );
+        assert_eq!(
+            cfg.playlist.version_selection.as_str(),
+            "follow_with_prefer"
+        );
+        assert!(cfg.playlist.version_selection.legacy_prefer_enabled());
+
+        // Legacy `version_prefer_for_playlist = true`, new key absent.
+        write_config(
+            dir.path(),
+            "config.toml",
+            "[dev]\nversion_prefer_for_playlist = true\n",
+        );
+        let cfg = Config::load_from_dir(dir.path())?;
+        assert_eq!(
+            cfg.playlist.version_selection,
+            PlaylistVersionSelection::FollowWithPrefer
+        );
+
+        // Legacy `version_prefer_for_playlist = false`, new key absent -> follow_only.
+        write_config(
+            dir.path(),
+            "config.toml",
+            "[dev]\nversion_prefer_for_playlist = false\n",
+        );
+        let cfg = Config::load_from_dir(dir.path())?;
+        assert_eq!(
+            cfg.playlist.version_selection,
+            PlaylistVersionSelection::FollowOnly
+        );
+        assert_eq!(cfg.playlist.version_selection.as_str(), "follow_only");
+        assert!(!cfg.playlist.version_selection.legacy_prefer_enabled());
+
+        Ok(())
+    }
+
+    #[test]
+    fn playlist_version_selection_explicit_key_overrides_legacy_bool()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+
+        for (legacy, explicit, expected) in [
+            (
+                false,
+                "follow_with_prefer",
+                PlaylistVersionSelection::FollowWithPrefer,
+            ),
+            (true, "follow_only", PlaylistVersionSelection::FollowOnly),
+            (false, "prefer_only", PlaylistVersionSelection::PreferOnly),
+            (true, "prefer_only", PlaylistVersionSelection::PreferOnly),
+        ] {
+            write_config(
+                dir.path(),
+                "config.toml",
+                &format!(
+                    "[dev]\nversion_prefer_for_playlist = {legacy}\n\
+                     [playlist]\nversion_selection = \"{explicit}\"\n"
+                ),
+            );
+            let cfg = Config::load_from_dir(dir.path())?;
+            assert_eq!(cfg.playlist.version_selection, expected);
+            assert_eq!(cfg.playlist.version_selection.as_str(), explicit);
+        }
+
+        // Invalid enum value fails cleanly with ConfigError::Parse.
+        write_config(
+            dir.path(),
+            "config.toml",
+            "[playlist]\nversion_selection = \"invalid_mode\"\n",
+        );
+        let err = Config::load_from_dir(dir.path());
+        assert!(matches!(err, Err(ConfigError::Parse { .. })));
 
         Ok(())
     }

@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../../i18n";
-import { TagListRow, TextareaRow, ToggleRow } from "./rows";
+import { SegmentedRow, TagListRow, TextareaRow } from "./rows";
 import { reorder, type ConfigDto } from "./types";
 
 // ── Version prefer ─────────────────────────────────────────────────────────────
@@ -13,6 +13,12 @@ function VersionPreferSection({
     update: (s: string, k: string, v: unknown) => void;
 }) {
     const t = useI18n();
+    const hasEffectivePrefer = cfg.version_prefer.some(
+        (keyword) => keyword.trim().length > 0,
+    );
+    const showPreferEmptyHint =
+        cfg.playlist_version_selection === "prefer_only" && !hasEffectivePrefer;
+
     return (
         <>
             <div className="settings-group-title" style={{ marginTop: 0 }}>
@@ -42,12 +48,31 @@ function VersionPreferSection({
                         )
                     }
                 />
-                <ToggleRow
+                <SegmentedRow
                     label={t("vp_playlist")}
                     desc={t("vp_playlist_desc")}
-                    checked={cfg.version_prefer_for_playlist}
-                    onChange={(v) => update("dev", "version_prefer_for_playlist", v)}
+                    value={cfg.playlist_version_selection}
+                    options={[
+                        {
+                            value: "follow_only",
+                            label: t("vp_playlist_follow_only"),
+                        },
+                        {
+                            value: "follow_with_prefer",
+                            label: t("vp_playlist_follow_with_prefer"),
+                        },
+                        {
+                            value: "prefer_only",
+                            label: t("vp_playlist_prefer_only"),
+                        },
+                    ]}
+                    onChange={(v) => update("playlist", "version_selection", v)}
                 />
+                {showPreferEmptyHint && (
+                    <div className="settings-note" role="status">
+                        {t("vp_playlist_prefer_only_empty_hint")}
+                    </div>
+                )}
                 <TextareaRow
                     label={t("vp_filter")}
                     desc={t("vp_filter_desc")}

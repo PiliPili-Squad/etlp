@@ -129,8 +129,14 @@ export const zhTW: typeof zhCN = {
     vp_keywords_desc:
         "多版本集數時依此順序挑選版本——靠前的標籤優先匹配。例：「TeamX → GroupA → StreamB」，若某集同時存在三個版本，優先選 TeamX；無 TeamX 則選 GroupA；以此類推",
     vp_keywords_placeholder: "例：TeamX、GroupA、StreamB",
-    vp_playlist: "播放清單使用版本偏好",
-    vp_playlist_desc: "組建播放清單時同樣依版本優先順序篩選",
+    vp_playlist: "播放清單版本策略",
+    vp_playlist_desc:
+        "控制整季播放清單中其餘集數的版本選擇方式（目前正在播放的那一集保持不變）",
+    vp_playlist_follow_only: "僅跟隨目前",
+    vp_playlist_follow_with_prefer: "跟隨並以偏好候補",
+    vp_playlist_prefer_only: "直接依版本偏好",
+    vp_playlist_prefer_only_empty_hint:
+        "目前尚未設定有效的版本優先標籤，將暫時回退至跟隨目前版本邏輯；新增任意關鍵字後立即生效",
     vp_subtitle: "字幕偏好",
     vp_sub_priority: "字幕優先順序",
     vp_sub_priority_desc: "依序匹配字幕軌關鍵字",

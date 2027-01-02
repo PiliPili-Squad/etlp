@@ -144,9 +144,14 @@ export const fr: typeof zhCN = {
     vp_keywords_desc:
         "Lorsque plusieurs fichiers existent pour le même épisode, celui dont le chemin correspond à l'étiquette la plus haute dans la liste est sélectionné. Exemple : « TeamX → GroupA → StreamB » — si les trois versions sont disponibles, TeamX est choisi ; sinon GroupA ; etc.",
     vp_keywords_placeholder: "ex. TeamX, GroupA, StreamB",
-    vp_playlist: "Appliquer à la liste de lecture",
+    vp_playlist: "Stratégie de version de la liste de lecture",
     vp_playlist_desc:
-        "Utiliser la priorité de version lors de la création de la liste de lecture",
+        "Détermine comment les autres épisodes de la saison dans la liste de lecture choisissent leur version (l'épisode en cours reste inchangé)",
+    vp_playlist_follow_only: "Suivre l'actuel",
+    vp_playlist_follow_with_prefer: "Suivre + repli préférences",
+    vp_playlist_prefer_only: "Préférences uniquement",
+    vp_playlist_prefer_only_empty_hint:
+        "Aucune étiquette de version active configurée — repli temporaire sur le suivi de la version actuelle jusqu'à l'ajout d'un mot-clé.",
     vp_subtitle: "Préférence de sous-titres",
     vp_sub_priority: "Priorité des sous-titres",
     vp_sub_priority_desc:

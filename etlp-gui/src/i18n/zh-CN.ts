@@ -119,8 +119,14 @@ export const zhCN = {
     vp_keywords_desc:
         "多版本集数时按此顺序挑选版本——靠前的标签优先匹配。例：「TeamX → GroupA → StreamB」，若某集同时存在三个版本，优先选 TeamX；无 TeamX 则选 GroupA；以此类推",
     vp_keywords_placeholder: "例：TeamX、GroupA、StreamB",
-    vp_playlist: "播放列表使用版本偏好",
-    vp_playlist_desc: "组装播放列表时同样按版本优先级筛选",
+    vp_playlist: "播放列表版本策略",
+    vp_playlist_desc:
+        "控制整季播放列表其余剧集的版本选择方式（当前正在起播的那一集保持不变）",
+    vp_playlist_follow_only: "仅跟随当前",
+    vp_playlist_follow_with_prefer: "跟随当前并偏好兜底",
+    vp_playlist_prefer_only: "直接按版本偏好",
+    vp_playlist_prefer_only_empty_hint:
+        "当前未配置有效版本优先标签，将暂时回退至跟随当前版本逻辑；添加任意关键词后立即生效",
     vp_subtitle: "字幕偏好",
     vp_sub_priority: "字幕优先级",
     vp_sub_priority_desc: "按顺序匹配字幕轨关键词",

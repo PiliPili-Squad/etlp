@@ -142,8 +142,14 @@ export const ar: typeof zhCN = {
     vp_keywords_desc:
         "عند وجود ملفات متعددة لنفس الحلقة، يُختار الملف الذي يطابق مسارُه التسميةَ الأعلى في القائمة. مثال: «TeamX → GroupA → StreamB» — إذا توفرت الثلاثة إصدارات، يُختار TeamX؛ وإلا GroupA؛ وهكذا",
     vp_keywords_placeholder: "مثال: TeamX, GroupA, StreamB",
-    vp_playlist: "تطبيق على قائمة التشغيل",
-    vp_playlist_desc: "استخدام أولوية الإصدار عند إنشاء قائمة التشغيل",
+    vp_playlist: "استراتيجية إصدار قائمة التشغيل",
+    vp_playlist_desc:
+        "تتحكم في كيفية اختيار الإصدار لبقية حلقات الموسم في قائمة التشغيل (تبقى الحلقة قيد التشغيل دون تغيير)",
+    vp_playlist_follow_only: "اتباع الحالي فقط",
+    vp_playlist_follow_with_prefer: "اتباع الحالي + احتياطي التفضيل",
+    vp_playlist_prefer_only: "حسب التفضيل فقط",
+    vp_playlist_prefer_only_empty_hint:
+        "لم يتم إعداد تسميات إصدار فعّالة بعد — سيتم الرجوع مؤقتاً إلى اتباع الإصدار الحالي حتى تضيف كلمة مفتاحية.",
     vp_subtitle: "تفضيل الترجمة",
     vp_sub_priority: "أولوية الترجمة",
     vp_sub_priority_desc: "مطابقة كلمات مسارات الترجمة المفتاحية بالترتيب",

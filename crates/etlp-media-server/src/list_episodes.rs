@@ -145,16 +145,16 @@ pub fn assemble_episodes(
             version_filter_re: &ctx.config.version_filter,
             media_source_id: &base.media_source_id,
             version_prefer: &ctx.config.version_prefer,
-            version_prefer_enabled: ctx.config.version_prefer_for_playlist,
+            version_selection: ctx.config.playlist_version_selection,
         };
         // Summarise config sizes only; the full filter regex and prefer list
         // are static and would dump hundreds of characters on every playback.
         debug!(
             "assemble_episodes: calling version_filter \
-             (filter_set={}, prefer_rules={}, prefer_enabled={})",
+             (filter_set={}, prefer_rules={}, version_selection={})",
             !ctx.config.version_filter.is_empty(),
             ctx.config.version_prefer.len(),
-            ctx.config.version_prefer_for_playlist
+            ctx.config.playlist_version_selection.as_str()
         );
         episodes = version_filter(&vf_input, &episodes);
         debug!(

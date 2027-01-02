@@ -143,8 +143,14 @@ export const tr: typeof zhCN = {
     vp_keywords_desc:
         "Aynı bölüm için birden fazla dosya olduğunda, yolu bu listedeki en üst etiketi içeren dosya seçilir. Örnek: «TeamX → GroupA → StreamB» — üç sürüm de mevcutsa TeamX seçilir; yoksa GroupA; ve devam eder",
     vp_keywords_placeholder: "örn. TeamX, GroupA, StreamB",
-    vp_playlist: "Oynatma Listesine Uygula",
-    vp_playlist_desc: "Oynatma listesi oluştururken sürüm tercihini kullan",
+    vp_playlist: "Oynatma Listesi Sürüm Stratejisi",
+    vp_playlist_desc:
+        "Sezon oynatma listesindeki diğer bölümlerin sürüm seçimini kontrol eder (şu an oynatılan bölüm değişmeden kalır)",
+    vp_playlist_follow_only: "Yalnızca Mevcutu İzle",
+    vp_playlist_follow_with_prefer: "İzle + Tercih Yedek",
+    vp_playlist_prefer_only: "Yalnızca Tercih Sırası",
+    vp_playlist_prefer_only_empty_hint:
+        "Henüz etkin sürüm etiketi yapılandırılmadı — bir anahtar kelime ekleyene kadar geçici olarak mevcut sürümü izleme mantığına dönülüyor.",
     vp_subtitle: "Altyazı Tercihi",
     vp_sub_priority: "Altyazı Önceliği",
     vp_sub_priority_desc: "Altyazı parça anahtar kelimelerini sırayla eşleştir",

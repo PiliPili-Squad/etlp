@@ -145,8 +145,14 @@ export const it: typeof zhCN = {
     vp_keywords_desc:
         "Se esistono più file per lo stesso episodio, vince quello il cui percorso corrisponde all'etichetta più in alto della lista. Esempio: «TeamX → GroupA → StreamB» — se tutte e tre le versioni esistono, si sceglie TeamX; altrimenti GroupA; e così via",
     vp_keywords_placeholder: "es. TeamX, GroupA, StreamB",
-    vp_playlist: "Applica alla playlist",
-    vp_playlist_desc: "Usa la priorità di versione durante la creazione della playlist",
+    vp_playlist: "Strategia versione playlist",
+    vp_playlist_desc:
+        "Controlla come gli altri episodi della stagione nella playlist scelgono la versione (l'episodio in riproduzione resta invariato)",
+    vp_playlist_follow_only: "Solo segui attuale",
+    vp_playlist_follow_with_prefer: "Segui + fallback preferenze",
+    vp_playlist_prefer_only: "Solo ordine preferenze",
+    vp_playlist_prefer_only_empty_hint:
+        "Nessuna etichetta versione attiva configurata — ripristino temporaneo al tracciamento della versione attuale finché non aggiungi una parola chiave.",
     vp_subtitle: "Preferenze sottotitoli",
     vp_sub_priority: "Priorità sottotitoli",
     vp_sub_priority_desc:

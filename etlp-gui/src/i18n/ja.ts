@@ -142,8 +142,14 @@ export const ja: typeof zhCN = {
     vp_keywords_desc:
         "同一話数に複数バージョンがある場合、このリストの上位にタグが一致したファイルを優先します。例：「TeamX → GroupA → StreamB」の順なら、3バージョンが存在する場合はTeamXを選択；なければGroupA；以下同様",
     vp_keywords_placeholder: "例：TeamX、GroupA、StreamB",
-    vp_playlist: "プレイリストに適用",
-    vp_playlist_desc: "プレイリスト作成時にバージョン優先順位を使用します",
+    vp_playlist: "プレイリストのバージョン方針",
+    vp_playlist_desc:
+        "シーズンプレイリスト内の他の話数でのバージョン選択方法を設定します（現在再生中の話数は変更されません）",
+    vp_playlist_follow_only: "現在のみ追従",
+    vp_playlist_follow_with_prefer: "追従＋優先フォールバック",
+    vp_playlist_prefer_only: "バージョン優先のみ",
+    vp_playlist_prefer_only_empty_hint:
+        "有効なバージョン優先タグが未設定のため、一時的に現在のバージョン追従にフォールバックします（キーワードを追加すると即座に有効になります）",
     vp_subtitle: "字幕の優先設定",
     vp_sub_priority: "字幕の優先順位",
     vp_sub_priority_desc: "字幕トラックのキーワードを順に照合します",

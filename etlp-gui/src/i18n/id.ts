@@ -143,8 +143,14 @@ export const id: typeof zhCN = {
     vp_keywords_desc:
         "Jika ada beberapa file untuk episode yang sama, file yang jalurnya cocok dengan label paling atas dalam daftar akan dipilih. Contoh: «TeamX → GroupA → StreamB» — jika ketiga versi tersedia, TeamX dipilih; jika tidak, GroupA; dan seterusnya",
     vp_keywords_placeholder: "mis. TeamX, GroupA, StreamB",
-    vp_playlist: "Terapkan ke Playlist",
-    vp_playlist_desc: "Gunakan preferensi versi saat membuat playlist",
+    vp_playlist: "Strategi Versi Playlist",
+    vp_playlist_desc:
+        "Mengatur cara episode lain dalam playlist musim memilih versi (episode yang sedang diputar tetap tidak berubah)",
+    vp_playlist_follow_only: "Ikuti Saat Ini Saja",
+    vp_playlist_follow_with_prefer: "Ikuti + Cadangan Preferensi",
+    vp_playlist_prefer_only: "Urutan Preferensi Saja",
+    vp_playlist_prefer_only_empty_hint:
+        "Belum ada label versi aktif yang dikonfigurasi — sementara kembali mengikuti versi saat ini hingga Anda menambahkan kata kunci.",
     vp_subtitle: "Preferensi Subtitle",
     vp_sub_priority: "Prioritas Subtitle",
     vp_sub_priority_desc: "Cocokkan kata kunci track subtitle secara berurutan",

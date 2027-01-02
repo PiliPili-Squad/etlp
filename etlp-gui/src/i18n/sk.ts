@@ -143,8 +143,14 @@ export const sk: typeof zhCN = {
     vp_keywords_desc:
         "Ak pre rovnakú epizódu existuje viac súborov, vyhrá ten, ktorého cesta zodpovedá štítku najvyššie v zozname. Príklad: «TeamX → GroupA → StreamB» — ak sú dostupné všetky tri verzie, vyberie sa TeamX; ak nie — GroupA; a tak ďalej",
     vp_keywords_placeholder: "napr. TeamX, GroupA, StreamB",
-    vp_playlist: "Použiť na zoznam skladieb",
-    vp_playlist_desc: "Použiť prioritu verzie pri vytváraní zoznamu skladieb",
+    vp_playlist: "Stratégia verzie zoznamu skladieb",
+    vp_playlist_desc:
+        "Určuje, ako si ostatné epizódy série v zozname skladieb vyberajú verziu (aktuálne prehrávaná epizóda zostáva nezmenená)",
+    vp_playlist_follow_only: "Len sledovať aktuálnu",
+    vp_playlist_follow_with_prefer: "Sledovať + predvoľba",
+    vp_playlist_prefer_only: "Len poradie predvolieb",
+    vp_playlist_prefer_only_empty_hint:
+        "Zatiaľ nie sú nastavené žiadne aktívne štítky verzie — dočasne sa použije sledovanie aktuálnej verzie, kým nepridáte kľúčové slovo.",
     vp_subtitle: "Preferencia titulkov",
     vp_sub_priority: "Priorita titulkov",
     vp_sub_priority_desc: "Zhodovať kľúčové slová stôp titulkov v poradí",

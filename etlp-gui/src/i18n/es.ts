@@ -145,8 +145,14 @@ export const es: typeof zhCN = {
     vp_keywords_desc:
         "Cuando existen múltiples archivos para el mismo episodio, gana el que tenga en su ruta la etiqueta más alta de esta lista. Ejemplo: «TeamX → GroupA → StreamB» — si existen las tres versiones, se elige TeamX; si no, GroupA; y así sucesivamente",
     vp_keywords_placeholder: "p. ej. TeamX, GroupA, StreamB",
-    vp_playlist: "Aplicar a la lista de reproducción",
-    vp_playlist_desc: "Usar la prioridad de versión al crear la lista de reproducción",
+    vp_playlist: "Estrategia de versión de la lista",
+    vp_playlist_desc:
+        "Controla cómo eligen versión los demás episodios de la temporada en la lista de reproducción (el episodio actual no cambia)",
+    vp_playlist_follow_only: "Solo seguir actual",
+    vp_playlist_follow_with_prefer: "Seguir + respaldo preferido",
+    vp_playlist_prefer_only: "Solo orden preferido",
+    vp_playlist_prefer_only_empty_hint:
+        "Aún no hay etiquetas de versión activas — se usará temporalmente el seguimiento de la versión actual hasta que añadas una palabra clave.",
     vp_subtitle: "Preferencia de subtítulos",
     vp_sub_priority: "Prioridad de subtítulos",
     vp_sub_priority_desc:

@@ -1,38 +1,71 @@
 //! Version selection and comparison.
 //!
+//! * [`has_effective_version_prefer`] / [`find_preferred_index`] provide
+//!   unified case-insensitive literal substring matching across candidate
+//!   targets without string-concatenation index drift.
 //! * [`select_version_index`] reproduces `version_prefer_emby`: given the
 //!   per-source file names and the user's ordered preference keywords, pick the
 //!   index of the source matching the highest-priority keyword.
 //! * [`match_version_range`] reproduces `match_version_range`: whether a dotted
 //!   version string falls within an inclusive `min-max` range.
 
-/// Separator used to join source names before keyword search, matching the
-/// Python `'_|_'.join(...)`.
-const JOIN: &str = "_|_";
+/// Whether `rules` contains at least one non-whitespace preference keyword.
+#[must_use]
+pub fn has_effective_version_prefer(rules: &[String]) -> bool {
+    rules.iter().any(|r| !r.trim().is_empty())
+}
+
+/// Pick the first candidate index matching the highest-priority non-blank rule
+/// via case-insensitive literal substring matching.
+///
+/// Each entry in `candidate_targets` holds the pre-lowercased searchable
+/// strings for one candidate (e.g. `[media_source_name, file_basename]`).
+/// When multiple candidates match the same rule, the first candidate in slice
+/// order wins. Returns `None` when `candidate_targets` is empty or no non-blank
+/// rule matches.
+#[must_use]
+pub fn find_preferred_index<S, C>(
+    candidate_targets: &[C],
+    rules: &[String],
+) -> Option<usize>
+where
+    S: AsRef<str>,
+    C: AsRef<[S]>,
+{
+    if candidate_targets.is_empty() {
+        return None;
+    }
+    for rule in rules {
+        let needle = rule.trim().to_lowercase();
+        if needle.is_empty() {
+            continue;
+        }
+        if let Some(idx) = candidate_targets.iter().position(|targets| {
+            targets.as_ref().iter().any(|target| {
+                let text = target.as_ref();
+                !text.is_empty() && text.contains(&needle)
+            })
+        }) {
+            return Some(idx);
+        }
+    }
+    None
+}
 
 /// Pick the source index preferred by the ordered `rules` keywords.
 ///
-/// `names` are the per-source basenames, already lowercased. Each rule is
-/// matched (case-insensitively) against the joined names; the first rule that
-/// appears wins, and its source index is the count of separators before its
-/// first occurrence. Returns `0` when `rules` is empty or nothing matches.
+/// Each non-blank rule is trimmed and matched as a case-insensitive literal
+/// substring against each candidate name in order; the highest-priority
+/// matching rule wins, breaking ties by earliest candidate index. Returns `0`
+/// when `rules` has no effective keywords or nothing matches.
 #[must_use]
 pub fn select_version_index(names: &[String], rules: &[String]) -> usize {
     if rules.is_empty() || names.is_empty() {
         return 0;
     }
-    let joined = names.join(JOIN);
-    for rule in rules {
-        let needle = rule.to_lowercase();
-        if needle.is_empty() {
-            continue;
-        }
-        if let Some(pos) = joined.find(&needle) {
-            let prefix = joined.get(..pos).unwrap_or("");
-            return prefix.matches(JOIN).count();
-        }
-    }
-    0
+    let targets: Vec<[String; 1]> =
+        names.iter().map(|n| [n.to_lowercase()]).collect();
+    find_preferred_index(&targets, rules).unwrap_or(0)
 }
 
 /// Parse a dotted version into numeric components, ignoring non-numeric parts.
@@ -131,5 +164,22 @@ mod tests {
     fn malformed_range_is_false() {
         assert!(!match_version_range("4.7", "not-a-range-x"));
         assert!(!match_version_range("4.7", "noseparator"));
+    }
+
+    #[test]
+    fn literal_brackets_and_separator_in_filename_select_exact_index() {
+        assert!(!has_effective_version_prefer(&[]));
+        assert!(!has_effective_version_prefer(&rules(&["", "   "])));
+        assert!(has_effective_version_prefer(&rules(&["  [LoliHouse]  "])));
+
+        let candidates =
+            names(&["show_|_ep01 [baha].mkv", "[lolihouse] show - 01.mkv"]);
+        assert_eq!(
+            select_version_index(
+                &candidates,
+                &rules(&["   ", " [LoliHouse] "])
+            ),
+            1
+        );
     }
 }

@@ -142,8 +142,14 @@ export const he: typeof zhCN = {
     vp_keywords_desc:
         "כאשר קיימים מספר קבצים לאותו פרק, ייבחר הקובץ שנתיב שלו תואם את התגית הגבוהה ביותר ברשימה. דוגמה: «TeamX → GroupA → StreamB» — אם שלוש הגרסאות זמינות, ייבחר TeamX; אחרת GroupA; וכן הלאה",
     vp_keywords_placeholder: "לדוג׳ TeamX, GroupA, StreamB",
-    vp_playlist: "החל על רשימת השמעה",
-    vp_playlist_desc: "השתמש בהעדפת הגרסה בעת יצירת רשימת השמעה",
+    vp_playlist: "אסטרטגיית גרסה לרשימת השמעה",
+    vp_playlist_desc:
+        "קובע כיצד שאר פרקי העונה ברשימת ההשמעה בוחרים גרסה (הפרק המתנגן כעת נשאר ללא שינוי)",
+    vp_playlist_follow_only: "עקוב אחר הנוכחית בלבד",
+    vp_playlist_follow_with_prefer: "עקוב + גיבוי העדפה",
+    vp_playlist_prefer_only: "לפי סדר העדפה בלבד",
+    vp_playlist_prefer_only_empty_hint:
+        "טרם הוגדרו תגיות גרסה פעילות — חוזר זמנית למעקב אחר הגרסה הנוכחית עד שתוסיף מילת מפתח.",
     vp_subtitle: "העדפת כתוביות",
     vp_sub_priority: "עדיפות כתוביות",
     vp_sub_priority_desc: "התאם מילות מפתח של רצועות כתוביות לפי סדר",

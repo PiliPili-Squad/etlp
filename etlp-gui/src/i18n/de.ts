@@ -144,8 +144,14 @@ export const de: typeof zhCN = {
     vp_keywords_desc:
         "Bei mehreren Versionen einer Folge gewinnt die Datei, deren Pfad das früheste Tag in dieser Liste enthält. Beispiel: „TeamX → GroupA → StreamB” – wenn alle drei vorhanden sind, wird TeamX gewählt; sonst GroupA; usw.",
     vp_keywords_placeholder: "z. B. TeamX, GroupA, StreamB",
-    vp_playlist: "Auf Wiedergabeliste anwenden",
-    vp_playlist_desc: "Versionspriorität beim Erstellen der Wiedergabeliste verwenden",
+    vp_playlist: "Wiedergabelisten-Versionsstrategie",
+    vp_playlist_desc:
+        "Steuert, wie andere Episoden einer Staffel-Wiedergabeliste ihre Version wählen (die aktuell abgespielte Episode bleibt unverändert)",
+    vp_playlist_follow_only: "Nur aktuell folgen",
+    vp_playlist_follow_with_prefer: "Folgen + Prioritäts-Fallback",
+    vp_playlist_prefer_only: "Nur Versionspriorität",
+    vp_playlist_prefer_only_empty_hint:
+        "Noch keine aktiven Versions-Tags konfiguriert — es wird vorübergehend der aktuellen Version gefolgt, bis ein Schlüsselwort hinzugefügt wird.",
     vp_subtitle: "Untertiteleinstellung",
     vp_sub_priority: "Untertitelpriorität",
     vp_sub_priority_desc:

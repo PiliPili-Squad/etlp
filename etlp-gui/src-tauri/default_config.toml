@@ -49,6 +49,7 @@ completion_percent = 90
 resume_rewind_sec = 0
 redirect_check_host = []
 
+# Ordered keywords for multi-version preference (case-insensitive literal substring match, first wins).
 version_prefer = [
   "mawen1250", "LittleBakas!", "ANE", "Fussoir", "Henshin", "ANK-Raws",
   "Beatrice-Raws", "VCB", "ADE", "简繁特效", "Nest", "philosophy-raws",
@@ -63,7 +64,8 @@ version_prefer = [
   "简繁内封", "简繁", "Baha"
 ]
 
-# Use version_prefer to fill playlist slots when a perfect version match fails.
+# Legacy boolean kept for rollback compatibility. When [playlist].version_selection
+# is also present, [playlist].version_selection always takes precedence.
 version_prefer_for_playlist = true
 
 # Ordered subtitle selection keywords (matched against the subtitle track name).
@@ -87,6 +89,14 @@ skip_certificate_verify = false
 [playlist]
 # Maximum episodes in the player playlist (0 = no limit, loads the entire season).
 item_limit = 0
+
+# Multi-version selection strategy for season playlists:
+# - "follow_only": follow the currently playing version without version_prefer fallback.
+# - "follow_with_prefer" (default): follow the current version, falling back to version_prefer.
+# - "prefer_only": anchor the current episode and pick sibling episodes directly by version_prefer.
+# When both [playlist].version_selection and [dev].version_prefer_for_playlist are present,
+# [playlist].version_selection takes precedence.
+version_selection = "follow_with_prefer"
 
 # Regex that selects one version per episode for the playlist (empty = no filter).
 # Matches case-insensitively; leading/trailing | and internal whitespace are ignored.

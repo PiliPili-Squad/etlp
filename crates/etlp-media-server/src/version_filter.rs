@@ -15,11 +15,15 @@
 //! The full `version_filter` orchestration (official-rule / clean-path /
 //! filter-regex passes) is ported separately.
 
+use etlp_config::PlaylistVersionSelection;
 use regex::RegexBuilder;
 use tracing::debug;
 
 use crate::dto::Item;
-use crate::prefer::version_prefer_for_playlist;
+use crate::prefer::{
+    group_by_key, paths_equal_case_insensitive, version_prefer_for_playlist,
+};
+use crate::version::has_effective_version_prefer;
 
 /// The playlist key `"{ParentIndexNumber}-{IndexNumber}"`, or `None` when either
 /// index is missing (the Python `ep_to_key` would `KeyError`).
@@ -108,8 +112,8 @@ pub struct VersionFilterInput<'a> {
     pub media_source_id: &'a str,
     /// `dev.version_prefer` keywords.
     pub version_prefer: &'a [String],
-    /// Whether `dev.version_prefer_for_playlist` is enabled.
-    pub version_prefer_enabled: bool,
+    /// `[playlist].version_selection` strategy.
+    pub version_selection: PlaylistVersionSelection,
 }
 
 /// Whether an item's path contains `rule`.
@@ -126,58 +130,76 @@ pub fn paths_equal(a: &str, b: &str) -> bool {
     a == b || a.replace('\\', "/") == b.replace('\\', "/")
 }
 
-/// Locate the currently playing episode by file path, falling back to the
-/// media source id (mirrors the two lookups in `version_filter`).
+/// Locate the currently playing episode by media source id, slash-normalized
+/// file path, or case-insensitive normalized path fallback.
 fn find_current<'a>(
     episodes: &'a [Item],
     file_path: &str,
     media_source_id: &str,
 ) -> Option<&'a Item> {
-    let by_path = episodes.iter().find(|ep| {
-        ep.path
-            .as_deref()
-            .is_some_and(|p| paths_equal(p, file_path))
-            || ep
-                .media_sources
+    if !media_source_id.is_empty()
+        && let Some(found) = episodes.iter().find(|ep| {
+            ep.media_sources
                 .first()
-                .is_some_and(|s| paths_equal(&s.path, file_path))
-    });
-    if let Some(found) = by_path {
+                .is_some_and(|s| s.id == media_source_id)
+        })
+    {
         debug!(
-            "find_current: matched by path id={:?} path={:?}",
-            found.id,
-            found.path.as_deref().unwrap_or("<none>")
+            "find_current: matched by media_source_id={:?} id={:?}",
+            media_source_id, found.id
         );
         return Some(found);
     }
-    let by_id = episodes.iter().find(|ep| {
-        ep.media_sources
-            .first()
-            .is_some_and(|s| s.id == media_source_id)
-    });
-    match &by_id {
-        Some(found) => debug!(
-            "find_current: matched by media_source_id={:?} id={:?}",
-            media_source_id, found.id
-        ),
-        None => {
-            let sample: Vec<&str> = episodes
-                .iter()
-                .take(6)
-                .map(|e| e.path.as_deref().unwrap_or("<none>"))
-                .collect();
+    if !file_path.is_empty() {
+        let by_path = episodes.iter().find(|ep| {
+            ep.path
+                .as_deref()
+                .is_some_and(|p| paths_equal(p, file_path))
+                || ep
+                    .media_sources
+                    .first()
+                    .is_some_and(|s| paths_equal(&s.path, file_path))
+        });
+        if let Some(found) = by_path {
             debug!(
-                "find_current: no match file_path={:?} \
-                 media_source_id={:?} ep_count={} \
-                 first_paths={:?}",
-                file_path,
-                media_source_id,
-                episodes.len(),
-                sample
+                "find_current: matched by path id={:?} path={:?}",
+                found.id,
+                found.path.as_deref().unwrap_or("<none>")
             );
+            return Some(found);
+        }
+        let by_ci_path = episodes.iter().find(|ep| {
+            ep.path
+                .as_deref()
+                .is_some_and(|p| paths_equal_case_insensitive(p, file_path))
+                || ep.media_sources.first().is_some_and(|s| {
+                    paths_equal_case_insensitive(&s.path, file_path)
+                })
+        });
+        if let Some(found) = by_ci_path {
+            debug!(
+                "find_current: matched by case-insensitive path id={:?} path={:?}",
+                found.id,
+                found.path.as_deref().unwrap_or("<none>")
+            );
+            return Some(found);
         }
     }
-    by_id
+    let sample: Vec<&str> = episodes
+        .iter()
+        .take(6)
+        .map(|e| e.path.as_deref().unwrap_or("<none>"))
+        .collect();
+    debug!(
+        "find_current: no match file_path={:?} \
+         media_source_id={:?} ep_count={} \
+         first_paths={:?}",
+        file_path,
+        media_source_id,
+        episodes.len(),
+        sample
+    );
+    None
 }
 
 /// The episodes from `ep_current` onward whose keys stay in lock-step with
@@ -546,27 +568,68 @@ pub fn version_filter(
     );
 
     // Only the current episode is multi-version: collapse and we are done.
-    if curr_count > 1 {
-        let mut trimmed = Vec::with_capacity(episodes.len());
-        for (i, ep) in episodes.iter().enumerate() {
-            if i > curr_raw_index && i < curr_raw_index + curr_count {
-                continue;
-            }
-            if i == curr_raw_index {
-                trimmed.push(ep_current.clone());
+    let only_current_multi_version =
+        episodes.len().saturating_sub(curr_count) + 1 == ep_num;
+    if curr_count > 1 && only_current_multi_version {
+        let mut trimmed = Vec::with_capacity(ep_num);
+        let mut inserted_current = false;
+        for (ep, key) in episodes.iter().zip(keys.iter()) {
+            if key == &current_key {
+                if !inserted_current {
+                    trimmed.push(ep_current.clone());
+                    inserted_current = true;
+                }
             } else {
                 trimmed.push(ep.clone());
             }
         }
-        if ep_num == trimmed.len() {
-            debug!(
-                "version_filter: single multi-version episode collapsed, \
-                 returning {} episodes",
-                trimmed.len()
-            );
-            return trimmed;
-        }
+        debug!(
+            "version_filter: single multi-version episode collapsed, \
+             returning {} episodes",
+            trimmed.len()
+        );
+        return trimmed;
     }
+
+    let has_effective_prefer =
+        has_effective_version_prefer(input.version_prefer);
+    let effective_mode = match input.version_selection {
+        PlaylistVersionSelection::PreferOnly if !has_effective_prefer => {
+            PlaylistVersionSelection::FollowWithPrefer
+        }
+        other => other,
+    };
+
+    if effective_mode == PlaylistVersionSelection::PreferOnly {
+        let selected = version_prefer_for_playlist(
+            &keys,
+            episodes,
+            &[],
+            &current_key,
+            input.file_path,
+            input.media_source_id,
+            input.version_prefer,
+            true,
+        )
+        .unwrap_or_else(|| {
+            fill_remaining_with_first(
+                &keys,
+                episodes,
+                &[],
+                &current_key,
+                ep_current,
+            )
+        });
+        debug!(
+            "version_filter: [DECISION] prefer_only selected {} episodes: {}",
+            selected.len(),
+            summarize_paths(&selected)
+        );
+        return selected;
+    }
+
+    let prefer_enabled =
+        effective_mode == PlaylistVersionSelection::FollowWithPrefer;
 
     let cut_start =
         seq_keys.iter().position(|k| *k == current_key).unwrap_or(0);
@@ -580,8 +643,13 @@ pub fn version_filter(
 
     // Files derived from a raw original (S01E01.mkv -> S01E01 - ver.mkv).
     if curr_count > 1 {
-        let group = episodes.get(curr_raw_index..curr_raw_index + curr_count);
-        if let Some((shortest, true)) = group.and_then(shortest_episode)
+        let group: Vec<Item> = episodes
+            .iter()
+            .zip(keys.iter())
+            .filter(|(_, key)| **key == current_key)
+            .map(|(ep, _)| ep.clone())
+            .collect();
+        if let Some((shortest, true)) = shortest_episode(&group)
             && shortest.path.as_deref() == Some(input.file_path)
         {
             let raw = filter_by_raw_name(episodes);
@@ -625,12 +693,13 @@ pub fn version_filter(
 
     // When no regex is configured, applying the filter pass would produce garbage
     // (an empty pattern matches everywhere). Combine any partial template match
-    // with `version_prefer`; if neither yields a selection, return all.
+    // with `version_prefer`, or deterministically pick each remaining episode's
+    // first available version so episodes are neither dropped nor duplicated.
     if ver_re.is_empty() {
         debug!(
             "version_filter: no regex — trying version_prefer \
-             (enabled={}, {} rules, current_key={:?}, template_partial={})",
-            input.version_prefer_enabled,
+             (mode={}, {} rules, current_key={:?}, template_partial={})",
+            effective_mode.as_str(),
             input.version_prefer.len(),
             current_key,
             template_partial.len()
@@ -645,8 +714,9 @@ pub fn version_filter(
             &success_map,
             &current_key,
             input.file_path,
+            input.media_source_id,
             input.version_prefer,
-            input.version_prefer_enabled,
+            prefer_enabled,
         );
         return match prefer {
             Some(ref p) if !p.is_empty() => {
@@ -662,20 +732,21 @@ pub fn version_filter(
                 );
                 selected
             }
-            _ if !template_partial.is_empty() => {
-                debug!(
-                    "version_filter: [DECISION] no regex/prefer, keeping template partial ({} episodes)",
-                    template_partial.len()
-                );
-                template_partial
-            }
             _ => {
-                debug!(
-                    "version_filter: version_prefer disabled/no rules, \
-                     returning all {} episodes",
-                    episodes.len()
+                let selected = fill_remaining_with_first(
+                    &keys,
+                    episodes,
+                    &template_partial,
+                    &current_key,
+                    ep_current,
                 );
-                episodes.to_vec()
+                debug!(
+                    "version_filter: [DECISION] no regex/prefer, filled {} episodes (template_partial={}): {}",
+                    selected.len(),
+                    template_partial.len(),
+                    summarize_paths(&selected)
+                );
+                selected
             }
         };
     }
@@ -714,10 +785,17 @@ pub fn version_filter(
     let Some(filter_tokens) = extract_filter_tokens(ver_re, input.file_path)
     else {
         debug!(
-            "version_filter: invalid filter regex {:?}, falling back",
+            "version_filter: invalid filter regex {:?}, filling remaining with first",
             ver_re
         );
-        return fallback(builtin_res, ep_current);
+        let matched = combine_matched(&template_partial, &[], &builtin_res);
+        return fill_remaining_with_first(
+            &keys,
+            episodes,
+            &matched,
+            &current_key,
+            ep_current,
+        );
     };
     debug!(
         "version_filter: filter-regex extracted tokens {:?} from {:?}",
@@ -740,7 +818,11 @@ pub fn version_filter(
         filter_tokens,
         ep_num
     );
-    if ep_data.len() == ep_num {
+    let ep_data_unique_keys =
+        ep_data.iter().filter_map(episode_key).collect::<Vec<_>>();
+    if ep_data.len() == ep_num
+        && dedup_keys(&ep_data_unique_keys).len() == ep_num
+    {
         debug!(
             "version_filter: [DECISION] filter-regex exact match, \
              locked {} episodes via tokens {:?}",
@@ -750,7 +832,8 @@ pub fn version_filter(
         return ep_data;
     }
 
-    let mut success_map: Vec<(String, Item)> = ep_data
+    let unique_filter_matches = unique_per_key(&ep_data);
+    let mut success_map: Vec<(String, Item)> = unique_filter_matches
         .iter()
         .filter_map(|i| episode_key(i).map(|k| (k, i.clone())))
         .collect();
@@ -769,8 +852,9 @@ pub fn version_filter(
         &success_map,
         &current_key,
         input.file_path,
+        input.media_source_id,
         input.version_prefer,
-        input.version_prefer_enabled,
+        prefer_enabled,
     );
     let has_prefer = prefer.as_ref().is_some_and(|p| !p.is_empty());
     debug!(
@@ -781,30 +865,31 @@ pub fn version_filter(
         template_partial.len()
     );
 
-    let mut seq_res: Vec<Item> = Vec::new();
-    if ep_data.is_empty() {
-        if !has_prefer {
-            let best = if template_partial.len() > builtin_res.len() {
-                template_partial
-            } else {
-                builtin_res
-            };
-            return fallback(best, ep_current);
-        }
+    let seq_res = if ep_data.is_empty() {
+        Vec::new()
     } else {
-        let seq = sequence_from_current(&ep_data, ep_current, &cut_keys);
-        let success = seq.len() >= 2;
-        if !has_prefer {
-            let mut best = builtin_res;
-            if template_partial.len() > best.len() {
-                best = template_partial;
-            }
-            if success && seq.len() > best.len() {
-                return seq;
-            }
-            return fallback(best, ep_current);
-        }
-        seq_res = seq;
+        sequence_from_current(&ep_data, ep_current, &cut_keys)
+    };
+
+    if !has_prefer {
+        let matched = combine_matched(
+            &template_partial,
+            &unique_filter_matches,
+            &builtin_res,
+        );
+        let selected = fill_remaining_with_first(
+            &keys,
+            episodes,
+            &matched,
+            &current_key,
+            ep_current,
+        );
+        debug!(
+            "version_filter: [DECISION] follow_only/no-prefer filled {} episodes: {}",
+            selected.len(),
+            summarize_paths(&selected)
+        );
+        return selected;
     }
 
     let prefer = prefer.unwrap_or_default();
@@ -844,22 +929,81 @@ pub fn version_filter(
     merged
 }
 
-/// Degrade safely: the best builtin sequence if any, else the current episode
-/// alone (disabling the forward playlist).
-fn fallback(builtin_res: Vec<Item>, ep_current: &Item) -> Vec<Item> {
-    if builtin_res.is_empty() {
-        debug!(
-            "version_filter: [DECISION] fallback to current episode only: {:?}",
-            ep_current.path.as_deref().unwrap_or("?")
-        );
-        vec![ep_current.clone()]
-    } else {
-        debug!(
-            "version_filter: [DECISION] fallback to builtin sequence ({} episodes)",
-            builtin_res.len()
-        );
-        builtin_res
+/// Keep only items whose `episode_key` appears exactly once in `items`
+/// (dropping ambiguous multi-version matches for the same episode).
+fn unique_per_key(items: &[Item]) -> Vec<Item> {
+    let keys: Vec<Option<String>> = items.iter().map(episode_key).collect();
+    items
+        .iter()
+        .zip(keys.iter())
+        .filter(|(_, key)| {
+            key.as_deref().is_some_and(|k| {
+                keys.iter()
+                    .filter(|other| other.as_deref() == Some(k))
+                    .count()
+                    == 1
+            })
+        })
+        .map(|(item, _)| item.clone())
+        .collect()
+}
+
+/// Combine partial current-version matches in priority order:
+/// `template_partial` > `unique_filter_matches` > `builtin_res`.
+fn combine_matched(
+    template_partial: &[Item],
+    unique_filter_matches: &[Item],
+    builtin_res: &[Item],
+) -> Vec<Item> {
+    let mut combined: Vec<Item> = Vec::new();
+    for list in [template_partial, unique_filter_matches, builtin_res] {
+        for item in list {
+            let Some(k) = episode_key(item) else {
+                continue;
+            };
+            if !combined.iter().any(|existing| {
+                episode_key(existing).as_deref() == Some(k.as_str())
+            }) {
+                combined.push(item.clone());
+            }
+        }
     }
+    combined
+}
+
+/// Collapse `episodes` to exactly one version per unique episode key without
+/// using `version_prefer`: keep `ep_current` for `current_key`, keep any
+/// matched item from `matched`, and deterministically pick the first available
+/// version for every remaining episode.
+fn fill_remaining_with_first(
+    keys: &[String],
+    episodes: &[Item],
+    matched: &[Item],
+    current_key: &str,
+    ep_current: &Item,
+) -> Vec<Item> {
+    let groups = group_by_key(keys, episodes);
+    let mut result = Vec::with_capacity(groups.len());
+    for (key, sources) in groups {
+        let Some(first) = sources.first() else {
+            continue;
+        };
+        if sources.len() == 1 {
+            result.push((*first).clone());
+            continue;
+        }
+        if key == current_key {
+            result.push(ep_current.clone());
+        } else if let Some(found) = matched
+            .iter()
+            .find(|item| episode_key(item).as_deref() == Some(key.as_str()))
+        {
+            result.push(found.clone());
+        } else {
+            result.push((*first).clone());
+        }
+    }
+    result
 }
 
 /// Render episode paths for a debug log, truncating once the rendered list
@@ -1081,7 +1225,7 @@ mod tests {
             version_filter_re: ver_re,
             media_source_id: "",
             version_prefer: &[],
-            version_prefer_enabled: false,
+            version_selection: PlaylistVersionSelection::FollowOnly,
         }
     }
 
@@ -1113,6 +1257,9 @@ mod tests {
 
     #[test]
     fn unmatched_disables_playlist_to_current_only() {
+        // Under FollowOnly, unmatched sibling episodes deterministically fall
+        // back to their first available version rather than truncating the
+        // playlist to the current episode only (unified with alternate path).
         let eps = vec![
             ep("a1", 1, 1, "/m/x1.mkv"),
             ep("b1", 1, 2, "/m/y1.mkv"),
@@ -1120,7 +1267,7 @@ mod tests {
         ];
         let res = version_filter(&input("/m/x1.mkv", "1080p"), &eps);
         let ids: Vec<&str> = res.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, vec!["a1"]);
+        assert_eq!(ids, vec!["a1", "b1"]);
     }
 
     #[test]
@@ -1263,7 +1410,7 @@ mod tests {
             version_filter_re: "",
             media_source_id: "",
             version_prefer: &prefer,
-            version_prefer_enabled: true,
+            version_selection: PlaylistVersionSelection::FollowWithPrefer,
         };
         let res = version_filter(&vf_in, &eps);
         let ids: Vec<&str> = res.iter().map(|e| e.id.as_str()).collect();
@@ -1313,10 +1460,374 @@ mod tests {
             version_filter_re: "1080p|WEB|x264",
             media_source_id: "",
             version_prefer: &prefer,
-            version_prefer_enabled: true,
+            version_selection: PlaylistVersionSelection::FollowWithPrefer,
         };
         let res = version_filter(&vf_in, &eps);
         let ids: Vec<&str> = res.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, vec!["e1_plain", "e2_chd", "e3_plain"]);
+    }
+
+    fn ep_with_source(
+        id: &str,
+        parent: i64,
+        index: i64,
+        source_id: &str,
+        source_name: &str,
+        path: &str,
+    ) -> Item {
+        Item {
+            id: id.to_owned(),
+            name: Some(format!("Episode {index}")),
+            parent_index_number: Some(parent),
+            index_number: Some(index),
+            path: Some(path.to_owned()),
+            run_time_ticks: Some(12_000_000_000),
+            media_sources: vec![crate::dto::MediaSource {
+                id: source_id.to_owned(),
+                item_id: Some(id.to_owned()),
+                name: source_name.to_owned(),
+                path: path.to_owned(),
+                run_time_ticks: Some(12_000_000_000),
+                ..crate::dto::MediaSource::default()
+            }],
+            ..Item::default()
+        }
+    }
+
+    #[test]
+    fn prefer_only_ep1_baha_picks_lolihouse_for_later_and_skips_short_raw_lock()
+    {
+        // Ep1 has short name `Show - 01.mkv` (played) + derived `[LoliHouse]`,
+        // Ep2 has `Show - 02.mkv` + `Show - 02 [LoliHouse].mkv` (which would
+        // trigger `filter_by_raw_name` under follow modes),
+        // Ep3 has only unmatched versions -> falls back to first.
+        let eps = vec![
+            ep_with_source(
+                "1_short",
+                1,
+                1,
+                "ms_1s",
+                "Baha",
+                "/m/Show - 01.mkv",
+            ),
+            ep_with_source(
+                "1_loli",
+                1,
+                1,
+                "ms_1l",
+                "1080p",
+                "/m/Show - 01 [LoliHouse].mkv",
+            ),
+            ep_with_source(
+                "2_short",
+                1,
+                2,
+                "ms_2s",
+                "Baha",
+                "/m/Show - 02.mkv",
+            ),
+            ep_with_source(
+                "2_loli",
+                1,
+                2,
+                "ms_2l",
+                "1080p",
+                "/m/Show - 02 [LoliHouse].mkv",
+            ),
+            ep_with_source(
+                "3_first",
+                1,
+                3,
+                "ms_3a",
+                "720p",
+                "/m/Show - 03 [Other].mkv",
+            ),
+            ep_with_source(
+                "3_second",
+                1,
+                3,
+                "ms_3b",
+                "1080p",
+                "/m/Show - 03 [Raw].mkv",
+            ),
+        ];
+        let prefer = vec![" [LoliHouse] ".to_owned(), "baha".to_owned()];
+        let vf_in = VersionFilterInput {
+            file_path: "/m/Show - 01.mkv",
+            playlist: false,
+            version_filter_re: "Baha|LoliHouse",
+            media_source_id: "ms_1s",
+            version_prefer: &prefer,
+            version_selection: PlaylistVersionSelection::PreferOnly,
+        };
+        let res = version_filter(&vf_in, &eps);
+        let ids: Vec<&str> = res.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["1_short", "2_loli", "3_first"]);
+    }
+
+    #[test]
+    fn prefer_only_middle_episode_picks_earlier_and_later_with_tie_break() {
+        let eps = vec![
+            ep_with_source(
+                "1_baha",
+                1,
+                1,
+                "ms_1b",
+                "Baha",
+                "/m/Show - S01E01 [Baha].mkv",
+            ),
+            ep_with_source(
+                "1_loli_1",
+                1,
+                1,
+                "ms_1l1",
+                "1080p",
+                "/m/[LoliHouse] Show - S01E01 [v1].mkv",
+            ),
+            ep_with_source(
+                "1_loli_2",
+                1,
+                1,
+                "ms_1l2",
+                "1080p",
+                "/m/[LoliHouse] Show - S01E01 [v2].mkv",
+            ),
+            ep_with_source(
+                "2_baha",
+                1,
+                2,
+                "ms_2b",
+                "Baha",
+                "/m/Show - S01E02 [Baha].mkv",
+            ),
+            ep_with_source(
+                "2_loli_1",
+                1,
+                2,
+                "ms_2l1",
+                "1080p",
+                "/m/[LoliHouse] Show - S01E02 [v1].mkv",
+            ),
+            ep_with_source(
+                "3_baha",
+                1,
+                3,
+                "ms_3b",
+                "Baha",
+                "/m/Show - S01E03 [Baha].mkv",
+            ),
+            ep_with_source(
+                "3_loli_1",
+                1,
+                3,
+                "ms_3l1",
+                "1080p",
+                "/m/[LoliHouse] Show - S01E03 [v1].mkv",
+            ),
+            ep_with_source(
+                "3_loli_2",
+                1,
+                3,
+                "ms_3l2",
+                "1080p",
+                "/m/[LoliHouse] Show - S01E03 [v2].mkv",
+            ),
+        ];
+        let prefer = vec!["[LoliHouse]".to_owned(), "baha".to_owned()];
+        let vf_in = VersionFilterInput {
+            file_path: r"\m\show - s01e02 [baha].mkv",
+            playlist: false,
+            version_filter_re: "Baha|LoliHouse",
+            media_source_id: "ms_2b",
+            version_prefer: &prefer,
+            version_selection: PlaylistVersionSelection::PreferOnly,
+        };
+        let res = version_filter(&vf_in, &eps);
+        let ids: Vec<&str> = res.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["1_loli_1", "2_baha", "3_loli_1"]);
+    }
+
+    #[test]
+    fn prefer_only_blank_rules_degrades_to_follow_current() {
+        let eps = vec![
+            ep("1_loli", 1, 1, "/m/Show - S01E01 - LoliHouse.mkv"),
+            ep("1_baha", 1, 1, "/m/Show - S01E01 - Baha.mkv"),
+            ep("2_loli", 1, 2, "/m/Show - S01E02 - LoliHouse.mkv"),
+            ep("2_baha", 1, 2, "/m/Show - S01E02 - Baha.mkv"),
+        ];
+        for blank in [vec![], vec!["".to_owned(), "   ".to_owned()]] {
+            let vf_in = VersionFilterInput {
+                file_path: "/m/Show - S01E01 - Baha.mkv",
+                playlist: false,
+                version_filter_re: "",
+                media_source_id: "",
+                version_prefer: &blank,
+                version_selection: PlaylistVersionSelection::PreferOnly,
+            };
+            let res = version_filter(&vf_in, &eps);
+            let ids: Vec<&str> = res.iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(ids, vec!["1_baha", "2_baha"]);
+        }
+    }
+
+    #[test]
+    fn follow_only_empty_filter_deduplicates_unmatched_to_first() {
+        let eps = vec![
+            ep("1_a", 1, 1, "/m/alpha.mkv"),
+            ep("2_first", 1, 2, "/m/beta_v1.mkv"),
+            ep("2_second", 1, 2, "/m/beta_v2_LoliHouse.mkv"),
+        ];
+        let prefer = vec!["LoliHouse".to_owned()];
+        let vf_in = VersionFilterInput {
+            file_path: "/m/alpha.mkv",
+            playlist: false,
+            version_filter_re: "",
+            media_source_id: "",
+            version_prefer: &prefer,
+            version_selection: PlaylistVersionSelection::FollowOnly,
+        };
+        let res = version_filter(&vf_in, &eps);
+        let ids: Vec<&str> = res.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["1_a", "2_first"]);
+    }
+
+    #[test]
+    fn alternate_and_legacy_paths_match_identically_across_all_three_modes() {
+        use crate::alternate::assemble_episodes_alt;
+        use crate::list_episodes::{ListContext, assemble_episodes};
+        use crate::parse::EmbyParseConfig;
+        use etlp_core::{PlaybackData, Server};
+
+        // Ep1 only has Baha; Ep2 has Baha + [LoliHouse] (with MediaSource.Name="1080p");
+        // Ep3 has neither Baha nor [LoliHouse] -> unmatched fallback to first.
+        let item_1_baha = ep_with_source(
+            "1_baha",
+            1,
+            1,
+            "ms_1_baha",
+            "1080p",
+            "/m/Show - S01E01 [Baha].mkv",
+        );
+        let item_2_baha = ep_with_source(
+            "2_baha",
+            1,
+            2,
+            "ms_2_baha",
+            "1080p",
+            "/m/Show - S01E02 [Baha].mkv",
+        );
+        let item_2_loli = ep_with_source(
+            "2_loli",
+            1,
+            2,
+            "ms_2_loli",
+            "1080p",
+            "/m/[LoliHouse] Show - S01E02.mkv",
+        );
+        let item_3_first = ep_with_source(
+            "3_first",
+            1,
+            3,
+            "ms_3_first",
+            "1080p",
+            "/m/Show - S01E03 [Other].mkv",
+        );
+        let item_3_vcb = ep_with_source(
+            "3_vcb",
+            1,
+            3,
+            "ms_3_vcb",
+            "1080p",
+            "/m/Show - S01E03 [VCB].mkv",
+        );
+        let legacy_items = vec![
+            item_1_baha.clone(),
+            item_2_baha.clone(),
+            item_2_loli.clone(),
+            item_3_first.clone(),
+            item_3_vcb.clone(),
+        ];
+
+        let mut alt_ep2_sources = Vec::new();
+        alt_ep2_sources.extend(item_2_baha.media_sources.iter().cloned());
+        alt_ep2_sources.extend(item_2_loli.media_sources.iter().cloned());
+        let mut alt_ep3_sources = Vec::new();
+        alt_ep3_sources.extend(item_3_first.media_sources.iter().cloned());
+        alt_ep3_sources.extend(item_3_vcb.media_sources.iter().cloned());
+        let alt_items = vec![
+            item_1_baha,
+            Item {
+                id: "ep2".into(),
+                name: Some("Episode 2".to_owned()),
+                parent_index_number: Some(1),
+                index_number: Some(2),
+                run_time_ticks: Some(12_000_000_000),
+                media_sources: alt_ep2_sources,
+                ..Item::default()
+            },
+            Item {
+                id: "ep3".into(),
+                name: Some("Episode 3".to_owned()),
+                parent_index_number: Some(1),
+                index_number: Some(3),
+                run_time_ticks: Some(12_000_000_000),
+                media_sources: alt_ep3_sources,
+                ..Item::default()
+            },
+        ];
+
+        let played = PlaybackData {
+            server: Server::Emby,
+            scheme: "https".into(),
+            netloc: "h:8096".into(),
+            api_key: "KEY".into(),
+            device_id: "DEV".into(),
+            play_session_id: "ps".into(),
+            server_version: "4.9.5.0".into(),
+            media_source_id: "ms_1_baha".into(),
+            file_path: "/m/Show - S01E01 [Baha].mkv".into(),
+            season_number: Some(1),
+            index: Some(1),
+            ..PlaybackData::default()
+        };
+
+        for (mode, expected) in [
+            (
+                PlaylistVersionSelection::FollowOnly,
+                vec!["1_baha", "2_baha", "3_first"],
+            ),
+            (
+                PlaylistVersionSelection::FollowWithPrefer,
+                vec!["1_baha", "2_baha", "3_vcb"],
+            ),
+            (
+                PlaylistVersionSelection::PreferOnly,
+                vec!["1_baha", "2_loli", "3_vcb"],
+            ),
+        ] {
+            let cfg = EmbyParseConfig {
+                version_filter: "Baha|LoliHouse|VCB".into(),
+                version_prefer: vec!["[LoliHouse]".into(), "VCB".into()],
+                playlist_version_selection: mode,
+                ..EmbyParseConfig::default()
+            };
+            let ctx = ListContext {
+                base: &played,
+                episodes_info: &[],
+                season_id: "s1",
+                playlist: false,
+                config: &cfg,
+            };
+            let alt_ids: Vec<String> = assemble_episodes_alt(&ctx, &alt_items)
+                .into_iter()
+                .map(|p| p.item_id)
+                .collect();
+            let leg_ids: Vec<String> = assemble_episodes(&ctx, &legacy_items)
+                .into_iter()
+                .map(|p| p.item_id)
+                .collect();
+            assert_eq!(alt_ids, expected, "alternate mismatch for {mode:?}");
+            assert_eq!(leg_ids, expected, "legacy mismatch for {mode:?}");
+        }
     }
 }

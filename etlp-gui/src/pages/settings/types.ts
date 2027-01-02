@@ -29,6 +29,7 @@ export interface ConfigDto {
     mix_log: boolean;
     item_limit: number;
     version_filter: string;
+    playlist_version_selection: string;
     speed_limit_mb: number;
     download_dir: string;
     silent_start: boolean;

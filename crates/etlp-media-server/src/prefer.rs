@@ -4,27 +4,24 @@
 //! one version for every episode key. The chosen version follows, in order:
 //!
 //! 1. a single available version — taken as-is;
-//! 2. the version already selected by the ini regex filter (`ep_success_map`);
-//! 3. for the currently playing key, the version matching the played file;
-//! 4. otherwise the first `version_prefer` regex that matches the joined,
-//!    lowercased basenames, falling back to the first version.
-//!
-//! Unlike [`crate::version::select_version_index`] (substring match for the
-//! initial source pick), the rules here are full regular expressions, matching
-//! the Python `re.compile(rule, re.I)` behaviour.
+//! 2. for the currently playing key, the version matching the played source
+//!    (by `media_source_id`, normalized path, or case-insensitive path fallback);
+//! 3. the version already selected by the ini regex / template filter
+//!    (`ep_success_map`);
+//! 4. otherwise the first non-blank `version_prefer` literal keyword that
+//!    matches (case-insensitively) either the candidate's `media_sources[0].name`
+//!    or its file basename (never the episode title `Item.Name`), falling back
+//!    to the first version.
 
-use regex::RegexBuilder;
 use tracing::debug;
 
 use crate::dto::Item;
-
-/// Separator used when joining per-version basenames, matching the Python
-/// `'_|_'.join(...)`.
-const JOIN: &str = "_|_";
+use crate::version::{find_preferred_index, has_effective_version_prefer};
+use crate::version_filter::paths_equal;
 
 /// Group `eps_data` by their parallel `cur_list` key, preserving first-seen key
 /// order (the Python `defaultdict(list)` insertion order).
-fn group_by_key<'a>(
+pub(crate) fn group_by_key<'a>(
     cur_list: &[String],
     eps_data: &'a [Item],
 ) -> Vec<(String, Vec<&'a Item>)> {
@@ -38,77 +35,126 @@ fn group_by_key<'a>(
     groups
 }
 
-/// The lowercased basename of an item's `Path`.
-fn path_basename(item: &Item) -> String {
-    let path = item.path.as_deref().unwrap_or("");
-    path.rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(path)
-        .to_lowercase()
+/// The final path component, splitting on both separators.
+fn basename(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
-/// Whether `file_path` identifies this version (its `Path` or first source).
-fn is_played_version(item: &Item, file_path: &str) -> bool {
-    if item.path.as_deref() == Some(file_path) {
-        return true;
-    }
-    item.media_sources
+/// Lowercased `[media_sources[0].name, basename(Path)]` search targets for a
+/// legacy candidate item. Deliberately excludes `Item.Name` (the episode title).
+fn item_search_targets(item: &Item) -> [String; 2] {
+    let source_name = item
+        .media_sources
         .first()
-        .is_some_and(|s| s.path == file_path)
+        .map(|s| s.name.to_lowercase())
+        .unwrap_or_default();
+    let file_base = item
+        .path
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .or_else(|| item.media_sources.first().map(|s| s.path.as_str()))
+        .map(|p| basename(p).to_lowercase())
+        .unwrap_or_default();
+    [source_name, file_base]
 }
 
-/// Pick the preferred version among `sources` by the ordered regex `rules`,
-/// or `None` when no rule matches (the caller then keeps the first version).
+/// Case-insensitive slash-normalized path comparison used as a last-resort
+/// fallback on Windows / `.strm` paths when exact `paths_equal` misses.
+pub(crate) fn paths_equal_case_insensitive(a: &str, b: &str) -> bool {
+    a.replace('\\', "/").to_lowercase() == b.replace('\\', "/").to_lowercase()
+}
+
+/// Locate the currently playing version among `sources` for `current_key`.
+///
+/// Prefers an exact `media_source_id` match when non-empty, then exact
+/// slash-normalized path comparison (`paths_equal`), and finally a
+/// case-insensitive normalized path comparison.
+fn find_played_version<'a>(
+    sources: &[&'a Item],
+    file_path: &str,
+    media_source_id: &str,
+) -> Option<&'a Item> {
+    if !media_source_id.is_empty()
+        && let Some(found) = sources.iter().copied().find(|item| {
+            item.media_sources
+                .first()
+                .is_some_and(|s| s.id == media_source_id)
+        })
+    {
+        return Some(found);
+    }
+    if !file_path.is_empty() {
+        if let Some(found) = sources.iter().copied().find(|item| {
+            item.path
+                .as_deref()
+                .is_some_and(|p| paths_equal(p, file_path))
+                || item
+                    .media_sources
+                    .first()
+                    .is_some_and(|s| paths_equal(&s.path, file_path))
+        }) {
+            return Some(found);
+        }
+        if let Some(found) = sources.iter().copied().find(|item| {
+            item.path
+                .as_deref()
+                .is_some_and(|p| paths_equal_case_insensitive(p, file_path))
+                || item.media_sources.first().is_some_and(|s| {
+                    paths_equal_case_insensitive(&s.path, file_path)
+                })
+        }) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Pick the preferred version among `sources` by the ordered literal keyword
+/// `rules`, or `None` when no non-blank rule matches (the caller then keeps the
+/// first version).
 fn pick_by_rules<'a>(
     sources: &[&'a Item],
     rules: &[String],
 ) -> Option<&'a Item> {
-    let names: Vec<String> = sources.iter().map(|s| path_basename(s)).collect();
-    let joined = names.join(JOIN);
-    for rule in rules {
-        let Ok(re) = RegexBuilder::new(rule).case_insensitive(true).build()
-        else {
-            continue;
-        };
-        if let Some(m) = re.find(&joined) {
-            let prefix = joined.get(..m.start()).unwrap_or("");
-            let index = prefix.matches(JOIN).count();
-            if let Some(picked) = sources.get(index) {
-                debug!(
-                    "pick_by_rules: rule {:?} matched {:?} in joined {:?} -> {:?}",
-                    rule,
-                    m.as_str(),
-                    joined,
-                    picked.path.as_deref().unwrap_or("?")
-                );
-                return Some(picked);
-            }
-        }
+    let targets: Vec<[String; 2]> =
+        sources.iter().map(|s| item_search_targets(s)).collect();
+    if let Some(index) = find_preferred_index(&targets, rules)
+        && let Some(picked) = sources.get(index)
+    {
+        debug!(
+            "pick_by_rules: matched index {} -> {:?}",
+            index,
+            picked.path.as_deref().unwrap_or("?")
+        );
+        return Some(picked);
     }
     debug!(
-        "pick_by_rules: no rule matched joined {:?}, falling back to first",
-        joined
+        "pick_by_rules: no rule matched {} candidates, falling back to first",
+        sources.len()
     );
     None
 }
 
 /// Choose one version per episode key for the playlist.
 ///
-/// Returns `None` when the feature is disabled or no `version_prefer` rules are
-/// configured. `ep_success_map` maps an
-/// episode key to the version already chosen by the ini regex filter;
-/// `current_key`/`file_path` identify the episode being played now.
+/// Returns `None` when the feature is disabled or no effective (non-blank)
+/// `version_prefer` rules are configured. `ep_success_map` maps an episode key
+/// to the version already chosen by the ini regex / template filter;
+/// `current_key` / `file_path` / `media_source_id` identify the episode being
+/// played now.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn version_prefer_for_playlist(
     cur_list: &[String],
     eps_data: &[Item],
     ep_success_map: &[(String, Item)],
     current_key: &str,
     file_path: &str,
+    media_source_id: &str,
     rules: &[String],
     enabled: bool,
 ) -> Option<Vec<Item>> {
-    if !enabled || rules.is_empty() {
+    if !enabled || !has_effective_version_prefer(rules) {
         return None;
     }
     let groups = group_by_key(cur_list, eps_data);
@@ -132,11 +178,9 @@ pub fn version_prefer_for_playlist(
             continue;
         }
         let (picked, reason): (&Item, &str) = if key == current_key {
-            let played = sources
-                .iter()
-                .find(|s| is_played_version(s, file_path))
-                .copied()
-                .unwrap_or(*first);
+            let played =
+                find_played_version(&sources, file_path, media_source_id)
+                    .unwrap_or(*first);
             (played, "by-played-file")
         } else if let Some((_, ep)) =
             ep_success_map.iter().find(|(k, _)| *k == key)
@@ -193,14 +237,37 @@ mod tests {
                 &[],
                 "1-1",
                 "x",
+                "",
                 &["vcb".to_owned()],
                 false,
             )
             .is_none()
         );
         assert!(
-            version_prefer_for_playlist(&[], &[], &[], "1-1", "x", &[], true)
-                .is_none()
+            version_prefer_for_playlist(
+                &[],
+                &[],
+                &[],
+                "1-1",
+                "x",
+                "",
+                &[],
+                true,
+            )
+            .is_none()
+        );
+        assert!(
+            version_prefer_for_playlist(
+                &[],
+                &[],
+                &[],
+                "1-1",
+                "x",
+                "",
+                &["".to_owned(), "   ".to_owned()],
+                true,
+            )
+            .is_none()
         );
     }
 
@@ -214,6 +281,7 @@ mod tests {
             &[],
             "1-1",
             "/m/s01e01.mkv",
+            "",
             &["vcb".to_owned()],
             true,
         )
@@ -237,6 +305,7 @@ mod tests {
             &[],
             "1-1",
             "/m/s01e01.Baha.mkv",
+            "",
             &["vcb".to_owned()],
             true,
         )
@@ -261,6 +330,7 @@ mod tests {
             &ep_success_map,
             "2-6",
             "/m/s02e06.TG.strm",
+            "",
             &["open".to_owned()],
             true,
         )
@@ -275,11 +345,12 @@ mod tests {
     }
 
     #[test]
-    fn other_key_uses_regex_preference() {
-        // A non-current key picks by the version_prefer regex (vcb wins).
+    fn other_key_uses_literal_keyword_preference() {
+        // Bracketed subgroup tags like `[LoliHouse]` must match literally
+        // rather than as a regex character class.
         let eps = vec![
             item("baha", "/m/s01e02.Baha.mkv"),
-            item("vcb", "/m/s01e02.VCB.mkv"),
+            item("loli", "/m/[LoliHouse] Show - 02.mkv"),
         ];
         let keys = vec!["1-2".to_owned(), "1-2".to_owned()];
         let res = version_prefer_for_playlist(
@@ -288,12 +359,49 @@ mod tests {
             &[],
             "1-1",
             "/m/s01e01.x.mkv",
-            &["vcb".to_owned()],
+            "",
+            &["  [LoliHouse]  ".to_owned(), "baha".to_owned()],
             true,
         )
         .expect("some");
         assert_eq!(res.len(), 1);
-        assert_eq!(res.first().expect("entry").id, "vcb");
+        assert_eq!(res.first().expect("entry").id, "loli");
+    }
+
+    #[test]
+    fn matches_media_source_name_and_ignores_episode_title() {
+        let mut ep_title_only = item("wrong", "/m/s01e02_plain.mkv");
+        ep_title_only.name = Some("[LoliHouse] Episode Title Trap".to_owned());
+        ep_title_only.media_sources = vec![MediaSource {
+            id: "ms_wrong".to_owned(),
+            name: "1080p".to_owned(),
+            path: "/m/s01e02_plain.mkv".to_owned(),
+            ..MediaSource::default()
+        }];
+
+        let mut ep_source_name = item("right", "/m/s01e02_generic.mkv");
+        ep_source_name.name = Some("Episode 2".to_owned());
+        ep_source_name.media_sources = vec![MediaSource {
+            id: "ms_right".to_owned(),
+            name: "[LoliHouse] WebRip".to_owned(),
+            path: "/m/s01e02_generic.mkv".to_owned(),
+            ..MediaSource::default()
+        }];
+
+        let eps = vec![ep_title_only, ep_source_name];
+        let keys = vec!["1-2".to_owned(), "1-2".to_owned()];
+        let res = version_prefer_for_playlist(
+            &keys,
+            &eps,
+            &[],
+            "1-1",
+            "/m/s01e01.mkv",
+            "",
+            &["[LoliHouse]".to_owned()],
+            true,
+        )
+        .expect("some");
+        assert_eq!(res.first().expect("entry").id, "right");
     }
 
     #[test]
@@ -312,6 +420,7 @@ mod tests {
             &chosen,
             "1-1",
             "/m/s01e01.x.mkv",
+            "",
             &["vcb".to_owned()],
             true,
         )
@@ -320,25 +429,42 @@ mod tests {
     }
 
     #[test]
-    fn matches_via_first_media_source_path() {
+    fn matches_via_first_media_source_path_and_id_and_normalized_path() {
         let mut current = item("baha", "/other/display/path.mkv");
         current.media_sources = vec![MediaSource {
-            id: "src".to_owned(),
-            path: "/m/s01e01.Baha.mkv".to_owned(),
+            id: "ms_baha".to_owned(),
+            path: r"D:\Media\S01E01.Baha.mkv".to_owned(),
             ..MediaSource::default()
         }];
         let eps = vec![item("vcb", "/m/s01e01.VCB.mkv"), current];
         let keys = vec!["1-1".to_owned(), "1-1".to_owned()];
-        let res = version_prefer_for_playlist(
+
+        // Anchored by normalized/case-insensitive path.
+        let by_path = version_prefer_for_playlist(
             &keys,
             &eps,
             &[],
             "1-1",
-            "/m/s01e01.Baha.mkv",
+            "d:/media/s01e01.baha.mkv",
+            "",
             &["vcb".to_owned()],
             true,
         )
         .expect("some");
-        assert_eq!(res.first().expect("entry").id, "baha");
+        assert_eq!(by_path.first().expect("entry").id, "baha");
+
+        // Anchored by media_source_id even when file_path does not match.
+        let by_id = version_prefer_for_playlist(
+            &keys,
+            &eps,
+            &[],
+            "1-1",
+            "/unmatched/strm/path.strm",
+            "ms_baha",
+            &["vcb".to_owned()],
+            true,
+        )
+        .expect("some");
+        assert_eq!(by_id.first().expect("entry").id, "baha");
     }
 }

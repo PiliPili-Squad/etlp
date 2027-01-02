@@ -1308,6 +1308,7 @@ pub struct ConfigDto {
     // [playlist]
     pub item_limit: u32,
     pub version_filter: String,
+    pub playlist_version_selection: String,
     // [gui]
     pub speed_limit_mb: u64,
     pub download_dir: String,
@@ -1396,6 +1397,11 @@ impl From<&Config> for ConfigDto {
             },
             item_limit: c.playlist.item_limit,
             version_filter: c.playlist.version_filter.clone(),
+            playlist_version_selection: c
+                .playlist
+                .version_selection
+                .as_str()
+                .to_string(),
             speed_limit_mb: c.gui.speed_limit_mb,
             download_dir: c
                 .gui
@@ -2212,6 +2218,43 @@ async fn load_config_blocking(cfg_dir: &Path) -> Result<Config, String> {
     }
 }
 
+/// Expand a single config field update into the atomic list of `(section, key, value)`
+/// patches to write in one `config.toml` transaction.
+///
+/// Switching `[playlist].version_selection` validates the tri-state enum and
+/// synchronously writes `[dev].version_prefer_for_playlist` in the same atomic
+/// patch so rolling back to an older build preserves the closest matching mode
+/// without partial-write races.
+fn expand_config_patches(
+    section: &str,
+    key: &str,
+    value: &serde_json::Value,
+) -> Result<Vec<(String, String, serde_json::Value)>, String> {
+    if section == "playlist" && key == "version_selection" {
+        let raw = value.as_str().ok_or_else(|| {
+            "playlist.version_selection must be a string".to_owned()
+        })?;
+        let legacy_bool = match raw {
+            "follow_only" => false,
+            "follow_with_prefer" | "prefer_only" => true,
+            other => {
+                return Err(format!(
+                    "invalid playlist.version_selection: {other}"
+                ));
+            }
+        };
+        return Ok(vec![
+            (section.to_owned(), key.to_owned(), value.clone()),
+            (
+                "dev".to_owned(),
+                "version_prefer_for_playlist".to_owned(),
+                serde_json::Value::Bool(legacy_bool),
+            ),
+        ]);
+    }
+    Ok(vec![(section.to_owned(), key.to_owned(), value.clone())])
+}
+
 /// Patch exactly one field in the config file without rewriting the rest.
 ///
 /// `section` is the TOML table name (e.g. `"emby"`, `"dev"`, `"playlist"`).
@@ -2295,15 +2338,15 @@ pub async fn update_config_field(
             None
         };
 
+    let expanded_patches = expand_config_patches(&section, &key, &value)?;
+
     let patch_path = path.clone();
-    let patch_section = section.clone();
-    let patch_key = key.clone();
-    let patch_value = value.clone();
     let patch_result = match tokio::task::spawn_blocking(move || {
-        patch_fields_prevalidated(
-            &patch_path,
-            &[(&patch_section, &patch_key, &patch_value)],
-        )
+        let refs: Vec<(&str, &str, &serde_json::Value)> = expanded_patches
+            .iter()
+            .map(|(sec, k, v)| (sec.as_str(), k.as_str(), v))
+            .collect();
+        patch_fields_prevalidated(&patch_path, &refs)
     })
     .await
     {
@@ -12323,6 +12366,71 @@ mod tests {
         // must be restored verbatim.
         let after_bytes = std::fs::read(&cfg_path)?;
         assert_eq!(after_bytes, original_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn config_dto_exposes_playlist_version_selection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+
+        std::fs::write(&path, "[dev]\nversion_prefer_for_playlist = false\n")?;
+        let dto =
+            super::ConfigDto::from(&etlp_config::Config::load_file(&path)?);
+        assert_eq!(dto.playlist_version_selection, "follow_only");
+
+        std::fs::write(
+            &path,
+            "[dev]\nversion_prefer_for_playlist = false\n\
+             [playlist]\nversion_selection = \"prefer_only\"\n",
+        )?;
+        let dto =
+            super::ConfigDto::from(&etlp_config::Config::load_file(&path)?);
+        assert_eq!(dto.playlist_version_selection, "prefer_only");
+        Ok(())
+    }
+
+    #[test]
+    fn playlist_version_selection_atomic_dual_key_patch_syncs_legacy_bool()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, include_str!("../default_config.toml"))?;
+
+        for (mode, expected_legacy) in [
+            ("follow_only", false),
+            ("prefer_only", true),
+            ("follow_with_prefer", true),
+        ] {
+            let patches = super::expand_config_patches(
+                "playlist",
+                "version_selection",
+                &serde_json::Value::String(mode.to_owned()),
+            )?;
+            assert_eq!(patches.len(), 2);
+            let refs: Vec<(&str, &str, &serde_json::Value)> = patches
+                .iter()
+                .map(|(s, k, v)| (s.as_str(), k.as_str(), v))
+                .collect();
+            crate::config_patch::patch_fields(&path, &refs)?;
+
+            let cfg = etlp_config::Config::load_file(&path)?;
+            assert_eq!(cfg.playlist.version_selection.as_str(), mode);
+            assert_eq!(cfg.dev.version_prefer_for_playlist, expected_legacy);
+        }
+
+        // Invalid enum value is rejected before touching disk.
+        let before = std::fs::read(&path)?;
+        assert!(
+            super::expand_config_patches(
+                "playlist",
+                "version_selection",
+                &serde_json::Value::String("bogus".to_owned()),
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path)?, before);
         Ok(())
     }
 }

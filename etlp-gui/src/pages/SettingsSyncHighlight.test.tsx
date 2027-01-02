@@ -51,6 +51,7 @@ const STUB_CONFIG = {
     chapters_priority: "fallback",
     item_limit: 0,
     version_filter: "",
+    playlist_version_selection: "follow_with_prefer",
     speed_limit_mb: 0,
     download_dir: "",
     silent_start: true,

@@ -129,8 +129,14 @@ export const en: typeof zhCN = {
     vp_keywords_desc:
         'When multiple files exist for the same episode, the one whose path matches the earliest label in this list wins. Example: "TeamX → GroupA → StreamB" — if all three versions are available, TeamX is chosen; if not, GroupA; and so on',
     vp_keywords_placeholder: "e.g. TeamX, GroupA, StreamB",
-    vp_playlist: "Apply to Playlist",
-    vp_playlist_desc: "Use version priority when building the playlist",
+    vp_playlist: "Playlist Version Strategy",
+    vp_playlist_desc:
+        "Controls how sibling episodes in a season playlist choose versions (the currently playing episode stays unchanged)",
+    vp_playlist_follow_only: "Follow Current Only",
+    vp_playlist_follow_with_prefer: "Follow + Prefer Fallback",
+    vp_playlist_prefer_only: "Prefer Order Only",
+    vp_playlist_prefer_only_empty_hint:
+        "No active version labels configured yet — temporarily falling back to following the current version until you add a keyword.",
     vp_subtitle: "Subtitle Preference",
     vp_sub_priority: "Subtitle Priority",
     vp_sub_priority_desc: "Match subtitle track keywords in order",

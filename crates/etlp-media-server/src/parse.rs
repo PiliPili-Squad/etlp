@@ -12,8 +12,8 @@
 
 use std::collections::BTreeMap;
 
-use etlp_config::Config;
 use etlp_config::matching::{matches, replace_by_pair};
+use etlp_config::{Config, PlaylistVersionSelection};
 use etlp_core::{PlaybackData, Server, Subtitle};
 use etlp_net::{HttpClient, RedirectCache};
 use thiserror::Error;
@@ -82,9 +82,9 @@ pub struct EmbyParseConfig {
     pub pretty_title: bool,
     /// `[playlist] version_filter` — regex selecting one version per episode.
     pub version_filter: String,
-    /// `dev.version_prefer_for_playlist` — fill remaining episodes by
-    /// preference.
-    pub version_prefer_for_playlist: bool,
+    /// `[playlist] version_selection` — strategy for picking sibling episode
+    /// versions in a season playlist.
+    pub playlist_version_selection: PlaylistVersionSelection,
     /// `dev.sub_extract_priority` — keywords for cross-version subtitle
     /// fallback. When the selected source has no subtitle, etlp scans the
     /// other versions in `mainEpInfo.MediaSources` for a matching track.
@@ -109,7 +109,7 @@ impl EmbyParseConfig {
             subtitle_priority: config.dev.subtitle_priority.clone(),
             pretty_title: config.dev.pretty_title,
             version_filter: config.playlist.version_filter.clone(),
-            version_prefer_for_playlist: config.dev.version_prefer_for_playlist,
+            playlist_version_selection: config.playlist.version_selection,
             sub_extract_priority: config.dev.sub_extract_priority.clone(),
             title_translate: parse_title_translate(
                 &config.dev.media_title_translate,

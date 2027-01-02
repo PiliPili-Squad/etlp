@@ -143,8 +143,14 @@ export const pl: typeof zhCN = {
     vp_keywords_desc:
         "Gdy dla tego samego odcinka istnieje wiele plików, wybierany jest ten, którego ścieżka odpowiada etykiecie najwyżej w liście. Przykład: «TeamX → GroupA → StreamB» — jeśli dostępne są wszystkie trzy wersje, wybierany jest TeamX; jeśli nie — GroupA; i tak dalej",
     vp_keywords_placeholder: "np. TeamX, GroupA, StreamB",
-    vp_playlist: "Zastosuj do playlisty",
-    vp_playlist_desc: "Użyj preferencji wersji przy tworzeniu playlisty",
+    vp_playlist: "Strategia wersji playlisty",
+    vp_playlist_desc:
+        "Określa sposób wyboru wersji dla pozostałych odcinków sezonu na playliście (bieżąco odtwarzany odcinek pozostaje bez zmian)",
+    vp_playlist_follow_only: "Tylko bieżąca",
+    vp_playlist_follow_with_prefer: "Bieżąca + preferencje",
+    vp_playlist_prefer_only: "Tylko preferencje",
+    vp_playlist_prefer_only_empty_hint:
+        "Nie skonfigurowano aktywnych etykiet wersji — tymczasowo stosowane jest podążanie za bieżącą wersją, dopóki nie dodasz słowa kluczowego.",
     vp_subtitle: "Preferencje napisów",
     vp_sub_priority: "Priorytet napisów",
     vp_sub_priority_desc: "Dopasuj słowa kluczowe ścieżek napisów po kolei",

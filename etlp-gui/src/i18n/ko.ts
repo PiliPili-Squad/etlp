@@ -142,8 +142,14 @@ export const ko: typeof zhCN = {
     vp_keywords_desc:
         "동일 에피소드에 여러 버전이 있을 경우, 목록 앞쪽의 태그와 일치하는 파일을 우선 선택합니다. 예: 「TeamX → GroupA → StreamB」 순으로 입력 시, 세 버전이 모두 있으면 TeamX를 선택; 없으면 GroupA; 이하 동일",
     vp_keywords_placeholder: "예: TeamX, GroupA, StreamB",
-    vp_playlist: "재생 목록에 적용",
-    vp_playlist_desc: "재생 목록을 만들 때 버전 우선순위를 사용합니다",
+    vp_playlist: "재생 목록 버전 전략",
+    vp_playlist_desc:
+        "시즌 재생 목록의 나머지 에피소드 버전을 선택하는 방식을 제어합니다(현재 재생 중인 에피소드는 유지됩니다)",
+    vp_playlist_follow_only: "현재 버전만 따르기",
+    vp_playlist_follow_with_prefer: "현재 따르기 + 우선순위 폴백",
+    vp_playlist_prefer_only: "버전 우선순위만",
+    vp_playlist_prefer_only_empty_hint:
+        "유효한 버전 우선 태그가 설정되지 않아 임시로 현재 버전 따르기로 동작합니다. 키워드를 추가하면 즉시 적용됩니다",
     vp_subtitle: "자막 환경설정",
     vp_sub_priority: "자막 우선순위",
     vp_sub_priority_desc: "자막 트랙 키워드를 순서대로 매칭합니다",

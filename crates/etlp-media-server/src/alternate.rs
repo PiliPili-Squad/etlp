@@ -11,13 +11,15 @@
 //! one-version-per-episode items flow through the shared
 //! [`finalize_playlist`](crate::list_episodes::finalize_playlist) tail.
 
+use etlp_config::PlaylistVersionSelection;
 use etlp_core::PlaybackData;
 use regex::{Regex, RegexBuilder};
 use tracing::debug;
 
 use crate::dto::{Item, MediaSource};
 use crate::list_episodes::{ListContext, finalize_playlist};
-use crate::version::select_version_index;
+use crate::prefer::paths_equal_case_insensitive;
+use crate::version::{find_preferred_index, has_effective_version_prefer};
 use crate::version_filter::{
     build_episode_template_regex, extract_filter_tokens, paths_equal, stem,
 };
@@ -97,16 +99,20 @@ fn source_matches_tokens(source: &MediaSource, tokens: &[String]) -> bool {
 /// 2. Season/episode template derived from the active source (unique match).
 /// 3. `[playlist] version_filter` fingerprint tokens derived from the active
 ///    source (unique match).
-/// 4. `preference` keywords (active version's label first, then
-///    `dev.version_prefer`), falling back to index 0.
+/// 4. Active version's label (unique match against candidate version label /
+///    file basename so a generic label like `"1080p"` shared by multiple
+///    candidates does not shadow `version_prefer`).
+/// 5. `preference` keywords (`dev.version_prefer`), falling back to index 0.
 ///
 /// Returns `None` only for an episode with no source.
+#[allow(clippy::too_many_arguments)]
 fn pick_alt_source<'a>(
     item: &'a Item,
     current_source_id: &str,
     current_path: &str,
     template_re: Option<&Regex>,
     filter_tokens: &[String],
+    current_label: Option<&str>,
     preference: &[String],
 ) -> Option<&'a MediaSource> {
     if !current_source_id.is_empty()
@@ -122,6 +128,11 @@ fn pick_alt_source<'a>(
             .media_sources
             .iter()
             .find(|s| paths_equal(&s.path, current_path))
+            .or_else(|| {
+                item.media_sources.iter().find(|s| {
+                    paths_equal_case_insensitive(&s.path, current_path)
+                })
+            })
     {
         return Some(found);
     }
@@ -150,9 +161,26 @@ fn pick_alt_source<'a>(
             return Some(first);
         }
     }
-    let labels: Vec<String> =
-        item.media_sources.iter().map(version_label).collect();
-    let index = select_version_index(&labels, preference);
+    let candidate_targets: Vec<[String; 2]> = item
+        .media_sources
+        .iter()
+        .map(|s| [s.name.to_lowercase(), basename(&s.path).to_lowercase()])
+        .collect();
+    if let Some(label) = current_label.map(str::trim).filter(|l| !l.is_empty())
+    {
+        let needle = label.to_lowercase();
+        let mut matched =
+            candidate_targets.iter().enumerate().filter(|(_, targets)| {
+                targets.iter().any(|t| !t.is_empty() && t.contains(&needle))
+            });
+        if let Some((idx, _)) = matched.next()
+            && matched.next().is_none()
+        {
+            return item.media_sources.get(idx);
+        }
+    }
+    let index =
+        find_preferred_index(&candidate_targets, preference).unwrap_or(0);
     item.media_sources.get(index)
 }
 
@@ -221,50 +249,86 @@ pub fn assemble_episodes_alt(
                 .find(|s| {
                     (!current_id.is_empty() && s.id == current_id)
                         || (!current_path.is_empty()
-                            && paths_equal(&s.path, current_path))
+                            && (paths_equal(&s.path, current_path)
+                                || paths_equal_case_insensitive(
+                                    &s.path,
+                                    current_path,
+                                )))
                 })
                 .map(|s| (item, s))
         });
 
-    let template_re = match current_match {
-        Some((parent, src)) => build_alt_template_regex(
-            parent.parent_index_number,
-            parent.index_number,
-            &src.path,
-            &src.name,
-        ),
-        None if !current_path.is_empty() => build_alt_template_regex(
-            ctx.base.season_number,
-            ctx.base.index,
-            current_path,
-            "",
-        ),
-        None => None,
-    };
-
-    let filter_tokens: Vec<String> = match current_match {
-        Some((_, src)) => {
-            let from_path =
-                extract_filter_tokens(&ctx.config.version_filter, &src.path)
-                    .unwrap_or_default();
-            if !from_path.is_empty() {
-                from_path
-            } else {
-                extract_filter_tokens(&ctx.config.version_filter, &src.name)
-                    .unwrap_or_default()
-            }
+    let has_effective_prefer =
+        has_effective_version_prefer(&ctx.config.version_prefer);
+    let effective_mode = match ctx.config.playlist_version_selection {
+        PlaylistVersionSelection::PreferOnly if !has_effective_prefer => {
+            PlaylistVersionSelection::FollowWithPrefer
         }
-        None => extract_filter_tokens(&ctx.config.version_filter, current_path)
-            .unwrap_or_default(),
+        other => other,
     };
 
-    // The label of the version the user is watching takes top preference so the
-    // rest of the season follows the same release whenever it is available.
-    let mut preference: Vec<String> = Vec::new();
-    if let Some((_, src)) = current_match {
-        preference.push(version_label(src));
-    }
-    preference.extend(ctx.config.version_prefer.iter().cloned());
+    let (template_re, filter_tokens, current_label, preference) =
+        if effective_mode == PlaylistVersionSelection::PreferOnly {
+            // PreferOnly anchors only the currently playing episode (handled by
+            // `pick_alt_source` step 1) and selects every sibling episode
+            // directly by `version_prefer`, skipping all current-episode
+            // locking passes.
+            (None, Vec::new(), None, ctx.config.version_prefer.clone())
+        } else {
+            let template_re = match current_match {
+                Some((parent, src)) => build_alt_template_regex(
+                    parent.parent_index_number,
+                    parent.index_number,
+                    &src.path,
+                    &src.name,
+                ),
+                None if !current_path.is_empty() => build_alt_template_regex(
+                    ctx.base.season_number,
+                    ctx.base.index,
+                    current_path,
+                    "",
+                ),
+                None => None,
+            };
+
+            let filter_tokens: Vec<String> = match current_match {
+                Some((_, src)) => {
+                    let from_path = extract_filter_tokens(
+                        &ctx.config.version_filter,
+                        &src.path,
+                    )
+                    .unwrap_or_default();
+                    if !from_path.is_empty() {
+                        from_path
+                    } else {
+                        extract_filter_tokens(
+                            &ctx.config.version_filter,
+                            &src.name,
+                        )
+                        .unwrap_or_default()
+                    }
+                }
+                None => extract_filter_tokens(
+                    &ctx.config.version_filter,
+                    current_path,
+                )
+                .unwrap_or_default(),
+            };
+
+            // The label of the version the user is watching takes priority when
+            // it uniquely identifies a sibling source. In `FollowOnly`, keep
+            // this current-version label and omit `version_prefer` fallback.
+            let current_label =
+                current_match.map(|(_, src)| version_label(src));
+            let preference = if effective_mode
+                == PlaylistVersionSelection::FollowWithPrefer
+            {
+                ctx.config.version_prefer.clone()
+            } else {
+                Vec::new()
+            };
+            (template_re, filter_tokens, current_label, preference)
+        };
 
     let mut episodes: Vec<Item> = fetched
         .iter()
@@ -275,18 +339,23 @@ pub fn assemble_episodes_alt(
                 current_path,
                 template_re.as_ref(),
                 &filter_tokens,
+                current_label.as_deref(),
                 &preference,
             )?;
             Some(version_item(item, source))
         })
         .collect();
-    episodes.sort_by_key(|item| (item.parent_index_number, item.index_number));
+    if !ctx.playlist {
+        episodes
+            .sort_by_key(|item| (item.parent_index_number, item.index_number));
+    }
 
     debug!(
         "assemble_episodes_alt: selected {} of {} fetched episodes \
-         (current_id={:?}, template_active={}, filter_tokens={:?}, preference={:?})",
+         (mode={}, current_id={:?}, template_active={}, filter_tokens={:?}, preference={:?})",
         episodes.len(),
         fetched.len(),
+        effective_mode.as_str(),
         current_id,
         template_re.is_some(),
         filter_tokens,
@@ -342,6 +411,7 @@ mod tests {
             r"\mnt\media\S01E0x WEB-DL.LINETV.mkv",
             None,
             &[],
+            None,
             &[],
         )
         .expect("a source");
@@ -354,7 +424,7 @@ mod tests {
         let ep = alt_episode("29", 1);
         // Current selection is the LINETV source -> it wins over preference.
         let chosen =
-            pick_alt_source(&ep, "mediasource_291", "", None, &[], &[])
+            pick_alt_source(&ep, "mediasource_291", "", None, &[], None, &[])
                 .expect("a source");
         assert_eq!(chosen.id, "mediasource_291");
         assert_eq!(chosen.name, "WEB-DL.LINETV");
@@ -365,16 +435,23 @@ mod tests {
         let ep = alt_episode("30", 2);
         // Not the current episode (no id match); preference points to LINETV.
         let preference = vec!["web-dl.linetv".to_owned()];
-        let chosen =
-            pick_alt_source(&ep, "mediasource_291", "", None, &[], &preference)
-                .expect("a source");
+        let chosen = pick_alt_source(
+            &ep,
+            "mediasource_291",
+            "",
+            None,
+            &[],
+            None,
+            &preference,
+        )
+        .expect("a source");
         assert_eq!(chosen.name, "WEB-DL.LINETV");
     }
 
     #[test]
     fn pick_alt_source_defaults_to_first_without_preference() {
         let ep = alt_episode("31", 3);
-        let chosen = pick_alt_source(&ep, "absent", "", None, &[], &[])
+        let chosen = pick_alt_source(&ep, "absent", "", None, &[], None, &[])
             .expect("a source");
         assert_eq!(chosen.name, "WEB-DL.Baha");
     }
@@ -624,5 +701,272 @@ mod tests {
         let ids: Vec<&str> =
             result.iter().map(|e| e.item_id.as_str()).collect();
         assert_eq!(ids, vec!["1_baha", "2_baha", "3_cr"]);
+    }
+
+    #[test]
+    fn prefer_only_ep1_baha_switches_siblings_to_lolihouse_and_anchors_current()
+    {
+        let make_src = |id: &str, name: &str, file: &str| MediaSource {
+            id: format!("ms_{id}"),
+            item_id: Some(id.to_owned()),
+            name: name.to_owned(),
+            path: format!("/media/Show/{file}"),
+            run_time_ticks: Some(12_000_000_000),
+            ..MediaSource::default()
+        };
+
+        let ep1 = Item {
+            id: "ep1".into(),
+            parent_index_number: Some(1),
+            index_number: Some(1),
+            media_sources: vec![make_src(
+                "1_baha",
+                "1080p",
+                "Show - S01E01 [Baha].mkv",
+            )],
+            ..Item::default()
+        };
+        let ep2 = Item {
+            id: "ep2".into(),
+            parent_index_number: Some(1),
+            index_number: Some(2),
+            media_sources: vec![
+                make_src("2_baha", "1080p", "Show - S01E02 [Baha].mkv"),
+                make_src("2_loli", "1080p", "[LoliHouse] Show - S01E02.mkv"),
+            ],
+            ..Item::default()
+        };
+        let ep3 = Item {
+            id: "ep3".into(),
+            parent_index_number: Some(1),
+            index_number: Some(3),
+            media_sources: vec![
+                make_src("3_other", "720p", "Show - S01E03 [Other].mkv"),
+                make_src("3_raw", "1080p", "Show - S01E03 [Raw].mkv"),
+            ],
+            ..Item::default()
+        };
+
+        let cfg = EmbyParseConfig {
+            version_filter: "Baha|LoliHouse".into(),
+            version_prefer: vec![" [LoliHouse] ".into(), "baha".into()],
+            playlist_version_selection: PlaylistVersionSelection::PreferOnly,
+            ..EmbyParseConfig::default()
+        };
+        let mut played = base_playing("ms_1_baha");
+        played.file_path = "/media/Show/Show - S01E01 [Baha].mkv".into();
+        let ctx = ListContext {
+            base: &played,
+            episodes_info: &[],
+            season_id: "s1",
+            playlist: false,
+            config: &cfg,
+        };
+
+        let result = assemble_episodes_alt(&ctx, &[ep1, ep2, ep3]);
+        let ids: Vec<&str> =
+            result.iter().map(|e| e.item_id.as_str()).collect();
+        // ep1 stays anchored on baha, ep2 picks [LoliHouse] from filename even
+        // though MediaSource.Name is "1080p", ep3 has no match -> falls back to first.
+        assert_eq!(ids, vec!["1_baha", "2_loli", "3_other"]);
+    }
+
+    #[test]
+    fn prefer_only_middle_episode_picks_both_earlier_and_later_by_prefer() {
+        let make_src = |id: &str, name: &str, file: &str| MediaSource {
+            id: format!("ms_{id}"),
+            item_id: Some(id.to_owned()),
+            name: name.to_owned(),
+            path: format!("/media/Show/{file}"),
+            run_time_ticks: Some(12_000_000_000),
+            ..MediaSource::default()
+        };
+        let ep = |idx: i64, prefix: &str| Item {
+            id: format!("ep{idx}"),
+            parent_index_number: Some(1),
+            index_number: Some(idx),
+            media_sources: vec![
+                make_src(
+                    &format!("{prefix}_baha"),
+                    "Baha",
+                    &format!("Show - S01E0{idx} [Baha].mkv"),
+                ),
+                make_src(
+                    &format!("{prefix}_loli_1"),
+                    "1080p",
+                    &format!("[LoliHouse] Show - S01E0{idx} [v1].mkv"),
+                ),
+                make_src(
+                    &format!("{prefix}_loli_2"),
+                    "1080p",
+                    &format!("[LoliHouse] Show - S01E0{idx} [v2].mkv"),
+                ),
+            ],
+            ..Item::default()
+        };
+
+        let cfg = EmbyParseConfig {
+            version_filter: "Baha|LoliHouse".into(),
+            version_prefer: vec!["[LoliHouse]".into(), "baha".into()],
+            playlist_version_selection: PlaylistVersionSelection::PreferOnly,
+            ..EmbyParseConfig::default()
+        };
+        let mut played = base_playing("ms_2_baha");
+        played.file_path = "/media/Show/Show - S01E02 [Baha].mkv".into();
+        let ctx = ListContext {
+            base: &played,
+            episodes_info: &[],
+            season_id: "s1",
+            playlist: false,
+            config: &cfg,
+        };
+
+        let fetched = vec![ep(1, "1"), ep(2, "2"), ep(3, "3")];
+        let result = assemble_episodes_alt(&ctx, &fetched);
+        let ids: Vec<&str> =
+            result.iter().map(|e| e.item_id.as_str()).collect();
+        // Both ep1 (earlier) and ep3 (later) pick first matching [LoliHouse] (tie-break),
+        // while ep2 stays anchored on played baha.
+        assert_eq!(ids, vec!["1_loli_1", "2_baha", "3_loli_1"]);
+    }
+
+    #[test]
+    fn prefer_only_with_blank_rules_degrades_to_follow_current() {
+        let make_src = |id: &str, name: &str| MediaSource {
+            id: format!("ms_{id}"),
+            item_id: Some(id.to_owned()),
+            name: name.to_owned(),
+            path: format!("/media/Show/{name}.mkv"),
+            run_time_ticks: Some(12_000_000_000),
+            ..MediaSource::default()
+        };
+        let ep1 = Item {
+            id: "ep1".into(),
+            parent_index_number: Some(1),
+            index_number: Some(1),
+            media_sources: vec![
+                make_src("1_loli", "Show - S01E01 - LoliHouse"),
+                make_src("1_baha", "Show - S01E01 - Baha"),
+            ],
+            ..Item::default()
+        };
+        let ep2 = Item {
+            id: "ep2".into(),
+            parent_index_number: Some(1),
+            index_number: Some(2),
+            media_sources: vec![
+                make_src("2_loli", "Show - S01E02 - LoliHouse"),
+                make_src("2_baha", "Show - S01E02 - Baha"),
+            ],
+            ..Item::default()
+        };
+
+        for blank_rules in [vec![], vec!["".into(), "   ".into()]] {
+            let cfg = EmbyParseConfig {
+                version_prefer: blank_rules,
+                playlist_version_selection:
+                    PlaylistVersionSelection::PreferOnly,
+                ..EmbyParseConfig::default()
+            };
+            let mut played = base_playing("ms_1_baha");
+            played.file_path = "/media/Show/Show - S01E01 - Baha.mkv".into();
+            let ctx = ListContext {
+                base: &played,
+                episodes_info: &[],
+                season_id: "s1",
+                playlist: false,
+                config: &cfg,
+            };
+            let result =
+                assemble_episodes_alt(&ctx, &[ep1.clone(), ep2.clone()]);
+            let ids: Vec<&str> =
+                result.iter().map(|e| e.item_id.as_str()).collect();
+            assert_eq!(ids, vec!["1_baha", "2_baha"]);
+        }
+    }
+
+    #[test]
+    fn follow_only_keeps_current_label_lock_but_skips_version_prefer_fallback()
+    {
+        let make_src = |id: &str, name: &str| MediaSource {
+            id: format!("ms_{id}"),
+            item_id: Some(id.to_owned()),
+            name: name.to_owned(),
+            path: format!("/media/Show/{id}.mkv"),
+            run_time_ticks: Some(12_000_000_000),
+            ..MediaSource::default()
+        };
+        let ep1 = Item {
+            id: "ep1".into(),
+            parent_index_number: Some(1),
+            index_number: Some(1),
+            media_sources: vec![
+                make_src("1_first", "Other"),
+                make_src("1_linetv", "WEB-DL.LINETV"),
+            ],
+            ..Item::default()
+        };
+        // ep2 has matching current version label `WEB-DL.LINETV` -> kept via current label!
+        let ep2 = Item {
+            id: "ep2".into(),
+            parent_index_number: Some(1),
+            index_number: Some(2),
+            media_sources: vec![
+                make_src("2_chd", "CHDWEB"),
+                make_src("2_linetv", "WEB-DL.LINETV"),
+            ],
+            ..Item::default()
+        };
+        // ep3 lacks LINETV -> must NOT use version_prefer (`CHDWEB`), picks first (`3_raw`).
+        let ep3 = Item {
+            id: "ep3".into(),
+            parent_index_number: Some(1),
+            index_number: Some(3),
+            media_sources: vec![
+                make_src("3_raw", "Raw"),
+                make_src("3_chd", "CHDWEB"),
+            ],
+            ..Item::default()
+        };
+
+        let cfg = EmbyParseConfig {
+            version_prefer: vec!["CHDWEB".into()],
+            playlist_version_selection: PlaylistVersionSelection::FollowOnly,
+            ..EmbyParseConfig::default()
+        };
+        let played = base_playing("ms_1_linetv");
+        let ctx = ListContext {
+            base: &played,
+            episodes_info: &[],
+            season_id: "s1",
+            playlist: false,
+            config: &cfg,
+        };
+        let result = assemble_episodes_alt(&ctx, &[ep1, ep2, ep3]);
+        let ids: Vec<&str> =
+            result.iter().map(|e| e.item_id.as_str()).collect();
+        assert_eq!(ids, vec!["1_linetv", "2_linetv", "3_raw"]);
+    }
+
+    #[test]
+    fn custom_playlist_passes_through_all_items_without_truncation() {
+        let ep_a = alt_episode("10", 5);
+        let ep_b = alt_episode("20", 1);
+        let cfg = EmbyParseConfig {
+            version_prefer: vec!["LINETV".into()],
+            playlist_version_selection: PlaylistVersionSelection::PreferOnly,
+            ..EmbyParseConfig::default()
+        };
+        let played = base_playing("mediasource_100");
+        let ctx = ListContext {
+            base: &played,
+            episodes_info: &[],
+            season_id: "s1",
+            playlist: true,
+            config: &cfg,
+        };
+        let result = assemble_episodes_alt(&ctx, &[ep_a, ep_b]);
+        assert_eq!(result.len(), 2);
+        assert_eq!(result.first().expect("first").item_id, "100");
     }
 }
