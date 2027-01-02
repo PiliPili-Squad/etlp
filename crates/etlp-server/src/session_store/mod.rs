@@ -385,6 +385,9 @@ impl MediaSessionStore {
         let lock_path = data_dir.join(SESSION_STORE_LOCK_NAME);
         // Probe once at startup so corrupt/unreadable files log a warning early.
         let _ = load_from_disk_unlocked(&path);
+        // Best-effort sweep of any leftover `.corrupt` backup from a prior run
+        // (e.g. transiently locked by AV during `clear_all` or a failed write).
+        cleanup_corrupt_backup_best_effort(&path);
         Self {
             inner: Arc::new(StoreInner {
                 path,
@@ -534,6 +537,7 @@ impl MediaSessionStore {
             .lock()
             .map_err(|e| format!("lock session store: {e}"))?;
 
+        let mut just_quarantined = false;
         let mut map = match load_from_disk_unlocked(&self.inner.path) {
             DiskLoad::Missing => HashMap::new(),
             DiskLoad::Loaded(m) => m,
@@ -553,6 +557,7 @@ impl MediaSessionStore {
                 }
                 CorruptPolicy::QuarantineAndReset => {
                     quarantine_corrupt_file(&self.inner.path)?;
+                    just_quarantined = true;
                     warn!(
                         "session_store: quarantined corrupt/undecryptable store to \
                          {SESSION_STORE_CORRUPT_NAME} and resetting ({reason})"
@@ -566,8 +571,8 @@ impl MediaSessionStore {
         if dirty {
             write_to_disk_atomic(&self.inner.path, &map)?;
         }
-        if matches!(corrupt_policy, CorruptPolicy::ResetWithoutBackup) {
-            remove_corrupt_backup_if_present(&self.inner.path)?;
+        if !just_quarantined {
+            cleanup_corrupt_backup_best_effort(&self.inner.path);
         }
         drop(lock_file);
         Ok(output)
@@ -588,12 +593,35 @@ fn corrupt_backup_path(path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(SESSION_STORE_CORRUPT_NAME))
 }
 
-fn remove_corrupt_backup_if_present(path: &Path) -> Result<(), String> {
+fn cleanup_corrupt_backup_best_effort(path: &Path) {
     let corrupt_path = corrupt_backup_path(path);
     match fs::remove_file(&corrupt_path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("remove corrupt session store backup: {e}")),
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(first_err) => {
+            // Clear a stray Windows read-only attribute and retry once (on
+            // Unix `unlink` ignores the file's own read-only bit and we must
+            // never widen file permissions); if still locked (e.g. AV scanner),
+            // warn and let the next `open()` or `with_file_lock` sweep it so
+            // `clear_all` never leaves a contradictory "0 sessions + clear
+            // failed" UI state.
+            #[cfg(target_os = "windows")]
+            if let Ok(meta) = fs::metadata(&corrupt_path) {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(&corrupt_path, perms);
+                    if fs::remove_file(&corrupt_path).is_ok() {
+                        return;
+                    }
+                }
+            }
+            warn!(
+                "session_store: failed to remove {SESSION_STORE_CORRUPT_NAME} \
+                 (will retry on next store operation): {first_err}"
+            );
+        }
     }
 }
 
@@ -1104,6 +1132,16 @@ mod tests {
         assert_eq!(degraded.clear_all()?, 1);
         assert_eq!(degraded.count(), 0);
         assert!(!dir.path().join(SESSION_STORE_CORRUPT_NAME).exists());
+
+        // Leftover `.corrupt` backup (even if marked read-only) is swept on
+        // next `open()` so credential remnants never linger indefinitely.
+        let stale_corrupt = dir.path().join(SESSION_STORE_CORRUPT_NAME);
+        fs::write(&stale_corrupt, b"leftover-secret")?;
+        let mut perms = fs::metadata(&stale_corrupt)?.permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&stale_corrupt, perms)?;
+        let _reopened = MediaSessionStore::open(dir.path());
+        assert!(!stale_corrupt.exists());
 
         // Transient I/O read failure (simulated by a directory at the store
         // path) MUST fail `upsert` without quarantining or overwriting.
