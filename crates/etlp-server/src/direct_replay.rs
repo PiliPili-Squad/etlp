@@ -297,6 +297,25 @@ struct PreparedReplay {
     is_movie: bool,
 }
 
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn take(&mut self) -> Option<tokio::task::JoinHandle<T>> {
+        self.0.take()
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+const PUBLIC_VERSION_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
+const PUBLIC_VERSION_JOIN_GRACE: Duration = Duration::from_millis(150);
+
 async fn resolve_live_replay(
     state: &SharedState,
     meta: &PlaybackMeta,
@@ -339,6 +358,32 @@ async fn resolve_live_replay(
         session.client_version.clone(),
     )
     .with_auth_header(session.auth_header.clone());
+
+    // Best-effort live server version probe for Emby so static stream naming
+    // (`original.<ext>` vs `stream.<ext>` across 4.8.0.40) survives server
+    // upgrades. Spawned early alongside `item_full`/`PlaybackInfo` and strictly
+    // bounded so a blackholed `/System/Info/Public` endpoint can never consume
+    // the 10s replay budget or stall launch.
+    let mut version_probe = AbortOnDrop(if session.server == Server::Emby {
+        let probe_client = EmbyClient::for_server(
+            http.clone(),
+            session.server,
+            &session.origin,
+            &session.api_key,
+            &session.user_id,
+        );
+        Some(tokio::spawn(async move {
+            tokio::time::timeout(
+                PUBLIC_VERSION_PROBE_TIMEOUT,
+                probe_client.public_server_version(),
+            )
+            .await
+            .ok()
+            .and_then(|res| res.ok().flatten())
+        }))
+    } else {
+        None
+    });
 
     // 1. Live full item metadata for the recorded timeline node.
     let recorded_item =
@@ -441,27 +486,29 @@ async fn resolve_live_replay(
             && target_item.index_number == recorded_item.index_number);
 
     // 4. Live POST /Items/{target_id}/PlaybackInfo with valid JSON body.
-    // For Emby, concurrently query `/emby/System/Info/Public` (best-effort) so
-    // `original.<ext>` vs `stream.<ext>` reflects any post-capture server
-    // upgrade across 4.8.0.40 without adding critical-path latency.
-    let (playback_info_res, live_server_version) =
-        if session.server == Server::Emby {
-            let (pb_res, ver_res) = tokio::join!(
-                emby.post_playback_info(&target_item.id),
-                emby.public_server_version(),
-            );
-            (pb_res, ver_res.ok().flatten())
-        } else {
-            (emby.post_playback_info(&target_item.id).await, None)
-        };
-    let playback_info = playback_info_res.map_err(|e| {
-        classify_net_error(
-            &state.session_store,
-            session,
-            &e,
-            meta.web_url.as_deref(),
-        )
-    })?;
+    let playback_info = emby
+        .post_playback_info(&target_item.id)
+        .await
+        .map_err(|e| {
+            classify_net_error(
+                &state.session_store,
+                session,
+                &e,
+                meta.web_url.as_deref(),
+            )
+        })?;
+    let live_server_version = if let Some(mut handle) = version_probe.take() {
+        match tokio::time::timeout(PUBLIC_VERSION_JOIN_GRACE, &mut handle).await
+        {
+            Ok(Ok(ver)) => ver,
+            _ => {
+                handle.abort();
+                None
+            }
+        }
+    } else {
+        None
+    };
     let effective_server_version = live_server_version
         .as_deref()
         .unwrap_or(session.server_version.as_str());
@@ -1828,6 +1875,89 @@ mod tests {
             data.stream_url.contains("/videos/mov_v/original.mkv"),
             "expected live 4.8.10.0 to build original.mkv, got: {}",
             data.stream_url
+        );
+    }
+
+    #[tokio::test]
+    async fn blackholed_public_server_version_does_not_timeout_direct_replay() {
+        let dir = tempfile::tempdir().expect("dir");
+        let server = MockServer::start().await;
+        let state = make_state(dir.path(), |_| {});
+        let sess =
+            seed_session(&state, Server::Emby, &server.uri(), "U_BH", "K_BH");
+
+        Mock::given(method("GET"))
+            .and(path("/emby/Users/U_BH/Items/mov_bh"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "Id": "mov_bh",
+                    "Name": "Fast Playback Slow Probe",
+                    "Type": "Movie",
+                    "UserData": { "Played": false, "PlaybackPositionTicks": 0 },
+                    "MediaSources": [{ "Id": "ms_bh", "Name": "1080p", "Path": "/m/bh.mkv" }]
+                }),
+            ))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/emby/Items/mov_bh/PlaybackInfo"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "PlaySessionId": "ps_bh",
+                    "MediaSources": [{
+                        "Id": "ms_bh",
+                        "Name": "1080p",
+                        "Path": "/m/bh.mkv",
+                        "Container": "mkv"
+                    }]
+                }),
+            ))
+            .mount(&server)
+            .await;
+
+        // Simulate a blackholed / stalled `/emby/System/Info/Public` endpoint.
+        Mock::given(method("GET"))
+            .and(path("/emby/System/Info/Public"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(5))
+                    .set_body_json(
+                        serde_json::json!({ "Version": "4.8.10.0" }),
+                    ),
+            )
+            .mount(&server)
+            .await;
+
+        let meta = PlaybackMeta {
+            server: "emby".to_owned(),
+            item_id: Some("mov_bh".to_owned()),
+            series_id: None,
+            season_number: None,
+            index: None,
+            item_type: Some("Movie".to_owned()),
+            host_label: Some("127.0.0.1".to_owned()),
+            web_url: None,
+            media_source_id: None,
+            session_fingerprint: Some(sess.fingerprint),
+        };
+        let started = std::time::Instant::now();
+        let outcome = trigger_timeline_direct_replay_with_launcher(
+            state,
+            meta,
+            CancellationToken::new(),
+            Duration::from_secs(3),
+            fake_launcher,
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(outcome, DirectReplayOutcome::Accepted { .. }),
+            "expected Accepted even when System/Info/Public stalls, got: {outcome:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "blackholed System/Info/Public stalled replay for {elapsed:?}"
         );
     }
 }

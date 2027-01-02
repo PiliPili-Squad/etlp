@@ -17,7 +17,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use etlp_core::{PlaybackData, Server};
@@ -32,6 +32,7 @@ use crate::sync_notify::PlaybackMeta;
 /// Filename inside the platform data directory (`working_dir`).
 pub const SESSION_STORE_FILE_NAME: &str = "media_sessions.dat";
 const SESSION_STORE_LOCK_NAME: &str = "media_sessions.lock";
+const SESSION_STORE_CORRUPT_NAME: &str = "media_sessions.dat.corrupt";
 const STORE_SCHEMA_VERSION: u32 = 1;
 
 /// Normalize a media-server origin URL (scheme + host + non-default port +
@@ -357,7 +358,6 @@ struct StoreInner {
     path: PathBuf,
     lock_path: PathBuf,
     op_lock: Mutex<()>,
-    cache: RwLock<HashMap<String, StoredMediaSession>>,
 }
 
 /// Shared, thread-safe, multi-process-safe handle to the persisted media server
@@ -369,32 +369,27 @@ pub struct MediaSessionStore {
 
 impl fmt::Debug for MediaSessionStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let count = self.inner.cache.read().map(|g| g.len()).unwrap_or(0);
         f.debug_struct("MediaSessionStore")
             .field("path", &self.inner.path)
-            .field("cached_count", &count)
             .finish()
     }
 }
 
 impl MediaSessionStore {
-    /// Open (and load, if present) the session store under `data_dir`.
-    /// Never panics; degrades to an empty store on missing/corrupt files or
-    /// DPAPI decryption failure.
+    /// Open (and validate, if present) the session store under `data_dir`.
+    /// Never panics; degrades safely on missing/corrupt files or DPAPI
+    /// decryption failure without retaining plaintext copies in memory.
     #[must_use]
     pub fn open(data_dir: &Path) -> Self {
         let path = data_dir.join(SESSION_STORE_FILE_NAME);
         let lock_path = data_dir.join(SESSION_STORE_LOCK_NAME);
-        let initial = match load_from_disk_unlocked(&path) {
-            DiskLoad::Loaded(map) => map,
-            DiskLoad::Missing | DiskLoad::Unreadable(_) => HashMap::new(),
-        };
+        // Probe once at startup so corrupt/unreadable files log a warning early.
+        let _ = load_from_disk_unlocked(&path);
         Self {
             inner: Arc::new(StoreInner {
                 path,
                 lock_path,
                 op_lock: Mutex::new(()),
-                cache: RwLock::new(initial),
             }),
         }
     }
@@ -405,25 +400,17 @@ impl MediaSessionStore {
         &self.inner.path
     }
 
-    /// Reload the latest state from disk under the cross-process lock so
-    /// cross-process updates (e.g. CLI vs GUI) are observed immediately.
+    /// Reload the latest state from disk so cross-process updates (e.g. CLI vs
+    /// GUI) are observed immediately without retaining duplicate credential
+    /// copies in memory.
     #[must_use]
     pub fn snapshot(&self) -> HashMap<String, StoredMediaSession> {
         let _guard = self.inner.op_lock.lock();
         match load_from_disk_unlocked(&self.inner.path) {
-            DiskLoad::Loaded(disk) => {
-                if let Ok(mut cache) = self.inner.cache.write() {
-                    *cache = disk.clone();
-                }
-                disk
-            }
-            DiskLoad::Missing => {
-                if let Ok(mut cache) = self.inner.cache.write() {
-                    cache.clear();
-                }
-                HashMap::new()
-            }
-            DiskLoad::Unreadable(_) => HashMap::new(),
+            DiskLoad::Loaded(disk) => disk,
+            DiskLoad::Missing
+            | DiskLoad::IoError(_)
+            | DiskLoad::CorruptOrUndecryptable(_) => HashMap::new(),
         }
     }
 
@@ -435,11 +422,18 @@ impl MediaSessionStore {
 
     /// Insert or update a validated session via reload-merge-atomic-replace
     /// under in-process mutex + OS file lock.
+    ///
+    /// - Transient I/O read failures (`DiskLoad::IoError`) return `Err` without
+    ///   modifying the existing file.
+    /// - Permanently corrupted / undecryptable / incompatible-schema files are
+    ///   quarantined to `media_sessions.dat.corrupt` (preserving the raw bytes)
+    ///   so future browser plays self-heal instead of trapping the user in a
+    ///   permanent dead-end.
     pub fn upsert(&self, session: StoredMediaSession) -> Result<(), String> {
         let Some(clean) = session.normalized() else {
             return Err("invalid media server session".to_owned());
         };
-        self.with_file_lock(false, |map| {
+        self.with_file_lock(CorruptPolicy::QuarantineAndReset, |map| {
             map.insert(clean.fingerprint.clone(), clean);
             (true, ())
         })
@@ -453,7 +447,7 @@ impl MediaSessionStore {
         fingerprint: &str,
         failed_token: &str,
     ) -> Result<bool, String> {
-        self.with_file_lock(false, |map| {
+        self.with_file_lock(CorruptPolicy::Refuse, |map| {
             let should_remove = map
                 .get(fingerprint)
                 .is_some_and(|entry| entry.api_key == failed_token);
@@ -466,11 +460,11 @@ impl MediaSessionStore {
         })
     }
 
-    /// Clear all stored sessions from memory and disk. Returns the number of
-    /// entries cleared. Even if the existing file is unreadable/corrupted,
-    /// an explicit user clear resets it cleanly.
+    /// Clear all stored sessions from disk. Returns the number of entries
+    /// cleared. Even if the existing file is corrupted/undecryptable, an
+    /// explicit user clear resets it cleanly.
     pub fn clear_all(&self) -> Result<usize, String> {
-        self.with_file_lock(true, |map| {
+        self.with_file_lock(CorruptPolicy::ResetWithoutBackup, |map| {
             let removed = map.len();
             map.clear();
             let dirty = removed > 0 || self.inner.path.exists();
@@ -514,7 +508,7 @@ impl MediaSessionStore {
 
     fn with_file_lock<T>(
         &self,
-        allow_unreadable_reset: bool,
+        corrupt_policy: CorruptPolicy,
         mutate: impl FnOnce(&mut HashMap<String, StoredMediaSession>) -> (bool, T),
     ) -> Result<T, String> {
         let _inproc = self
@@ -542,26 +536,58 @@ impl MediaSessionStore {
         let mut map = match load_from_disk_unlocked(&self.inner.path) {
             DiskLoad::Missing => HashMap::new(),
             DiskLoad::Loaded(m) => m,
-            DiskLoad::Unreadable(reason) => {
-                if allow_unreadable_reset {
-                    HashMap::new()
-                } else {
+            DiskLoad::IoError(reason) => {
+                // Never overwrite or quarantine when an external I/O failure
+                // (e.g. AV scan, OneDrive lock, permission glitch) prevented
+                // reading the existing store.
+                return Err(format!(
+                    "refusing to overwrite unreadable session store: {reason}"
+                ));
+            }
+            DiskLoad::CorruptOrUndecryptable(reason) => match corrupt_policy {
+                CorruptPolicy::Refuse => {
                     return Err(format!(
-                        "refusing to overwrite unreadable session store: {reason}"
+                        "refusing to overwrite corrupt session store: {reason}"
                     ));
                 }
-            }
+                CorruptPolicy::QuarantineAndReset => {
+                    quarantine_corrupt_file(&self.inner.path)?;
+                    warn!(
+                        "session_store: quarantined corrupt/undecryptable store to \
+                         {SESSION_STORE_CORRUPT_NAME} and resetting ({reason})"
+                    );
+                    HashMap::new()
+                }
+                CorruptPolicy::ResetWithoutBackup => HashMap::new(),
+            },
         };
         let (dirty, output) = mutate(&mut map);
         if dirty {
             write_to_disk_atomic(&self.inner.path, &map)?;
         }
-        if let Ok(mut cache) = self.inner.cache.write() {
-            *cache = map;
-        }
         drop(lock_file);
         Ok(output)
     }
+}
+
+#[derive(Clone, Copy)]
+enum CorruptPolicy {
+    Refuse,
+    QuarantineAndReset,
+    ResetWithoutBackup,
+}
+
+fn quarantine_corrupt_file(path: &Path) -> Result<(), String> {
+    let corrupt_path = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|dir| dir.join(SESSION_STORE_CORRUPT_NAME))
+        .unwrap_or_else(|| PathBuf::from(SESSION_STORE_CORRUPT_NAME));
+    if corrupt_path.exists() {
+        let _ = fs::remove_file(&corrupt_path);
+    }
+    fs::rename(path, &corrupt_path)
+        .map_err(|e| format!("quarantine corrupt session store: {e}"))
 }
 
 fn server_from_meta(raw: &str) -> Option<Server> {
@@ -612,7 +638,8 @@ pub fn resolve_unique_from_map(
 enum DiskLoad {
     Missing,
     Loaded(HashMap<String, StoredMediaSession>),
-    Unreadable(String),
+    IoError(String),
+    CorruptOrUndecryptable(String),
 }
 
 fn load_from_disk_unlocked(path: &Path) -> DiskLoad {
@@ -623,7 +650,7 @@ fn load_from_disk_unlocked(path: &Path) -> DiskLoad {
         }
         Err(e) => {
             warn!("session_store: failed to read store file: {e}");
-            return DiskLoad::Unreadable(format!("read store file: {e}"));
+            return DiskLoad::IoError(format!("read store file: {e}"));
         }
     };
     if raw_bytes.is_empty() {
@@ -637,7 +664,9 @@ fn load_from_disk_unlocked(path: &Path) -> DiskLoad {
             warn!(
                 "session_store: DPAPI decrypt failed; degrading to empty ({e})"
             );
-            return DiskLoad::Unreadable(format!("DPAPI decrypt failed: {e}"));
+            return DiskLoad::CorruptOrUndecryptable(format!(
+                "DPAPI decrypt failed: {e}"
+            ));
         }
     };
     #[cfg(not(target_os = "windows"))]
@@ -652,7 +681,7 @@ fn load_from_disk_unlocked(path: &Path) -> DiskLoad {
                 version = env.version,
                 "session_store: unsupported schema version; degrading to empty"
             );
-            return DiskLoad::Unreadable(format!(
+            return DiskLoad::CorruptOrUndecryptable(format!(
                 "unsupported schema version {}",
                 env.version
             ));
@@ -661,7 +690,7 @@ fn load_from_disk_unlocked(path: &Path) -> DiskLoad {
             warn!(
                 "session_store: corrupt container JSON; degrading to empty ({e})"
             );
-            return DiskLoad::Unreadable(format!(
+            return DiskLoad::CorruptOrUndecryptable(format!(
                 "corrupt container JSON: {e}"
             ));
         }
@@ -1034,16 +1063,35 @@ mod tests {
         let degraded = MediaSessionStore::open(dir.path());
         assert_eq!(degraded.count(), 0);
 
-        // ...and `upsert` MUST refuse to clobber an unreadable store file.
-        let sess_c = mk_session(Server::Emby, "https://c.example", "u3", "t3");
-        assert!(degraded.upsert(sess_c.clone()).is_err());
+        // `invalidate_if_token_matches` refuses to touch a corrupt store file.
+        assert!(
+            degraded
+                .invalidate_if_token_matches(&sess_b.fingerprint, "t2")
+                .is_err()
+        );
         assert_eq!(fs::read(store1.path())?, corrupt_bytes);
 
-        // Explicit `clear_all` resets an unreadable store so future upserts succeed.
-        let _ = degraded.clear_all()?;
+        // `upsert` quarantines the corrupt bytes to `media_sessions.dat.corrupt`
+        // (preserving them) and self-heals with the new session instead of
+        // dead-ending with a disabled Clear button.
+        let sess_c = mk_session(Server::Emby, "https://c.example", "u3", "t3");
         degraded.upsert(sess_c.clone())?;
+        assert_eq!(
+            fs::read(dir.path().join(SESSION_STORE_CORRUPT_NAME))?,
+            corrupt_bytes
+        );
         assert_eq!(degraded.count(), 1);
         assert!(degraded.snapshot().contains_key(&sess_c.fingerprint));
+
+        // Transient I/O read failure (simulated by a directory at the store
+        // path) MUST fail `upsert` without quarantining or overwriting.
+        let io_dir = tempfile::tempdir()?;
+        fs::create_dir(io_dir.path().join(SESSION_STORE_FILE_NAME))?;
+        let io_store = MediaSessionStore::open(io_dir.path());
+        assert_eq!(io_store.count(), 0);
+        assert!(io_store.upsert(sess_c).is_err());
+        assert!(io_dir.path().join(SESSION_STORE_FILE_NAME).is_dir());
+        assert!(!io_dir.path().join(SESSION_STORE_CORRUPT_NAME).exists());
         Ok(())
     }
 }
